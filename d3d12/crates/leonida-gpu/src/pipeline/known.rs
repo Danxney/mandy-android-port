@@ -134,6 +134,15 @@ pub fn flush_on_gpu_failure() {
     }
 }
 
+/// The run ends as the console ends a title (the process is terminated
+/// right after): as [`flush_on_gpu_failure`], the pipelines noted since the
+/// last write are written first, waiting two seconds at most.
+pub fn flush_on_exit() {
+    if let Some(writer) = WRITER.get() {
+        writer.request_flush(std::time::Duration::from_secs(2));
+    }
+}
+
 mod writer {
     use std::sync::mpsc::{self, RecvTimeoutError, Sender};
     use std::time::Duration;
