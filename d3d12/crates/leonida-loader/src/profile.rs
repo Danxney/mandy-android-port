@@ -42,8 +42,10 @@ struct Thread {
     handle: HANDLE,
     start: String,
     name: String,
-    /// Its processor time, 100 ns: at first, when last chosen, now.
-    first: u64,
+    /// Its processor time, 100 ns: at first successful sample (`None` until
+    /// `cpu()` succeeds so a failed initial query does not turn the next
+    /// sample into a lifetime total), when last chosen, and now.
+    first: Option<u64>,
     last: u64,
     now: u64,
     samples: u64,
@@ -74,6 +76,7 @@ fn cpu(thread: HANDLE) -> Option<u64> {
 
 /// Reads `LEONIDA_PROFILE` and, if set, starts the thread that samples.
 /// `phase` is asked at each round.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub fn profile_on_schedule(phase: fn() -> u32) {
     let Ok(list) = std::env::var("LEONIDA_PROFILE") else {
         return;
@@ -132,14 +135,15 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
             // profile's life, so the id stays its own.
             let handle =
                 unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, id) };
-            let first = if handle.is_null() { 0 } else { cpu(handle).unwrap_or(0) };
+            let first = if handle.is_null() { None } else { cpu(handle) };
+            let baseline = first.unwrap_or(0);
             Thread {
                 handle,
                 start: if handle.is_null() { String::new() } else { locate(start_of(handle)) },
                 name: if handle.is_null() { String::new() } else { name_of(handle) },
                 first,
-                last: first,
-                now: first,
+                last: baseline,
+                now: baseline,
                 samples: 0,
             }
         });
@@ -147,6 +151,10 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     let mut ran: Vec<(u64, u32)> = Vec::new();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
         if let Some(now) = cpu(t.handle) {
+            if t.first.is_none() {
+                t.first = Some(now);
+                t.last = now;
+            }
             t.now = now.max(t.now);
         }
         ran.push((t.now.saturating_sub(t.last), id));
@@ -184,14 +192,8 @@ fn write(
     }
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {
-        writeln!(
-            out,
-            "thread {id} {} {} {} {}",
-            t.start,
-            t.now.saturating_sub(t.first) / 10_000,
-            t.samples,
-            t.name
-        )?;
+        let cpu_ms = t.first.map_or(0, |first| t.now.saturating_sub(first) / 10_000);
+        writeln!(out, "thread {id} {} {} {} {}", t.start, cpu_ms, t.samples, t.name)?;
     }
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;
@@ -236,10 +238,22 @@ mod tests {
                 handle: std::ptr::null_mut(),
                 start: "mod+0x10".to_string(),
                 name: "worker".to_string(),
-                first: 50_000,
+                first: Some(50_000),
                 last: 50_000,
                 now: 10_000,
                 samples: 2,
+            },
+        );
+        threads.insert(
+            8,
+            Thread {
+                handle: std::ptr::null_mut(),
+                start: "mod+0x20".to_string(),
+                name: "no-first".to_string(),
+                first: None,
+                last: 0,
+                now: 90_000,
+                samples: 1,
             },
         );
         let nanos = std::time::SystemTime::now()
@@ -260,6 +274,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read profile");
         let _ = std::fs::remove_file(&path);
         assert!(text.contains("thread 7 mod+0x10 0 2 worker"), "{text:?}");
+        assert!(text.contains("thread 8 mod+0x20 0 1 no-first"), "{text:?}");
     }
 
     #[test]
@@ -299,7 +314,7 @@ mod tests {
                         handle: raw,
                         start: String::new(),
                         name: String::new(),
-                        first: 0,
+                        first: Some(0),
                         last: 0,
                         now: 0,
                         samples: 0,

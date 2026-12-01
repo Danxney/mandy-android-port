@@ -23,6 +23,7 @@ use crate::crash::{MAX_FRAMES, locate, unwind_into};
 
 /// Reads `LEONIDA_STACKS` and, if set, starts a thread that prints every
 /// thread's stack at each listed time (seconds from now).
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub fn dump_stacks_on_schedule() {
     let Ok(list) = std::env::var("LEONIDA_STACKS") else {
         return;
@@ -292,6 +293,18 @@ mod tests {
             dump_stacks();
             let _ = stop_tx.send(());
             let _ = parked.join();
+
+            // Verify ThreadHandle closes its OS handle on drop even before any
+            // stderr writes (single-threaded here, so the handle value cannot
+            // be recycled between Drop and GetHandleInformation).
+            use windows_sys::Win32::Foundation::GetHandleInformation;
+            // SAFETY: opens a real handle to the current thread.
+            let raw = unsafe { OpenThread(THREAD_QUERY_INFORMATION, 0, GetCurrentThreadId()) };
+            assert!(!raw.is_null());
+            drop(ThreadHandle(raw));
+            let mut flags = 0u32;
+            // SAFETY: single-threaded child; verifies `Drop` closed `raw`.
+            assert_eq!(unsafe { GetHandleInformation(raw, &mut flags) }, 0);
             return;
         }
         let exe = std::env::current_exe().expect("current test executable");
