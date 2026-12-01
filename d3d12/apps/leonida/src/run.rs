@@ -349,7 +349,8 @@ fn watch(base: usize, size: usize) {
 /// Writes a watched-value change to stderr without panicking if stderr fails
 /// (e.g. a closed pipe at shutdown on this detached polling thread); failed
 /// writes are silently dropped.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, any(feature = "diagnostics", test)))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 fn report_watch(rva: usize, value: u32) {
     use std::io::Write as _;
     let _ = writeln!(std::io::stderr(), "Leonida: title+{rva:#x} = {value:#x}");
@@ -604,7 +605,6 @@ mod tests {
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
     }
 
-    #[cfg(feature = "diagnostics")]
     #[test]
     fn watch_report_does_not_panic_when_stderr_pipe_is_closed() {
         use std::io::Write as _;
