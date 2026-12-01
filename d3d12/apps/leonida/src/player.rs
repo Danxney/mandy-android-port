@@ -590,23 +590,24 @@ pub(crate) fn parse_probe_at(val: &str) -> Option<Duration> {
     Duration::try_from_secs_f64(secs.max(0.0)).ok()
 }
 
-/// Parses `<delay s>,<x>,<y>,<z>[,<hold ms>]`, rejecting non-finite or
-/// out-of-range durations so sleeping cannot panic.
+/// Parses `<delay s>,<x>,<y>,<z>[,<hold ms>]`, rejecting malformed, empty,
+/// non-finite, or out-of-range fields so neither coordinates nor holds shift or saturate.
 fn parse_teleport(spec: &str) -> Option<(Duration, [f32; 3], u32)> {
-    let n = parse_numbers(spec);
-    if n.len() < 4 {
+    let fields: Vec<f32> = if spec.contains([',', ';']) {
+        spec.split([',', ';']).map(|v| v.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>().ok()?
+    } else {
+        spec.split_whitespace().map(|v| v.parse::<f32>()).collect::<Result<Vec<_>, _>>().ok()?
+    };
+    if !(4..=5).contains(&fields.len()) || !fields.iter().all(|v| v.is_finite()) {
         return None;
     }
-    if !n[..4].iter().all(|v| v.is_finite()) {
-        return None;
-    }
-    let delay = Duration::try_from_secs_f32(n[0].max(0.0)).ok()?;
-    let hold = match n.get(4) {
+    let delay = Duration::try_from_secs_f32(fields[0].max(0.0)).ok()?;
+    let hold = match fields.get(4) {
         None => 3000,
-        Some(&h) if h.is_finite() => h.max(0.0) as u32,
+        Some(&h) if f64::from(h) <= f64::from(u32::MAX) => h.max(0.0).round() as u32,
         Some(_) => return None,
     };
-    Some((delay, [n[1], n[2], n[3]], hold))
+    Some((delay, [fields[1], fields[2], fields[3]], hold))
 }
 
 /// Loads the known paths and hands the menu and the Lua API their hook.
@@ -707,12 +708,17 @@ mod tests {
     #[test]
     fn parse_teleport_rejects_non_finite_and_out_of_range_durations() {
         assert_eq!(parse_teleport("5, 1, 2, 3"), Some((Duration::from_secs(5), [1.0, 2.0, 3.0], 3000)));
+        assert_eq!(parse_teleport("5 1 2 3 500"), Some((Duration::from_secs(5), [1.0, 2.0, 3.0], 500)));
         assert_eq!(parse_teleport("-2, 1, 2, 3, 500"), Some((Duration::ZERO, [1.0, 2.0, 3.0], 500)));
         assert_eq!(parse_teleport("nan, 1, 2, 3"), None);
         assert_eq!(parse_teleport("inf, 1, 2, 3"), None);
         assert_eq!(parse_teleport("1e30, 1, 2, 3"), None);
         assert_eq!(parse_teleport("5, nan, 2, 3"), None);
         assert_eq!(parse_teleport("5, 1, 2, 3, inf"), None);
+        assert_eq!(parse_teleport("5, 1, 2, 3, 1e30"), None);
+        assert_eq!(parse_teleport("5, 1, typo, 3, 500"), None);
+        assert_eq!(parse_teleport("5, 1, , 3, 500"), None);
+        assert_eq!(parse_teleport("5, 1, 2, 3, 500, 600"), None);
         assert_eq!(parse_teleport("5, 1, 2"), None);
     }
 
