@@ -4338,8 +4338,8 @@ pub fn title_memory_freed(at: usize, len: usize) {
     let first = at / BLOCK;
     if len != 0 {
         g.forget_opened(first..at.saturating_add(len).div_ceil(BLOCK));
-    } else if !g.opened.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        g.forget_opened(first..resolve_end(&mut alloc_end).div_ceil(BLOCK));
+    } else if at != 0 && !g.opened.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        g.forget_opened(first..resolve_end(&mut alloc_end).div_ceil(BLOCK).max(first + 1));
     }
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
     let Some(noted) = noted.into_iter().flatten().min() else {
@@ -5810,7 +5810,8 @@ mod tests {
     }
 
     /// Unmapping a view clears any `Guards::opened` rest entry for its blocks
-    /// so a later mapping reusing that virtual address does not inherit stale rest state.
+    /// so a later mapping reusing that virtual address does not inherit stale rest state,
+    /// without clearing unrelated blocks outside the unmapped range.
     #[test]
     fn unmapping_clears_opened_rest_state() {
         struct ResetRest;
@@ -5821,6 +5822,10 @@ mod tests {
         }
 
         let (section, one, two) = two_views(BLOCK);
+        // SAFETY: separate committed allocation outside `[two, two + BLOCK)`, freed at the end.
+        let other = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(other, 0);
+        assert_ne!(other / BLOCK, two / BLOCK);
         let _reset = ResetRest;
         let long_rest = std::time::Duration::from_secs(3600);
         REST_IN_TEST.set(long_rest);
@@ -5828,15 +5833,23 @@ mod tests {
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         // SAFETY: `two` is a guarded view opened by the vectored handler.
         unsafe { ((two + 8) as *mut u8).write(1) };
+        guards().opened(other / BLOCK);
         assert!(guards().rests(two / BLOCK, long_rest));
+        assert!(guards().rests(other / BLOCK, long_rest));
 
         title_memory_unmapping(two, BLOCK);
         assert!(!guards().rests(two / BLOCK, long_rest));
+        assert!(guards().rests(other / BLOCK, long_rest), "unrelated block must keep its rest entry");
+
+        title_memory_freed(other, BLOCK);
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(other as *mut _, 0, MEM_RELEASE) };
         drop_views(section, &[one, two], BLOCK);
     }
 
     /// Freeing a whole allocation (`len == 0`) clears any `Guards::opened` rest
-    /// entry for its blocks even when write faults already removed them from `protected`.
+    /// entry for its blocks even when write faults already removed them from `protected`,
+    /// without clearing unrelated blocks outside the freed allocation.
     #[test]
     fn freeing_whole_allocation_clears_opened_rest_state() {
         struct ResetRest;
@@ -5846,21 +5859,32 @@ mod tests {
             }
         }
 
-        // SAFETY: our own committed allocation, freed at the end.
+        // SAFETY: our own committed allocations, freed at the end.
         let p = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        let other = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(p, 0);
+        assert_ne!(other, 0);
+        assert_ne!(p / BLOCK, other / BLOCK);
         let _reset = ResetRest;
         let long_rest = std::time::Duration::from_secs(3600);
         REST_IN_TEST.set(long_rest);
-        // Simulate a block whose guard was already opened by a write fault
+        // Simulate blocks whose guards were already opened by write faults
         // (present in `g.opened`, absent from `g.protected`/`g.absent`/`g.foreign`).
         guards().opened(p / BLOCK);
+        guards().opened(other / BLOCK);
         assert!(guards().rests(p / BLOCK, long_rest));
+        assert!(guards().rests(other / BLOCK, long_rest));
 
         title_memory_freed(p, 0);
         assert!(!guards().rests(p / BLOCK, long_rest));
-        // SAFETY: our allocation.
-        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+        assert!(guards().rests(other / BLOCK, long_rest), "unrelated block must keep its rest entry");
+
+        title_memory_freed(other, 0);
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(p as *mut _, 0, MEM_RELEASE);
+            VirtualFree(other as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// What is put in beside a guard is told at every view, once, and the
