@@ -92,8 +92,9 @@ pub fn child() -> bool {
     true
 }
 
-/// Maximum payload bytes representable in a 32-bit RIFF WAVE header (`ChunkSize = 36 + data <= u32::MAX`).
-const MAX_RIFF_DATA: u32 = u32::MAX - 36;
+/// Maximum payload bytes representable in a 32-bit RIFF WAVE header,
+/// aligned down to whole `FRAME_BYTES`-byte PCM frames (`36 + MAX_RIFF_DATA <= u32::MAX`).
+const MAX_RIFF_DATA: u32 = ((u32::MAX - 36) / FRAME_BYTES as u32) * FRAME_BYTES as u32;
 
 fn header(frames: u64) -> [u8; 44] {
     let data = u32::try_from(frames.saturating_mul(FRAME_BYTES as u64))
@@ -276,11 +277,15 @@ mod tests {
         assert_eq!(u32::from_le_bytes(one_sec[4..8].try_into().unwrap()), 36 + RATE * 4);
         assert_eq!(u32::from_le_bytes(one_sec[40..44].try_into().unwrap()), RATE * 4);
 
-        // `frames * 4` in `(u32::MAX - 35)..=u32::MAX` previously fit `u32::try_from` and panicked on `36 + data`.
-        for frames in [1_073_741_815u64, 1_073_741_823, u64::MAX / 4 + 1, u64::MAX] {
+        // Last whole-frame boundary (`1_073_741_814 * 4 = 4_294_967_256`) and beyond must stay
+        // frame-aligned (`data_size % FRAME_BYTES == 0`) without overflowing `36 + data_size`.
+        for frames in [1_073_741_814u64, 1_073_741_815, 1_073_741_823, u64::MAX / 4 + 1, u64::MAX] {
             let h = header(frames);
-            assert_eq!(u32::from_le_bytes(h[4..8].try_into().unwrap()), u32::MAX);
-            assert_eq!(u32::from_le_bytes(h[40..44].try_into().unwrap()), MAX_RIFF_DATA);
+            let riff_size = u32::from_le_bytes(h[4..8].try_into().unwrap());
+            let data_size = u32::from_le_bytes(h[40..44].try_into().unwrap());
+            assert_eq!(data_size, MAX_RIFF_DATA);
+            assert_eq!(data_size % FRAME_BYTES as u32, 0);
+            assert_eq!(riff_size, 36 + MAX_RIFF_DATA);
         }
     }
 
