@@ -374,7 +374,8 @@ Show-Case 'S-auto-none' 8GB @{ Lowest = '1080' }
     def test_nvidia_relative_folders_are_made_whole_from_the_callers_folder(self) -> None:
         # The runtime and the F1 menu's restart run from the launcher's root, not from where the start was typed.
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            # The long name: a TEMP given in 8.3 form (RUNNER~1 on the CI) is what PowerShell's location spells out.
+            root = Path(os.path.realpath(td))
             scripts = root / "scripts"
             scripts.mkdir()
             launcher = scripts / NVIDIA_LAUNCHER.name
