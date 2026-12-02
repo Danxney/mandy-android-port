@@ -1084,26 +1084,26 @@ fn submitter(all: &mut Vec<(u32, Submitter)>, id: u32) -> &mut Submitter {
     &mut all[at].1
 }
 
-/// A list call on this thread that began at `started` has returned.
-#[allow(dead_code)]
-#[inline(always)]
-pub(crate) fn recorded(started: std::time::Instant) {
-    recorded_op(started, "a long list call", 0);
-    std::hint::black_box(&started);
-}
-
-/// [`recorded`] naming the list `op` and the list's bound title `pipeline`
-/// pointer (`0`: none).
+/// A list call (`op`) on this thread that began at `started` has returned,
+/// carrying the list's bound title `pipeline` pointer (`0`: none) and the
+/// `list.rs` entry `anchors` used to resolve the external caller frame.
 #[inline(never)]
 pub(crate) fn recorded_op(
     started: std::time::Instant,
     op: &'static str,
     pipeline: u64,
+    anchors: [usize; 2],
 ) {
     let took = started.elapsed();
     let ns = took.as_nanos() as u64;
     if crate::timeline::on() {
-        crate::timeline::called_from_list(took, op, pipeline);
+        crate::timeline::called_from_list(
+            took,
+            op,
+            pipeline,
+            anchors,
+            recorded_op as *const () as usize,
+        );
     }
     add(C::RecordCalls, 1);
     add(C::RecordNs, ns);

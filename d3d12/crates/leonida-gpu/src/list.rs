@@ -165,50 +165,69 @@ fn list_pipeline(this: This) -> u64 {
 
 #[cfg(windows)]
 #[inline(always)]
-fn measure_call<R>(this: This, op: &'static str, f: impl FnOnce() -> R) -> R {
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (this, op);
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
-    let out = f();
-    #[cfg(feature = "diagnostics")]
-    {
-        crate::copystat::recorded_op(started, op, list_pipeline(this));
-        std::hint::black_box(&started);
-    }
-    out
+fn call_with_state<F: FnOnce(&crate::host::HostList, &mut crate::draw::State)>(
+    list: &crate::host::HostList,
+    state: &mut crate::draw::State,
+    f: F,
+) {
+    f(list, state);
 }
 
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
+/// Times a list call directly inside the enclosing `list.rs` entry function so
+/// no helper frame sits between the entry point and `copystat::recorded_op`.
 #[cfg(windows)]
-#[inline(always)]
-fn with_state(
-    this: This,
-    op: &'static str,
-    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
-) {
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = op;
-    let Some(list) = host_list(this) else { return };
-    #[cfg(feature = "diagnostics")]
-    let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let owner = unsafe { &*this.cast::<List>() };
-    let mut state = owner.state.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(feature = "diagnostics")]
-    state.tick();
-    f(list, &mut state);
-    #[cfg(feature = "diagnostics")]
-    let pipeline = owner
-        .bound_pipeline
-        .load(std::sync::atomic::Ordering::Relaxed) as u64;
-    drop(state);
-    #[cfg(feature = "diagnostics")]
-    {
-        crate::copystat::recorded_op(started, op, pipeline);
-        std::hint::black_box(&started);
-    }
+macro_rules! measure_call {
+    ($this:expr, $op:expr, $anchors:expr, $f:expr) => {{
+        let __this: crate::object::This = $this;
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (__this, $op, $anchors);
+        #[cfg(feature = "diagnostics")]
+        let __started = std::time::Instant::now();
+        let __out = ($f)();
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::copystat::recorded_op(
+                __started,
+                $op,
+                crate::list::list_pipeline(__this),
+                $anchors,
+            );
+            std::hint::black_box(&__started);
+        }
+        __out
+    }};
+}
+
+/// Runs `$f` with the host list and draw state of a title list if there is a
+/// host GPU, timing the call directly inside the enclosing `list.rs` entry
+/// function so caller-site attribution sees the entry frame structurally.
+#[cfg(windows)]
+macro_rules! with_state {
+    ($this:expr, $op:expr, $anchors:expr, $f:expr) => {{
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = ($op, $anchors);
+        let __this: crate::object::This = $this;
+        if let Some(__host_list) = crate::list::host_list(__this) {
+            #[cfg(feature = "diagnostics")]
+            let __started = std::time::Instant::now();
+            // SAFETY: the title passes one of our lists.
+            let __owner = unsafe { &*__this.cast::<crate::list::List>() };
+            let mut __state = __owner.state.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "diagnostics")]
+            __state.tick();
+            crate::list::call_with_state(__host_list, &mut __state, $f);
+            #[cfg(feature = "diagnostics")]
+            let __pipeline = __owner
+                .bound_pipeline
+                .load(std::sync::atomic::Ordering::Relaxed) as u64;
+            drop(__state);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::recorded_op(__started, $op, __pipeline, $anchors);
+                std::hint::black_box(&__started);
+            }
+        }
+    }};
 }
 
 #[cfg(windows)]
@@ -257,11 +276,16 @@ pub(crate) fn external(this: This, work: External) -> bool {
 #[cfg(windows)]
 #[inline(never)]
 fn run_external(this: This, work: External) {
-    with_state(this, "a long list call: external", |host, state| {
-        if work(host) {
-            state.replay(host);
+    with_state!(
+        this,
+        "a long list call: external",
+        [run_external as *const () as usize, external as *const () as usize],
+        |host, state| {
+            if work(host) {
+                state.replay(host);
+            }
         }
-    });
+    );
 }
 
 /// A hardware ray-tracing structure operation (`LEONIDA_HW_RT=1`,
@@ -905,7 +929,7 @@ extern "system" fn close(this: This) -> HRESULT {
     S_OK
 }
 #[inline(always)]
-fn reset_inner(this: This, allocator: This, pipeline: This) -> HRESULT {
+fn reset_inner(this: This, allocator: This, pipeline: This, entry: usize) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
@@ -932,18 +956,23 @@ fn reset_inner(this: This, allocator: This, pipeline: This) -> HRESULT {
             .store(pipeline as usize, std::sync::atomic::Ordering::Relaxed);
     }
     #[cfg(windows)]
-    with_state(this, "a long list call: Reset", |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
+    with_state!(
+        this,
+        "a long list call: Reset",
+        [entry, reset_inner as *const () as usize],
+        |host, state| {
+            host.reset();
+            state.reset(pipeline);
+        }
+    );
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
-    let _ = this;
+    let _ = (this, entry);
     S_OK
 }
 
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
-    reset_inner(this, allocator, pipeline)
+    reset_inner(this, allocator, pipeline, reset as *const () as usize)
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -1060,7 +1089,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        measure_call(this, "a long list call: ResourceBarrier", || {
+        measure_call!(
+            this,
+            "a long list call: ResourceBarrier",
+            [barrier as *const () as usize, 0],
+            || {
             if count > 0 {
                 with_state_untimed(this, |_, state| state.synced());
             }
@@ -1211,7 +1244,11 @@ pub(super) fn upscale_now(this: This, up: &Upscale) -> bool {
     let t = |a: u64| -> This { a as This };
     let (colour, output) = (t(up.colour), t(up.output));
     let mut done = false;
-    with_state(this, "a long list call: upscale", |list, state| {
+    with_state!(
+        this,
+        "a long list call: upscale",
+        [upscale_now as *const () as usize, upscale as *const () as usize],
+        |list, state| {
         let (Some(to), Some(from), Some(host)) = (
             crate::resource::host_resource(output),
             crate::resource::host_resource(colour),
@@ -1371,9 +1408,14 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
     {
-        measure_call(this, "a long list call: CopyBufferRegion", || {
-            buffer_copy(this, list, to, from, len as usize);
-        });
+        measure_call!(
+            this,
+            "a long list call: CopyBufferRegion",
+            [copy_buffer_region as *const () as usize, 0],
+            || {
+                buffer_copy(this, list, to, from, len as usize);
+            }
+        );
     }
     #[cfg(not(windows))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
@@ -1501,13 +1543,17 @@ pub(crate) static CLIPPED_COPIES: [std::sync::atomic::AtomicU64; 2] =
 pub(crate) static SELF_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline(always)]
-fn copy_resource_inner(this: This, dst: This, src: This) {
+fn copy_resource_inner(this: This, dst: This, src: This, entry: usize) {
     #[cfg(windows)]
     {
         let Some(list) = host_list(this) else {
             return;
         };
-        measure_call(this, "a long list call: CopyResource", || {
+        measure_call!(
+            this,
+            "a long list call: CopyResource",
+            [entry, copy_resource_inner as *const () as usize],
+            || {
             if let (Some(to), Some(from)) = (
                 crate::resource::host_resource(dst),
                 crate::resource::host_resource(src),
@@ -1570,15 +1616,15 @@ fn copy_resource_inner(this: This, dst: This, src: This) {
         });
     }
     #[cfg(not(windows))]
-    let _ = (this, dst, src);
+    let _ = (this, dst, src, entry);
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
-    copy_resource_inner(this, dst, src);
+    copy_resource_inner(this, dst, src, copy_resource as *const () as usize);
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
-    copy_resource_inner(this, dst, src);
+    copy_resource_inner(this, dst, src, copy_resource_x as *const () as usize);
 }
 
 /// A copy location as titles pass it, laid out as the host's: a resource,
@@ -1594,6 +1640,7 @@ pub(crate) struct CopyLocation {
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
+#[allow(clippy::too_many_arguments)] // the method's own arguments plus its entry anchor
 #[inline(always)]
 fn copy_texture_region_inner(
     this: This,
@@ -1603,6 +1650,7 @@ fn copy_texture_region_inner(
     z: u32,
     src: *const CopyLocation,
     source_box: *const [u32; 6],
+    entry: usize,
 ) {
     #[cfg(windows)]
     {
@@ -1617,7 +1665,11 @@ fn copy_texture_region_inner(
         else {
             return;
         };
-        measure_call(this, "a long list call: CopyTextureRegion", || {
+        measure_call!(
+            this,
+            "a long list call: CopyTextureRegion",
+            [entry, copy_texture_region_inner as *const () as usize],
+            || {
         let Some(to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
@@ -1881,7 +1933,7 @@ fn copy_texture_region_inner(
         });
     }
     #[cfg(not(windows))]
-    let _ = (this, dst, x, y, z, src, source_box);
+    let _ = (this, dst, x, y, z, src, source_box, entry);
 }
 
 extern "system" fn copy_texture_region(
@@ -1893,7 +1945,16 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
-    copy_texture_region_inner(this, dst, x, y, z, src, source_box);
+    copy_texture_region_inner(
+        this,
+        dst,
+        x,
+        y,
+        z,
+        src,
+        source_box,
+        copy_texture_region as *const () as usize,
+    );
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -1971,7 +2032,16 @@ extern "system" fn copy_texture_region_x(
     source_box: *const [u32; 6],
     _flags: u32,
 ) {
-    copy_texture_region_inner(this, dst, x, y, z, src, source_box);
+    copy_texture_region_inner(
+        this,
+        dst,
+        x,
+        y,
+        z,
+        src,
+        source_box,
+        copy_texture_region_x as *const () as usize,
+    );
 }
 
 extern "system" fn resolve(
@@ -1989,7 +2059,11 @@ extern "system" fn resolve(
             crate::resource::host_resource(src),
         )
     {
-        measure_call(this, "a long list call: ResolveSubresource", || {
+        measure_call!(
+            this,
+            "a long list call: ResolveSubresource",
+            [resolve as *const () as usize, 0],
+            || {
             use windows::Win32::Foundation::RECT;
             use windows::Win32::Graphics::Direct3D12::{
                 D3D12_RESOLVE_MODE_AVERAGE, ID3D12GraphicsCommandList1,
@@ -2067,7 +2141,11 @@ extern "system" fn clear_rtv(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
-        measure_call(this, "a long list call: ClearRenderTargetView", || {
+        measure_call!(
+            this,
+            "a long list call: ClearRenderTargetView",
+            [clear_rtv as *const () as usize, 0],
+            || {
             let Some(record) = crate::descriptor::rtv_record(handle) else {
                 return;
             };
@@ -2118,7 +2196,11 @@ extern "system" fn clear_dsv(
 ) {
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
-        measure_call(this, "a long list call: ClearDepthStencilView", || {
+        measure_call!(
+            this,
+            "a long list call: ClearDepthStencilView",
+            [clear_dsv as *const () as usize, 0],
+            || {
             use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
             let Some(record) = crate::descriptor::dsv_record(handle) else {
                 return;
@@ -2161,21 +2243,26 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         && dst != 0
         && src != 0
     {
-        measure_call(this, "a long list call: CopyMemoryToMemoryX", || {
-            let len = len as usize;
-            if list.place_copy(dst as usize, src as usize, len) {
-                with_state_untimed(this, |_, state| state.copied());
-                return;
-            }
-            list.defer(move || {
-                if crate::texture::committed(src as *const u8, len)
-                    && crate::texture::committed(dst as *const u8, len)
-                {
-                    // SAFETY: both ranges are committed title memory.
-                    unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+        measure_call!(
+            this,
+            "a long list call: CopyMemoryToMemoryX",
+            [copy_memory as *const () as usize, 0],
+            || {
+                let len = len as usize;
+                if list.place_copy(dst as usize, src as usize, len) {
+                    with_state_untimed(this, |_, state| state.copied());
+                    return;
                 }
-            });
-        });
+                list.defer(move || {
+                    if crate::texture::committed(src as *const u8, len)
+                        && crate::texture::committed(dst as *const u8, len)
+                    {
+                        // SAFETY: both ranges are committed title memory.
+                        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
+                    }
+                });
+            }
+        );
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
@@ -2192,9 +2279,12 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
     #[cfg(windows)]
-    with_state(this, "a long list call: DispatchX", |list, s| {
-        s.dispatch(list, x, y, z, flags)
-    });
+    with_state!(
+        this,
+        "a long list call: DispatchX",
+        [dispatch_x as *const () as usize, 0],
+        |list, s| s.dispatch(list, x, y, z, flags)
+    );
     #[cfg(not(windows))]
     let _ = (this, x, y, z, flags);
 }
@@ -2271,9 +2361,12 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
                 .bound_pipeline
                 .store(pipeline as usize, std::sync::atomic::Ordering::Relaxed);
         }
-        with_state(this, "a long list call: SetPipelineState", |_, state| {
-            state.set_pipeline(pipeline)
-        });
+        with_state!(
+            this,
+            "a long list call: SetPipelineState",
+            [set_pipeline as *const () as usize, 0],
+            |_, state| state.set_pipeline(pipeline)
+        );
     }
     #[cfg(not(windows))]
     let _ = this;
@@ -2289,37 +2382,42 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
-        measure_call(this, "a long list call: Sync", || {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            with_state_untimed(this, |_, state| state.synced());
-            // (Not where the list has nothing to wait for:
-            // `State::wait_for_writes`.)
-            let needed = wait_for_writes(this);
-            #[cfg(feature = "diagnostics")]
-            {
-                // The shapes of the title's calls, each once.
-                static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
-                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                let shape = (flags, control, address == 0);
-                if seen.len() < 64 && !seen.contains(&shape) {
-                    seen.push(shape);
-                    tracing::info!(
-                        flags = format_args!("{flags:#x}"),
-                        control = format_args!("{control:#x}"),
-                        address = format_args!("{address:#x}"),
-                        size = format_args!("{size:#x}"),
-                        "a pipeline sync"
-                    );
+        measure_call!(
+            this,
+            "a long list call: Sync",
+            [sync as *const () as usize, 0],
+            || {
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                with_state_untimed(this, |_, state| state.synced());
+                // (Not where the list has nothing to wait for:
+                // `State::wait_for_writes`.)
+                let needed = wait_for_writes(this);
+                #[cfg(feature = "diagnostics")]
+                {
+                    // The shapes of the title's calls, each once.
+                    static SEEN: std::sync::Mutex<Vec<(u32, u32, bool)>> = std::sync::Mutex::new(Vec::new());
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    let shape = (flags, control, address == 0);
+                    if seen.len() < 64 && !seen.contains(&shape) {
+                        seen.push(shape);
+                        tracing::info!(
+                            flags = format_args!("{flags:#x}"),
+                            control = format_args!("{control:#x}"),
+                            address = format_args!("{address:#x}"),
+                            size = format_args!("{size:#x}"),
+                            "a pipeline sync"
+                        );
+                    }
+                    crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
                 }
-                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                if needed {
+                    // SAFETY: the same layout; no resource named.
+                    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                    // SAFETY: an open list.
+                    unsafe { list.list.ResourceBarrier(&[barrier]) };
+                }
             }
-            if needed {
-                // SAFETY: the same layout; no resource named.
-                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                // SAFETY: an open list.
-                unsafe { list.list.ResourceBarrier(&[barrier]) };
-            }
-        });
+        );
     }
     let _ = (this, flags, control, address, size);
 }
@@ -2327,7 +2425,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
 /// Reset with console flags `(allocator, pipeline, flags)`; the flags only
 /// tune the console's command memory.
 extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: u32) -> HRESULT {
-    reset_inner(this, allocator, pipeline)
+    reset_inner(this, allocator, pipeline, reset_x as *const () as usize)
 }
 
 #[cfg(windows)]
@@ -2399,9 +2497,12 @@ extern "system" fn sample_mask_x(this: This, mask: u64) {
         return;
     }
     #[cfg(windows)]
-    with_state(this, "a long list call: OMSetSampleMaskX", |_, s| {
-        s.set_sample_mask(mask)
-    });
+    with_state!(
+        this,
+        "a long list call: OMSetSampleMaskX",
+        [sample_mask_x as *const () as usize, 0],
+        |_, s| s.set_sample_mask(mask)
+    );
     #[cfg(not(windows))]
     let _ = this;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2435,7 +2536,7 @@ extern "system" fn ignored_state(_: This) {}
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{This, with_state};
+    use super::This;
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2450,9 +2551,12 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, "a long list call: IASetPrimitiveTopology", |list, s| {
-            s.set_topology(list, topology)
-        });
+        with_state!(
+            this,
+            "a long list call: IASetPrimitiveTopology",
+            [self::topology as *const () as usize, 0],
+            |list, s| s.set_topology(list, topology)
+        );
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2461,55 +2565,78 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, "a long list call: RSSetViewports", |list, s| {
-            s.set_viewports(list, items(viewports, count))
-        });
+        with_state!(
+            this,
+            "a long list call: RSSetViewports",
+            [self::viewports as *const () as usize, 0],
+            |list, s| s.set_viewports(list, items(viewports, count))
+        );
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, "a long list call: RSSetScissorRects", |list, s| {
-            s.set_scissors(list, items(rects, count))
-        });
+        with_state!(
+            this,
+            "a long list call: RSSetScissorRects",
+            [self::scissors as *const () as usize, 0],
+            |list, s| s.set_scissors(list, items(rects, count))
+        );
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, "a long list call: OMSetBlendFactor", |list, s| {
-            // SAFETY: the title passes four floats or null.
-            s.set_blend_factor(list, unsafe { factor.as_ref() })
-        });
+        with_state!(
+            this,
+            "a long list call: OMSetBlendFactor",
+            [self::blend_factor as *const () as usize, 0],
+            |list, s| {
+                // SAFETY: the title passes four floats or null.
+                s.set_blend_factor(list, unsafe { factor.as_ref() })
+            }
+        );
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, "a long list call: OMSetStencilRef", |list, s| {
-            s.set_stencil_ref(list, reference)
-        });
+        with_state!(
+            this,
+            "a long list call: OMSetStencilRef",
+            [self::stencil_ref as *const () as usize, 0],
+            |list, s| s.set_stencil_ref(list, reference)
+        );
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, "a long list call: OMSetDepthBounds", |list, s| {
-            s.set_depth_bounds(list, min, max)
-        });
+        with_state!(
+            this,
+            "a long list call: OMSetDepthBounds",
+            [self::depth_bounds as *const () as usize, 0],
+            |list, s| s.set_depth_bounds(list, min, max)
+        );
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_state(this, "a long list call: SetDescriptorHeaps", |_, s| {
-            s.set_heaps(items(heaps, count))
-        });
+        with_state!(
+            this,
+            "a long list call: SetDescriptorHeaps",
+            [self::heaps as *const () as usize, 0],
+            |_, s| s.set_heaps(items(heaps, count))
+        );
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        with_state(
+        with_state!(
             this,
             "a long list call: SetComputeRootDescriptorTable",
-            |_, s| s.set_table(true, slot, handle),
+            [self::compute_table as *const () as usize, 0],
+            |_, s| s.set_table(true, slot, handle)
         );
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_state(
+        with_state!(
             this,
             "a long list call: SetGraphicsRootDescriptorTable",
-            |_, s| s.set_table(false, slot, handle),
+            [self::graphics_table as *const () as usize, 0],
+            |_, s| s.set_table(false, slot, handle)
         );
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_state(
+        with_state!(
             this,
             "a long list call: SetComputeRoot32BitConstants",
-            |_, s| s.set_constants(true, slot, &[value], offset),
+            [self::compute_constant as *const () as usize, 0],
+            |_, s| s.set_constants(true, slot, &[value], offset)
         );
     }
     pub(super) extern "system" fn graphics_constant(
@@ -2518,10 +2645,11 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_state(
+        with_state!(
             this,
             "a long list call: SetGraphicsRoot32BitConstants",
-            |_, s| s.set_constants(false, slot, &[value], offset),
+            [self::graphics_constant as *const () as usize, 0],
+            |_, s| s.set_constants(false, slot, &[value], offset)
         );
     }
     pub(super) extern "system" fn compute_constants(
@@ -2531,10 +2659,11 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(
+        with_state!(
             this,
             "a long list call: SetComputeRoot32BitConstants",
-            |_, s| s.set_constants(true, slot, items(values, count), offset),
+            [self::compute_constants as *const () as usize, 0],
+            |_, s| s.set_constants(true, slot, items(values, count), offset)
         );
     }
     pub(super) extern "system" fn graphics_constants(
@@ -2544,28 +2673,38 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_state(
+        with_state!(
             this,
             "a long list call: SetGraphicsRoot32BitConstants",
-            |_, s| s.set_constants(false, slot, items(values, count), offset),
+            [self::graphics_constants as *const () as usize, 0],
+            |_, s| s.set_constants(false, slot, items(values, count), offset)
         );
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_state(this, "a long list call: SetComputeRootView", |_, s| {
-            s.set_view(true, slot, address)
-        });
+        with_state!(
+            this,
+            "a long list call: SetComputeRootView",
+            [self::compute_view as *const () as usize, 0],
+            |_, s| s.set_view(true, slot, address)
+        );
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_state(this, "a long list call: SetGraphicsRootView", |_, s| {
-            s.set_view(false, slot, address)
-        });
+        with_state!(
+            this,
+            "a long list call: SetGraphicsRootView",
+            [self::graphics_view as *const () as usize, 0],
+            |_, s| s.set_view(false, slot, address)
+        );
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_state(this, "a long list call: IASetIndexBuffer", |_, s| {
-            s.set_index_buffer(unsafe { view.as_ref() })
-        });
+        with_state!(
+            this,
+            "a long list call: IASetIndexBuffer",
+            [self::index_buffer as *const () as usize, 0],
+            |_, s| s.set_index_buffer(unsafe { view.as_ref() })
+        );
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2573,13 +2712,18 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_state(this, "a long list call: IASetVertexBuffers", |_, s| {
-            if views.is_null() {
-                s.clear_vertex_buffers(start, count);
-            } else {
-                s.set_vertex_buffers(start, items(views, count));
+        with_state!(
+            this,
+            "a long list call: IASetVertexBuffers",
+            [self::vertex_buffers as *const () as usize, 0],
+            |_, s| {
+                if views.is_null() {
+                    s.clear_vertex_buffers(start, count);
+                } else {
+                    s.set_vertex_buffers(start, items(views, count));
+                }
             }
-        });
+        );
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
     /// follow the first at the render target view size (128 bytes).
@@ -2599,9 +2743,12 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, "a long list call: OMSetRenderTargets", |list, s| {
-            s.set_targets(list, &handles, depth)
-        });
+        with_state!(
+            this,
+            "a long list call: OMSetRenderTargets",
+            [self::targets as *const () as usize, 0],
+            |list, s| s.set_targets(list, &handles, depth)
+        );
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2611,15 +2758,21 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, "a long list call: DrawInstanced", |list, s| {
-            s.draw(list, vertices, instances, first, first_instance)
-        });
+        with_state!(
+            this,
+            "a long list call: DrawInstanced",
+            [self::draw as *const () as usize, 0],
+            |list, s| s.draw(list, vertices, instances, first, first_instance)
+        );
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, "a long list call: Dispatch", |list, s| {
-            s.dispatch(list, x, y, z, 0)
-        });
+        with_state!(
+            this,
+            "a long list call: Dispatch",
+            [self::dispatch as *const () as usize, 0],
+            |list, s| s.dispatch(list, x, y, z, 0)
+        );
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2629,9 +2782,12 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, "a long list call: DispatchMesh", |list, s| {
-            s.dispatch_mesh(list, x)
-        });
+        with_state!(
+            this,
+            "a long list call: DispatchMesh",
+            [self::dispatch_mesh as *const () as usize, 0],
+            |list, s| s.dispatch_mesh(list, x)
+        );
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2649,9 +2805,12 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, "a long list call: DispatchMeshX", |list, s| {
-            s.dispatch_mesh(list, x)
-        });
+        with_state!(
+            this,
+            "a long list call: DispatchMeshX",
+            [self::dispatch_mesh_x as *const () as usize, 0],
+            |list, s| s.dispatch_mesh(list, x)
+        );
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2662,9 +2821,12 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, "a long list call: DrawIndexedInstanced", |list, s| {
-            s.draw_indexed(list, indices, instances, first, base, first_instance)
-        });
+        with_state!(
+            this,
+            "a long list call: DrawIndexedInstanced",
+            [self::draw_indexed as *const () as usize, 0],
+            |list, s| s.draw_indexed(list, indices, instances, first, base, first_instance)
+        );
     }
 }
 
@@ -2740,9 +2902,14 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state(this, "a long list call: ExecuteIndirect", |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-        });
+        with_state!(
+            this,
+            "a long list call: ExecuteIndirect",
+            [execute_indirect as *const () as usize, 0],
+            |list, s| {
+                ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            }
+        );
     } else {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
@@ -2927,7 +3094,7 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
 }
 
 #[inline(always)]
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, entry: usize) {
     let wait = ValueWait {
         address,
         comparison,
@@ -2963,20 +3130,41 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             } else {
                 "a long list call: WaitValue"
             };
-            measure_call(this, op, || cut(this, wait));
+            measure_call!(
+                this,
+                op,
+                [entry, wait_for as *const () as usize],
+                || cut(this, wait)
+            );
         }
         return;
     }
+    #[cfg(not(windows))]
+    let _ = entry;
     VALUE_WAITS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+    wait_for(
+        this,
+        address,
+        comparison,
+        reference,
+        false,
+        wait_value as *const () as usize,
+    );
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(
+        this,
+        address,
+        comparison,
+        reference,
+        true,
+        wait_value64 as *const () as usize,
+    );
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2997,18 +3185,23 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     if count > 0
         && let Some(list) = host_list(this)
     {
-        measure_call(this, "a long list call: BarrierGroups", || {
-            use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-            with_state_untimed(this, |_, state| state.synced());
-            // (Not where the list has nothing to wait for:
-            // `State::wait_for_writes`.)
-            if wait_for_writes(this) {
-                // SAFETY: the same layout; no resource named.
-                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-                // SAFETY: an open list.
-                unsafe { list.list.ResourceBarrier(&[barrier]) };
+        measure_call!(
+            this,
+            "a long list call: BarrierGroups",
+            [barrier_groups as *const () as usize, 0],
+            || {
+                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+                with_state_untimed(this, |_, state| state.synced());
+                // (Not where the list has nothing to wait for:
+                // `State::wait_for_writes`.)
+                if wait_for_writes(this) {
+                    // SAFETY: the same layout; no resource named.
+                    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                    // SAFETY: an open list.
+                    unsafe { list.list.ResourceBarrier(&[barrier]) };
+                }
             }
-        });
+        );
     }
     #[cfg(not(windows))]
     let _ = (this, count);
