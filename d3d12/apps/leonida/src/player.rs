@@ -576,7 +576,7 @@ pub(crate) fn parse_find_schedule(spec: &str) -> (Duration, f64) {
     let seconds = parts
         .next()
         .flatten()
-        .filter(|s| s.is_finite() && *s >= 0.0)
+        .filter(|s| s.is_finite() && *s >= 0.0 && Duration::try_from_secs_f64(*s).is_ok())
         .unwrap_or(240.0);
     (delay, seconds)
 }
@@ -593,21 +593,34 @@ pub(crate) fn parse_probe_at(val: &str) -> Option<Duration> {
 /// Parses `<delay s>,<x>,<y>,<z>[,<hold ms>]`, rejecting malformed, empty,
 /// non-finite, or out-of-range fields so neither coordinates nor holds shift or saturate.
 fn parse_teleport(spec: &str) -> Option<(Duration, [f32; 3], u32)> {
-    let fields: Vec<f32> = if spec.contains([',', ';']) {
-        spec.split([',', ';']).map(|v| v.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>().ok()?
+    let raw: Vec<&str> = if spec.contains([',', ';']) {
+        spec.split([',', ';']).map(str::trim).collect()
     } else {
-        spec.split_whitespace().map(|v| v.parse::<f32>()).collect::<Result<Vec<_>, _>>().ok()?
+        spec.split_whitespace().collect()
     };
-    if !(4..=5).contains(&fields.len()) || !fields.iter().all(|v| v.is_finite()) {
+    if !(4..=5).contains(&raw.len()) {
         return None;
     }
-    let delay = Duration::try_from_secs_f32(fields[0].max(0.0)).ok()?;
-    let hold = match fields.get(4) {
+    let mut head = [0.0f32; 4];
+    for (dst, s) in head.iter_mut().zip(&raw[..4]) {
+        let v = s.parse::<f32>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        *dst = v;
+    }
+    let delay = Duration::try_from_secs_f32(head[0].max(0.0)).ok()?;
+    let hold = match raw.get(4) {
         None => 3000,
-        Some(&h) if f64::from(h) <= f64::from(u32::MAX) => h.max(0.0).round() as u32,
-        Some(_) => return None,
+        Some(s) => {
+            let h = s.parse::<f64>().ok()?;
+            if !h.is_finite() || h > f64::from(u32::MAX) {
+                return None;
+            }
+            h.max(0.0) as u32
+        }
     };
-    Some((delay, [fields[1], fields[2], fields[3]], hold))
+    Some((delay, [head[1], head[2], head[3]], hold))
 }
 
 /// Loads the known paths and hands the menu and the Lua API their hook.
@@ -712,10 +725,15 @@ mod tests {
         assert_eq!(parse_teleport("-2, 1, 2, 3, 500"), Some((Duration::ZERO, [1.0, 2.0, 3.0], 500)));
         assert_eq!(parse_teleport("nan, 1, 2, 3"), None);
         assert_eq!(parse_teleport("inf, 1, 2, 3"), None);
+        assert_eq!(parse_teleport("-inf, 1, 2, 3"), None);
         assert_eq!(parse_teleport("1e30, 1, 2, 3"), None);
         assert_eq!(parse_teleport("5, nan, 2, 3"), None);
         assert_eq!(parse_teleport("5, 1, 2, 3, inf"), None);
+        assert_eq!(parse_teleport("5, 1, 2, 3, -inf"), None);
         assert_eq!(parse_teleport("5, 1, 2, 3, 1e30"), None);
+        assert_eq!(parse_teleport("5, 1, 2, 3, 4294967295"), Some((Duration::from_secs(5), [1.0, 2.0, 3.0], u32::MAX)));
+        assert_eq!(parse_teleport("5, 1, 2, 3, 4294967296"), None);
+        assert_eq!(parse_teleport("5, 1, 2, 3, 1.9"), Some((Duration::from_secs(5), [1.0, 2.0, 3.0], 1)));
         assert_eq!(parse_teleport("5, 1, typo, 3, 500"), None);
         assert_eq!(parse_teleport("5, 1, , 3, 500"), None);
         assert_eq!(parse_teleport("5, 1, 2, 3, 500, 600"), None);
@@ -730,13 +748,17 @@ mod tests {
         assert_eq!(parse_find_schedule("-5, 30"), (Duration::ZERO, 30.0));
         assert_eq!(parse_find_schedule("nan, 30"), (Duration::from_secs(90), 30.0));
         assert_eq!(parse_find_schedule("inf, nan"), (Duration::from_secs(90), 240.0));
+        assert_eq!(parse_find_schedule("-inf, 30"), (Duration::from_secs(90), 30.0));
         assert_eq!(parse_find_schedule("1e30, inf"), (Duration::from_secs(90), 240.0));
+        assert_eq!(parse_find_schedule("5, 1e30"), (Duration::from_secs(5), 240.0));
+        assert_eq!(parse_find_schedule("5, 1e308"), (Duration::from_secs(5), 240.0));
         assert_eq!(parse_find_schedule("5, -1"), (Duration::from_secs(5), 240.0));
 
         assert_eq!(parse_probe_at("15.5"), Some(Duration::from_millis(15_500)));
         assert_eq!(parse_probe_at("-3"), Some(Duration::ZERO));
         assert_eq!(parse_probe_at("nan"), None);
         assert_eq!(parse_probe_at("inf"), None);
+        assert_eq!(parse_probe_at("-inf"), None);
         assert_eq!(parse_probe_at("1e30"), None);
     }
 }
