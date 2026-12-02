@@ -33,8 +33,8 @@ with the file's name and line, as in a whole-file parse; only a source that then
 second time, from the whole-file parse that reports the error.
 
 tests/test_piecewise_parse.py compares the trees, every field and position, for every Python file of the
-repository (`ast.dump(..., include_attributes=True)` for the hand-written cases and the translator), and the code
-objects for some.
+repository (`ast.dump(..., include_attributes=True)` for the hand-written cases), and the code objects for some;
+tests/test_piecewise_parse_translator.py does both for the translator.
 """
 import ast
 import importlib.util
