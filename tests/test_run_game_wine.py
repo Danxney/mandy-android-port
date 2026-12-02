@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "run_game_wine.sh"
@@ -120,6 +121,11 @@ class RunGameWineTest(unittest.TestCase):
         self.assertGreater(run_timeout(["--visible"]), 600 + 180)
         self.assertGreater(run_timeout(["--seconds", "ten"]), 600 + 180)
         self.assertEqual(run_timeout(["--seconds", "30", "--", "--seconds", "5"]), run_timeout(["--seconds", "30"]))
+        # And each run is really given it: a run_script that went back to a fixed bound would pass the checks above.
+        with mock.patch.object(subprocess, "run") as run:
+            for args in (["--visible", "--seconds", "30"], ["--visible"]):
+                self.run_script(*args)
+                self.assertEqual(run.call_args.kwargs["timeout"], run_timeout(args), args)
 
     def test_the_script_parses_is_executable_and_lf(self):
         p = subprocess.run(["bash", "-n", str(SCRIPT)], capture_output=True, text=True, timeout=60)
