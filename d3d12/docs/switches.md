@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-682 names; 642 have a sentence of a comment below, the others no comment or only a bare list.
+684 names; 644 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -648,6 +648,8 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_EFFICIENCY_MODE` | see the code |  |  |  | `leonida-hle/runtime.rs` | `LEONIDA_EFFICIENCY_MODE=1` leaves the system its choice. |
 | `LEONIDA_GAMEPAD_MOUSE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
 | `LEONIDA_IMAGE_WATCH` | see the code |  |  |  | `leonida-hle/image_watch.rs` | Diagnostics (`LEONIDA_IMAGE_WATCH`; off by default): words of the title's image, logged once a second, for what a launch's own counters say (how much of its streaming memory it uses, whether an allocation failed) where t... |
+| `LEONIDA_INPUT_RECORD` | see the code |  |  |  | `leonida-hle/modules/gameinput/tape.rs` | ... the keyboard and mouse (the stand-in pad) is taped too. - `LEONIDA_INPUT_RECORD=&lt;file&gt;` writes each change of a pad's reading, with the milliseconds since input started. - `LEONIDA_INPUT_REPLAY=&lt;file&gt;` hands the title t... |
+| `LEONIDA_INPUT_REPLAY` | see the code |  |  |  | `leonida-hle/modules/gameinput/tape.rs` | ...ad's reading, with the milliseconds since input started. - `LEONIDA_INPUT_REPLAY=&lt;file&gt;` hands the title the file's readings at their times in place of the live pads; after the last line its readings stay (a line `ms slo... |
 | `LEONIDA_KBM` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_KBM=classic` brings back the single table of before ([`super::fallback`]); `LEONIDA_KBM_DRIVE=on\|off\|auto` forces the driving table on or off (a test), `auto` being the default; `LEONIDA_KBM_SETTLE_MS` (400; 0..... |
 | `LEONIDA_KBM_DRIVE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_KBM_DRIVE=on\|off\|auto` forces the driving table on or off (a test), `auto` being the default; `LEONIDA_KBM_SETTLE_MS` (400; 0..3000) is the pause after a change. |
 | `LEONIDA_KBM_SETTLE_MS` | see the code |  |  |  | `leonida-hle/modules/gameinput/kbm.rs` | `LEONIDA_KBM_SETTLE_MS` (400; 0..3000) is the pause after a change. |

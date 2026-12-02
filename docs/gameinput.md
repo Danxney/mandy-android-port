@@ -347,8 +347,12 @@ Until the first line is due, for instance behind a leading `wait`, the live pads
 controller. A poll that comes late still gives each taped
 time its own reading, so `GetNextReading` sees a short tap; a client that only reads the current state can still
 miss one between two reads. Lines starting with `#` and
-blank lines are skipped; any other line that is not a step is counted in the log and skipped, never read as a
-disconnect. With `LEONIDA_ONE_PAD` on, every taped slot drives the one pad. The keyboard device, the mouse and the
+blank lines are skipped; any other line that is not a step is counted in the log, with the first one shown (a
+mistyped `wait` such as `WAIT` or `wait # note` is one), and skipped, never read as a disconnect. The file is UTF-8;
+a byte order mark at its start (Windows PowerShell 5.1's `Set-Content -Encoding UTF8`) is skipped, but a UTF-16
+file (its `Out-File` and `>`) is not read and the pads stay live. A line taped earlier than the one before it (two
+tapes spliced) plays with that one, so readings never go back in time, and a time past `7fffffffffffffff` is not a
+step. With `LEONIDA_ONE_PAD` on, every taped slot drives the one pad. The keyboard device, the mouse and the
 active input family stay live. `gameinput/tape.rs`, adapted from trustno1-coder/VIctory-NVIDIA `1082df39e`, whose
 tapes play the same here unless they hold a `wait`; tested by its unit tests and
 `a_taped_run_hands_the_title_the_tapes_pads_in_both_pad_modes`.

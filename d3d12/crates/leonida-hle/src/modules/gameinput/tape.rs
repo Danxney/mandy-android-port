@@ -13,7 +13,9 @@
 //! floats as their bits. Slots 0-3 are the host pads, 4 the keyboard's stand-in. In a replayed file a line
 //! `wait` holds the readings until the file `<file>.go` exists (looked for four times a second at most); the line
 //! after it plays at that moment and the ones after that keep their spacing, so a script can start the taped
-//! play once a save has loaded, whatever the load took. Lines starting with `#`, and blank ones, are skipped.
+//! play once a save has loaded, whatever the load took. Lines starting with `#`, and blank ones, are skipped,
+//! as is a UTF-8 byte order mark at the start. A line earlier than the one before it plays with that one, so the
+//! readings handed out never go back in time; times past `i64::MAX` ms are not a step.
 //! A file of VIctory-NVIDIA's plays the same, but for the timing after a `wait`.
 use std::fs::File;
 use std::io::Write;
@@ -97,7 +99,10 @@ impl Tape {
             Tape::Replay(replay) => replay.apply(ms, pads),
             Tape::Record { file, last } => {
                 for slot in 0..pads.len() {
-                    if last.is_some_and(|last| last[slot] == pads[slot]) {
+                    // Unchanged: equal, or the same bits (`NaN != NaN`: a held NaN would be written at every poll).
+                    if last.is_some_and(|last| {
+                        last[slot] == pads[slot] || bits(last[slot]) == bits(pads[slot])
+                    }) {
                         continue;
                     }
                     // Written unbuffered, line by line: a run that crashes keeps its tape up to the crash.
@@ -114,10 +119,13 @@ impl Replay {
     fn open(path: &Path) -> std::io::Result<Replay> {
         let text = std::fs::read_to_string(path)?;
         let (steps, bad) = steps(&text);
-        if bad > 0 {
+        if let Some(first) = bad.first() {
+            // The first one shown: a `wait` mistyped (`WAIT`, `wait # note`) would otherwise only be a count,
+            // and the replay would start at once.
             tracing::warn!(
-                lines = bad,
-                "input replay: lines that are not a step, skipped"
+                lines = bad.len(),
+                first = *first,
+                "input replay: lines that are not a step (nor `wait`), skipped"
             );
         }
         tracing::info!(path = %path.display(), steps = steps.len(), "input replayed from a file");
@@ -161,10 +169,13 @@ impl Replay {
                     self.asked = None;
                 }
                 Step::Set { ms: at, slot, pad } => {
-                    let due = at as i64 + self.shift;
+                    // `at` is at most `i64::MAX` (`step`); saturating, as a `wait` can shift it forward.
+                    let due = (at as i64).saturating_add(self.shift);
                     if due > ms as i64 {
                         break;
                     }
+                    // A step taped earlier than the one before it (two tapes spliced) plays with that one.
+                    let due = time.map_or(due, |t| due.max(t));
                     if let Some(t) = time.filter(|&t| t != due) {
                         passed.push((t.max(0) as u64, self.now));
                     }
@@ -189,12 +200,10 @@ impl Replay {
     }
 }
 
-/// One line of a tape.
-fn text(ms: u64, slot: usize, pad: Option<PadState>) -> String {
-    match pad {
-        None => format!("{ms:x} {slot:x} -"),
-        Some(p) => format!(
-            "{ms:x} {slot:x} {:x} {:x} {:x} {:x} {:x} {:x} {:x}",
+/// A reading as the words of a tape line: the buttons, then the floats as their bits.
+fn bits(pad: Option<PadState>) -> Option<[u32; 7]> {
+    pad.map(|p| {
+        [
             p.buttons,
             p.left_trigger.to_bits(),
             p.right_trigger.to_bits(),
@@ -202,13 +211,25 @@ fn text(ms: u64, slot: usize, pad: Option<PadState>) -> String {
             p.left_y.to_bits(),
             p.right_x.to_bits(),
             p.right_y.to_bits(),
-        ),
+        ]
+    })
+}
+
+/// One line of a tape.
+fn text(ms: u64, slot: usize, pad: Option<PadState>) -> String {
+    match bits(pad) {
+        None => format!("{ms:x} {slot:x} -"),
+        Some([b, lt, rt, lx, ly, rx, ry]) => {
+            format!("{ms:x} {slot:x} {b:x} {lt:x} {rt:x} {lx:x} {ly:x} {rx:x} {ry:x}")
+        }
     }
 }
 
-/// A tape's steps, and how many lines were neither a step nor skippable.
-fn steps(text: &str) -> (Vec<Step>, usize) {
-    let mut bad = 0;
+/// A tape's steps, and the lines that were neither a step nor skippable.
+fn steps(text: &str) -> (Vec<Step>, Vec<&str>) {
+    let mut bad = Vec::new();
+    // Windows PowerShell 5.1 (`Set-Content -Encoding UTF8`) starts a file with one; it would hide the first line.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let steps = text
         .lines()
         .map(str::trim)
@@ -219,7 +240,9 @@ fn steps(text: &str) -> (Vec<Step>, usize) {
             } else {
                 step(l)
             };
-            bad += usize::from(step.is_none());
+            if step.is_none() {
+                bad.push(l);
+            }
             step
         })
         .collect();
@@ -228,7 +251,10 @@ fn steps(text: &str) -> (Vec<Step>, usize) {
 
 fn step(line: &str) -> Option<Step> {
     let words: Vec<&str> = line.split_whitespace().collect();
-    let ms = u64::from_str_radix(words.first()?, 16).ok()?;
+    // Kept within `i64`, as a replay shifts the times by a signed offset.
+    let ms = u64::from_str_radix(words.first()?, 16)
+        .ok()
+        .filter(|&ms| ms <= i64::MAX as u64)?;
     let slot = usize::from_str_radix(words.get(1)?, 16)
         .ok()
         .filter(|&s| s <= PADS)?;
@@ -312,12 +338,88 @@ mod tests {
             ]
         );
         // Slot 5, a short and a long reading, a bad time, a bad word: never a disconnect.
-        assert_eq!(bad, 5);
+        assert_eq!(bad.len(), 5);
+        assert_eq!(bad[0], "10 5 -");
+    }
+
+    #[test]
+    fn a_byte_order_mark_does_not_hide_the_first_line() {
+        // As Windows PowerShell 5.1 writes UTF-8: a tape cut with a leading `wait` must still wait.
+        let (steps, bad) = steps("\u{feff}wait\r\n10 0 -\r\n");
+        assert_eq!(bad, [""; 0]);
+        assert_eq!(
+            steps,
+            [
+                Step::Wait,
+                Step::Set {
+                    ms: 0x10,
+                    slot: 0,
+                    pad: None
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn times_past_i64_are_not_steps_and_the_largest_never_overflow() {
+        let (_, bad) = steps("8000000000000000 0 -\nffffffffffffffff 0 -\n");
+        assert_eq!(bad.len(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("far.tape.go");
+        let a = pad(0x4, 0.0);
+        // After the wait the tape is shifted forward by the poll's time: the last step must not wrap to the past.
+        let tape = [
+            "wait".to_string(),
+            text(0, 4, Some(a)),
+            text(i64::MAX as u64, 4, None),
+        ]
+        .join("\n");
+        let mut r = replay(&tape, go.clone());
+        std::fs::write(&go, "").unwrap();
+        let mut pads = [None; PADS + 1];
+        r.apply(300, &mut pads);
+        r.apply(60_000, &mut pads);
+        assert_eq!(pads[PADS], Some(a));
+    }
+
+    #[test]
+    fn a_step_taped_before_the_one_ahead_of_it_plays_with_that_one() {
+        // Two tapes spliced: 100 ms, then 50 ms, then 200 ms.
+        let (a, b, c) = (pad(0x4, 0.0), pad(0x8, 0.0), pad(0x10, 0.0));
+        let tape = [
+            text(100, 4, Some(a)),
+            text(50, 4, Some(b)),
+            text(200, 4, Some(c)),
+        ]
+        .join("\n");
+        let mut r = replay(&tape, missing());
+        let mut pads = [None; PADS + 1];
+        let only = |p| [None, None, None, None, Some(p)];
+        // Never a reading stamped before the one handed out ahead of it.
+        assert_eq!(r.apply(150, &mut pads), [(100, only(b))]);
+        assert_eq!(r.apply(200, &mut pads), [(200, only(c))]);
+    }
+
+    #[test]
+    fn a_held_nan_reading_is_written_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nan.tape");
+        let mut odd = pad(0, 0.0);
+        odd.left_trigger = f32::NAN;
+        let mut tape = Tape::record(&path).unwrap();
+        for ms in [0, 8, 16] {
+            let mut pads = [None, None, None, None, Some(odd)];
+            tape.apply(ms, &mut pads);
+        }
+        drop(tape);
+        // The header and the five slots of the first poll: `NaN != NaN` is no change.
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(written.lines().count(), 1 + 5);
     }
 
     fn replay(text: &str, go: PathBuf) -> Replay {
         let (steps, bad) = steps(text);
-        assert_eq!(bad, 0);
+        assert_eq!(bad, [""; 0]);
         Replay::new(steps, go)
     }
 
