@@ -617,6 +617,58 @@ class Mutation(unittest.TestCase):
         self.assertIsNone(r["mutations"])
         self.assertNotIn("mutations", rg.report(r))
 
+    def test_a_broken_suite_in_a_mixed_run_is_does_not_build_not_not_caught(self):
+        # A PR with red-to-green targets in both Rust and Python: undoing the second Rust hunk breaks the Rust
+        # build while the Python target still passes, so that hunk must be reported as `does not build`.
+        repo = Repo(self)
+        repo.commit("base", {"d3d12/crates/foo/Cargo.toml": '[package]\nname = "foo"\n',
+                             "d3d12/crates/foo/src/lib.rs": self.BASE,
+                             "tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": self.BASE.replace("    1\n", "    2\n").replace(
+            "    5\n", "    6\n").replace("fn value_is_one() {\n        assert_eq!(super::value(), 1);",
+                                          "fn value_is_two() {\n        assert_eq!(super::value(), 2);"),
+                            "tools/bar.py": "def two():\n    return 2\n",
+                            "tests/test_bar.py": Python.TEST})
+        broken_build = ("if fns.get('value') == '2' and fns.get('spare') == '5':\n"
+                        "    print('error[E0425]: cannot find value `x` in this scope')\n"
+                        "    sys.exit(101)\n")
+        stub = os.path.join(repo.tmp.name, "cargo_broken_mut.py")
+        with open(stub, "w", encoding="utf-8", newline="\n") as f:
+            f.write(STUB_CARGO.replace('print("     Running', broken_build + 'print("     Running'))
+        code, r, _ = repo.run("--mutate", "--cargo", stub)
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        by_key = {(m["file"], m["line"]): m["result"] for m in r["mutations"]}
+        self.assertEqual(by_key[("d3d12/crates/foo/src/lib.rs", 2)], "caught", r["mutations"])
+        self.assertEqual(by_key[("d3d12/crates/foo/src/lib.rs", 17)], "does not build", r["mutations"])
+        self.assertEqual(by_key[("tools/bar.py", 2)], "caught", r["mutations"])
+
+    def test_a_python_import_failure_with_another_passing_suite_is_does_not_build(self):
+        # Two Python test files both go red -> green. Undoing the helper definition in `tools/a.py` breaks
+        # `tests/test_a.py` at import time while `tests/test_b.py` still passes -> `does not build`.
+        base_a = ("def helper():\n    return 1\n" + "".join(f"# padding {i}\n" for i in range(10))
+                  + "\nVALUE = helper()\n")
+        pr_a = (base_a
+                .replace("def helper():\n    return 1\n", "def two():\n    return 2\n")
+                .replace("VALUE = helper()\n", "VALUE = two()\n"))
+        test_a = ("import os, sys, unittest\n"
+                  "sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools'))\n"
+                  "import a\n\n\nclass TA(unittest.TestCase):\n    def test_a(self):\n        self.assertEqual(a.VALUE, 2)\n")
+        test_b = ("import os, sys, unittest\n"
+                  "sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'tools'))\n"
+                  "import b\n\n\nclass TB(unittest.TestCase):\n    def test_b(self):\n        self.assertEqual(b.VALUE, 2)\n")
+        repo = Repo(self)
+        repo.commit("base", {"tools/a.py": base_a, "tools/b.py": "VALUE = 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/a.py": pr_a, "tools/b.py": "VALUE = 2\n",
+                            "tests/test_a.py": test_a, "tests/test_b.py": test_b})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        by_key = {(m["file"], m["line"]): m["result"] for m in r["mutations"]}
+        self.assertEqual(by_key[("tools/a.py", 1)], "does not build", r["mutations"])
+        self.assertEqual(by_key[("tools/a.py", 14)], "does not build", r["mutations"])
+        self.assertEqual(by_key[("tools/b.py", 1)], "caught", r["mutations"])
+
 
 class CompilerCrash(unittest.TestCase):
     def fixed_repo(self):
