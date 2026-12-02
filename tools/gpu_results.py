@@ -41,6 +41,13 @@ DEFAULT_FOLDER = os.path.join(ROOT, "gpu-test-results")
 REQUIRED = ("GPU", "Driver", "OS", "Commit")
 # A key has no comma: a sentence that happens to hold a colon is not a field.
 FIELD = re.compile(r"^([A-Za-z][^:,\n]{0,60}?):(?:[ \t]+|$)")
+# Two headings of the records read the way they are written, with a comma or a qualifier in the key:
+# `run_gpu_tests.py, 256 fixtures; 265 shaders translated:` and `Failed in all three full runs, ...:`.
+HEADING = re.compile(r"^((?:run_gpu_tests\.py|Failed)\b[^\n]*?):(?:[ \t]+|$)")
+# Keys older records use for a required field: `OS/host:`, and `Baseline:` for the commit that was built.
+ALIASES = {"OS": ("OS/host",), "Commit": ("Baseline",)}
+# A record that covers two adapters in one file has no single GPU or Driver field to read.
+MULTI_ADAPTER = ("PR1608-Radeon860M-RTX5060Laptop-Win11.txt",)
 COUNTS = re.compile(r"(\d+)\s*/\s*(\d+)\s+passed(?:\s*,\s*(\d+)\s+skipped)?(?:\s*,\s*(\d+)\s+failed)?")
 FIXTURE = r"(?:cs|ps|vs|ms|gs|hs|ds)_[a-z0-9_]+"
 FAILED_LEAD = re.compile(rf"^(?:[-*]\s+)?({FIXTURE}(?:\s*(?:,|/|&|and|,\s*and)\s*{FIXTURE})*)")
@@ -55,7 +62,7 @@ def parse_fields(text):
     that are no field continue the one before."""
     fields = []
     for line in text.splitlines():
-        m = FIELD.match(line)
+        m = HEADING.match(line) or FIELD.match(line)
         if m:
             fields.append([m.group(1).strip(), line[m.end():].strip()])
         elif fields:
@@ -122,7 +129,9 @@ def parse_runs(fields):
     for key, value in fields:
         if not key.startswith("run_gpu_tests.py"):
             continue
-        key_label = key[len("run_gpu_tests.py"):].strip(" ()")
+        key_label = key[len("run_gpu_tests.py"):].strip()
+        if key_label.startswith("(") and key_label.endswith(")"):
+            key_label = key_label[1:-1].strip()
         for line in value.splitlines():
             m = COUNTS.search(line)
             if not m:
@@ -147,7 +156,7 @@ def parse_failed(fields):
     can start with a fixture that passes (`cs_d and cs_e pass with #N applied`)."""
     names = []
     for key, value in fields:
-        if key != "Failed" or value.lower().startswith("none"):
+        if not re.match(r"Failed\b", key) or value.lower().startswith("none"):
             continue
         for number, line in enumerate(value.splitlines()):
             line = line.strip()
@@ -166,6 +175,10 @@ def parse_record(path):
     first = {}
     for key, value in fields:
         first.setdefault(key, value)
+    for key, others in ALIASES.items():
+        for other in others:
+            if not first.get(key) and first.get(other):
+                first[key] = first[other]
     gpu, family = gpu_name(first.get("GPU", ""))
     commit = HASH.search(first.get("Commit", ""))
     subgroup = re.search(r"(\d+)\s*\.\.\s*(\d+)", first.get("Subgroup", "") + "\n" + first.get("GPU", ""))
@@ -181,6 +194,9 @@ def parse_record(path):
         "problems": [f"no {key} field" for key in REQUIRED if not first.get(key)],
         "notes": [],
     }
+    if os.path.basename(path) in MULTI_ADAPTER and record["problems"]:
+        record["notes"].append("two adapters in one record, " + ", ".join(record["problems"]))
+        record["problems"] = []
     if first.get("Commit") and not commit:
         record["problems"].append("the Commit field has no commit hash")
     if not runs:
@@ -259,6 +275,16 @@ def show_run(run):
             + ("" if run["failed"] is None else f" {run['failed']}f"))
 
 
+def failed_cell(record, none):
+    """The fixtures a record lists as failed; `unparsed` when a run reports failures and none could be read, so
+    that a record is not shown as clean for want of a recognised heading."""
+    if record["failed"]:
+        return ", ".join(record["failed"]) if none == "-" else ", ".join(f"`{name}`" for name in record["failed"])
+    if any(run["failed"] for run in record["runs"]):
+        return "unparsed"
+    return none
+
+
 def print_text(report):
     records = report["records"]
     print(f"{len(records)} record(s): " + ", ".join(f"{v} {n}" for v, n in report["vendors"].items()))
@@ -269,7 +295,7 @@ def print_text(report):
     for r in sorted(records, key=lambda r: (r["vendor"], r["gpu"], r["file"])):
         rows.append((r["file"], r["gpu"] + (f" ({r['family']})" if r["family"] else ""), r["driver"],
                      "?" if r["behind"] is None else str(r["behind"]), show_run(run_of(r, "native")),
-                     show_run(run_of(r, "emulated")), ", ".join(r["failed"]) or "-"))
+                     show_run(run_of(r, "emulated")), failed_cell(r, "-")))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]) - 1)]
     for row in rows:
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)) + "  " + row[-1])
@@ -305,7 +331,7 @@ def print_markdown(report, folder_url):
             f"[{cell(r['file'])}]({folder_url}/{r['file']})",
             cell(r["gpu"] + (f" ({r['family']})" if r["family"] else "")), cell(r["driver"]), cell(r["os"]),
             f"`{r['commit'][:9]}`" if r["commit"] else "?", show_run(run_of(r, "native")),
-            show_run(run_of(r, "emulated")), ", ".join(f"`{name}`" for name in r["failed"]) or "none")) + " |")
+            show_run(run_of(r, "emulated")), failed_cell(r, "none"))) + " |")
 
 
 def main(argv=None):

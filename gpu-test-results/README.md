@@ -21,6 +21,11 @@ files here are the examples; these are the fields `tools/gpu_results.py` reads:
 | `Skipped:` | Why the skipped ones were skipped |
 | `Notes:` | Anything else, as `- ` lines; say here if it was AI-assisted |
 
+Older records say `OS/host:` for the system and `Baseline:` for the commit; the tool reads those when `OS:` or
+`Commit:` is missing. The headings `run_gpu_tests.py, 256 fixtures; ...:` and `Failed in all runs, ...:`, and a
+qualified `Failed (in both profiles):`, count as the run and failed fields. A record whose runs report failures but
+whose fixtures could not be read is shown as `unparsed`, not as clean.
+
 Other fields (`build.py:`, `check.py:`, `ctest:`, `CPU:`, `RAM:` and so on) are kept as written. A run of a few
 selected tests says so, as docs/testing.md asks.
 

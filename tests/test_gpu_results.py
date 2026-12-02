@@ -183,6 +183,50 @@ class ParseTest(RecordsCase):
         # A field that is there but empty is as good as missing.
         self.assertEqual(self.parse("GPU: AMD Z\nDriver:\nOS: o\nCommit: abcdef0\n")["problems"], ["no Driver field"])
 
+    def test_a_heading_may_hold_a_comma_or_a_qualifier(self):
+        # The layouts of V100-SXM2.txt and RTX5070-61692-Windows.txt, with invented numbers.
+        r = self.parse("GPU: NVIDIA X (Zeta)\nDriver: d 1\nOS: o\nCommit: abcdef0\n"
+                       "run_gpu_tests.py, 12 fixtures; 13 shaders translated, 12 pass spirv-val in every run:\n"
+                       "            native:                 8/12 passed, 3 skipped, 1 failed\n"
+                       "            LEONIDA_W64_EMULATE=1:  9/12 passed, 2 skipped, 1 failed\n\n"
+                       "Failed in all runs, reproduced once with --filter cs_one:\n"
+                       "  cs_one: exit 1: 63 bad\n")
+        self.assertEqual([(run["mode"], run["passed"], run["failed"]) for run in r["runs"]],
+                         [("native", 8, 1), ("emulated", 9, 1)])
+        self.assertEqual((r["failed"], r["notes"]), (["cs_one"], []))
+        r = self.parse(record(failed="none") + "Failed (in both profiles):\n- cs_two:\n  6 of 64 words differ\n"
+                       "- ps_three:\n  exit 1\n")
+        self.assertEqual(r["failed"], ["cs_two", "ps_three"])
+        # A line that starts with another word is no heading, and one that says none stays none.
+        self.assertEqual(self.parse(record(failed="none") + "Failures were seen: cs_nope\n")["failed"], [])
+
+    def test_older_records_name_the_os_and_the_commit_differently(self):
+        r = self.parse("GPU: AMD Z\nDriver: d 1\nOS/host:    Ubuntu 26.04, kernel 7.0\nBaseline: "
+                       "02f71ccfe78160997a02950607be583af87e1180\n")
+        self.assertEqual((r["problems"], r["os"], r["commit"]),
+                         ([], "Ubuntu 26.04", "02f71ccfe78160997a02950607be583af87e1180"))
+        # The real field wins when both are there.
+        self.assertEqual(self.parse("GPU: A\nDriver: d\nOS: o\nCommit: abcdef0\nBaseline: 1234567\n")["commit"],
+                         "abcdef0")
+
+    def test_a_record_of_two_adapters_is_noted_not_failed(self):
+        text = "Commit: abcdef0\nOS: o\nAMD Radeon X: driver 1.2\nNVIDIA Y: driver 3.4\n"
+        self.assertEqual(self.parse(text, name="other.txt")["problems"], ["no GPU field", "no Driver field"])
+        r = self.parse(text, name=gpu_results.MULTI_ADAPTER[0])
+        self.assertEqual(r["problems"], [])
+        self.assertIn("two adapters in one record, no GPU field, no Driver field", r["notes"])
+
+    def test_failures_without_a_name_are_not_shown_as_clean(self):
+        r = self.parse(record(runs="native: 1/9 passed, 0 skipped, 8 failed", failed="eight of them, see below"))
+        self.assertEqual((r["failed"], gpu_results.failed_cell(r, "-"), gpu_results.failed_cell(r, "none")),
+                         ([], "unparsed", "unparsed"))
+        clean = self.parse(record())
+        self.assertEqual((gpu_results.failed_cell(clean, "-"), gpu_results.failed_cell(clean, "none")),
+                         ("-", "none"))
+        named = self.parse(record(failed="cs_only: bad", runs="native: 1/9 passed, 0 skipped, 8 failed"))
+        self.assertEqual((gpu_results.failed_cell(named, "-"), gpu_results.failed_cell(named, "none")),
+                         ("cs_only", "`cs_only`"))
+
     def test_the_first_field_of_a_name_is_the_records(self):
         # A record can quote another one further down; the header block comes first.
         r = self.parse(record(gpu="AMD First (RDNA9)", commit="abcdef0")
@@ -340,7 +384,8 @@ class RepositoryRecordsTest(unittest.TestCase):
             record_ = gpu_results.parse_record(path)
             with self.subTest(record=record_["file"]):
                 self.assertEqual(record_["problems"], [], "gpu-test-results/README.md has the fields a record needs")
-                self.assertTrue(record_["gpu"] and record_["driver"] and record_["os"] and record_["commit"])
+                if record_["file"] not in gpu_results.MULTI_ADAPTER:
+                    self.assertTrue(record_["gpu"] and record_["driver"] and record_["os"] and record_["commit"])
 
     def test_the_default_folder_is_the_repositorys(self):
         out, err = io.StringIO(), io.StringIO()
