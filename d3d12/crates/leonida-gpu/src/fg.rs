@@ -1246,10 +1246,18 @@ fn should_poll_options(set: Option<u32>, count: u32, has_inputs: bool, had_input
 }
 
 /// Effective frames to ask DLSS-G to generate (`0`: `DLSSGMode::eOff`). Stays `0` until the first
-/// present resolves live host copies for both depth and motion vectors, so Streamline does not
-/// warn `missing common constants` on menu/loading presents or fallback passes without host
-/// copies, and `Follow` does not pace menus.
-fn effective_frames(asked: u32, most: u32, has_inputs: bool) -> u32 {
+/// mapped present resolves live host copies for both depth and motion vectors, so Streamline does
+/// not warn `missing common constants` on menu/loading presents or fallback passes without host
+/// copies, and `Follow` does not pace menus. On an unmapped marker present (`mapped == false`),
+/// enabling is deferred (keeping `current` if already on, or `0` if off), while disabling
+/// (`asked == 0`) still applies immediately.
+fn effective_frames(asked: u32, most: u32, has_inputs: bool, mapped: bool, current: Option<u32>) -> u32 {
+    if asked == 0 {
+        return 0;
+    }
+    if !mapped {
+        return current.unwrap_or(0);
+    }
     if has_inputs { asked.min(most) } else { 0 }
 }
 
@@ -1265,26 +1273,16 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     let mut s = fg.state.lock().unwrap_or_else(|e| e.into_inner());
     let count = FRAME.load(Ordering::Relaxed);
     // With `LEONIDA_FG_MARKERS=1`: the Reflex frame the title's present took, whose simulation
-    // and submission markers were sent on the title's threads. Resolve before arming DLSS-G,
-    // `Follow`, or `hudless` so an unmapped present never enables generation without constants.
+    // and submission markers were sent on the title's threads. Resolve before polling options so
+    // an unmapped present never arms DLSS-G or `Follow`, while still allowing disable and pacing
+    // cleanup below.
     let marking = markers_on();
     THREADS[T_HOST].store(crate::host::thread_id(), Ordering::Relaxed);
-    let index = if marking {
-        match reflex_index(frame) {
-            Some(index) => index,
-            None => {
-                add(N::Unmapped, 1);
-                TAGGED.swap(false, Ordering::Relaxed);
-                LAST_FRESH.store(false, Ordering::Relaxed);
-                return;
-            }
-        }
-    } else {
-        count
-    };
+    let index = if marking { reflex_index(frame) } else { Some(count) };
+    let mapped = index.is_some();
     let latest = *LATEST.lock().unwrap_or_else(|e| e.into_inner());
     // Said once: nothing has come from an upscale or G-buffer pass yet.
-    if latest.is_none() && count == 600 {
+    if mapped && latest.is_none() && count == 600 {
         tracing::warn!(
             "frame generation: neither an upscale nor a G-buffer pass has handed over depth and motion vectors in 600 presents, and no frame is generated until one does (menus and loading screens have neither)"
         );
@@ -1293,19 +1291,23 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     // are a frame old at a present with no new upscale, and the title may have let the
     // resource go since (with ray tracing on it makes and frees buffers all the time);
     // `host_copy` would make a copy of whatever lies there now.
-    let found = resolve_latest(latest, |title| {
-        let this = title as crate::object::This;
-        if this.is_null() || !crate::resource::is_resource(this) {
-            return None;
-        }
-        let copy = crate::resource::made_copy(this)?;
-        let state = crate::host::legal_state(&copy.texture, copy.state.load(Ordering::Relaxed));
-        Some((copy, state))
-    });
+    let found = if mapped {
+        resolve_latest(latest, |title| {
+            let this = title as crate::object::This;
+            if this.is_null() || !crate::resource::is_resource(this) {
+                return None;
+            }
+            let copy = crate::resource::made_copy(this)?;
+            let state = crate::host::legal_state(&copy.texture, copy.state.load(Ordering::Relaxed));
+            Some((copy, state))
+        })
+    } else {
+        None
+    };
     let has_inputs = s.had_inputs || found.is_some();
-    // The amount, at the first present, when the first present resolves both host copies, and
-    // whenever the menu changed it (looked at twice a second or so): no restart, the proxy swap
-    // chain stays.
+    // The amount, at the first present, when the first mapped present resolves both host copies,
+    // and whenever the menu changed it (looked at twice a second or so): no restart, the proxy
+    // swap chain stays.
     if should_poll_options(s.set, count, has_inputs, s.had_inputs) {
         s.had_inputs |= has_inputs;
         let asked = wanted_now();
@@ -1317,9 +1319,9 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 _ => 1,
             };
         }
-        let want = effective_frames(asked, s.most, has_inputs);
+        let want = effective_frames(asked, s.most, has_inputs, mapped, s.set);
         if s.set != Some(want) {
-            if has_inputs && want != asked {
+            if mapped && has_inputs && want != asked {
                 tracing::warn!(asked = asked + 1, given = want + 1, "frame generation: more than this card generates; its most is used");
             }
             let options = sl::DLSSGOptions {
@@ -1329,7 +1331,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 ..Default::default()
             };
             let r = fg.sl.dlssg_set_options(&VIEWPORT, &options);
-            if !has_inputs && asked > 0 {
+            if want == 0 && asked > 0 {
                 tracing::info!(
                     result = %r,
                     asked = asked + 1,
@@ -1341,6 +1343,7 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
             s.set = Some(want);
             if want == 0 {
                 SHOWN.store(1, Ordering::Relaxed);
+                let _ = hudless_at_present(false, None);
             }
         }
     }
@@ -1359,11 +1362,13 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
             }
             s.follow = Follow::default();
             None
-        } else {
+        } else if mapped {
             s.follow.present(std::time::Instant::now())
+        } else {
+            None
         };
         // Given again when the frames shown per rendered one changed since (focus back, say).
-        let again = (moved.is_none() && s.follow.limit != 0 && s.follow.sent_shown != shown).then_some(s.follow.limit);
+        let again = (mapped && moved.is_none() && s.follow.limit != 0 && s.follow.sent_shown != shown).then_some(s.follow.limit);
         if let Some(rendered_us) = moved.or(again) {
             s.follow.sent_shown = shown;
             let reflex = sl::ReflexOptions {
@@ -1380,6 +1385,12 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
             );
         }
     }
+    let Some(index) = index else {
+        add(N::Unmapped, 1);
+        TAGGED.swap(false, Ordering::Relaxed);
+        LAST_FRESH.store(false, Ordering::Relaxed);
+        return;
+    };
     // The picture without the interface: looked for in the draws from now on while frames are
     // generated, and the copy that belongs to this present.
     let hudless = hudless_at_present(s.set.is_some_and(|want| want > 0), presented);
@@ -2187,12 +2198,26 @@ mod defer_enable_tests {
 
     #[test]
     fn stays_off_until_first_inputs_then_clamps_to_card_max() {
-        assert_eq!(effective_frames(1, 5, false), 0);
-        assert_eq!(effective_frames(3, 1, false), 0);
-        assert_eq!(effective_frames(0, 5, false), 0);
-        assert_eq!(effective_frames(1, 5, true), 1);
-        assert_eq!(effective_frames(5, 2, true), 2);
-        assert_eq!(effective_frames(0, 5, true), 0);
+        assert_eq!(effective_frames(1, 5, false, true, None), 0);
+        assert_eq!(effective_frames(3, 1, false, true, Some(0)), 0);
+        assert_eq!(effective_frames(0, 5, false, true, Some(0)), 0);
+        assert_eq!(effective_frames(1, 5, true, true, Some(0)), 1);
+        assert_eq!(effective_frames(5, 2, true, true, Some(0)), 2);
+        assert_eq!(effective_frames(0, 5, true, true, Some(2)), 0);
+    }
+
+    #[test]
+    fn unmapped_present_blocks_enable_but_allows_disable() {
+        // Before arming: an unmapped present stays off even when asked > 0.
+        assert_eq!(effective_frames(1, 5, false, false, None), 0);
+        assert_eq!(effective_frames(2, 5, false, false, Some(0)), 0);
+        // After arming and turning off: re-enabling waits for a mapped present.
+        assert_eq!(effective_frames(1, 5, true, false, Some(0)), 0);
+        // While already generating: transient unmapped presents keep the current mode (no churn),
+        // but an explicit off request (asked == 0) disables immediately.
+        assert_eq!(effective_frames(1, 5, true, false, Some(1)), 1);
+        assert_eq!(effective_frames(2, 5, true, false, Some(1)), 1);
+        assert_eq!(effective_frames(0, 5, true, false, Some(1)), 0);
     }
 
     #[test]
@@ -2219,7 +2244,7 @@ mod defer_enable_tests {
         let found = resolve_latest(first, |_| Option::<u32>::None);
         let has_inputs = had_inputs || found.is_some();
         assert!(!has_inputs);
-        assert_eq!(effective_frames(1, 5, has_inputs), 0);
+        assert_eq!(effective_frames(1, 5, has_inputs, true, Some(0)), 0);
         assert!(!should_poll_options(Some(0), 17, has_inputs, had_inputs));
         assert!(!had_inputs);
 
@@ -2227,7 +2252,7 @@ mod defer_enable_tests {
         let found = resolve_latest(first, |h| (h == 0x1000).then_some(1u32));
         let has_inputs = had_inputs || found.is_some();
         assert!(!has_inputs);
-        assert_eq!(effective_frames(1, 5, has_inputs), 0);
+        assert_eq!(effective_frames(1, 5, has_inputs, true, Some(0)), 0);
 
         // Both host copies resolve -> arms immediately on a non-multiple-of-8 present.
         let found = resolve_latest(first, |h| Some(h as u32));
@@ -2235,13 +2260,13 @@ mod defer_enable_tests {
         assert!(has_inputs);
         assert!(should_poll_options(Some(0), 19, has_inputs, had_inputs));
         had_inputs |= has_inputs;
-        assert_eq!(effective_frames(1, 5, has_inputs), 1);
+        assert_eq!(effective_frames(1, 5, has_inputs, true, Some(0)), 1);
 
         // Later transient lookup miss does not disarm or churn options.
         let found = resolve_latest(first, |_| Option::<u32>::None);
         let has_inputs = had_inputs || found.is_some();
         assert!(has_inputs);
-        assert_eq!(effective_frames(1, 5, has_inputs), 1);
+        assert_eq!(effective_frames(1, 5, has_inputs, true, Some(1)), 1);
     }
 }
 
