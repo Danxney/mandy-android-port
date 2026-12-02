@@ -231,6 +231,21 @@ class Python(unittest.TestCase):
             "import bar\n\n\nclass T(unittest.TestCase):\n    def test_two(self):\n"
             "        self.assertEqual(bar.two(), 2)\n")
 
+    def test_a_rejected_merge_does_not_run_the_base_as_green(self):
+        repo = Repo(self)
+        repo.git("config", "commit.gpgsign", "false")
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n",
+                             "tests/test_bar.py": self.TEST.replace("bar.two(), 2", "bar.two(), 1")})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": self.TEST})
+        # Both tests have the same name. The old base test would pass if run as green after Git refuses the merge.
+        repo.git("config", "merge.verifySignatures", "true")
+        code, r, err = repo.run("--no-cargo")
+        self.assertEqual(code, 2, (r, err))
+        self.assertIsNone(r)
+        self.assertIn("git merge --no-commit --no-ff", err)
+        self.assertNotIn("green side...", err)
+
     def test_a_python_fix_with_its_test_goes_red_then_green(self):
         repo = Repo(self)
         repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
