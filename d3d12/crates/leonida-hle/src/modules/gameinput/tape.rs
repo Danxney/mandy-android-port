@@ -178,7 +178,10 @@ impl Replay {
         if let Some(t) = time {
             passed.push((t.max(0) as u64, self.now));
         }
-        *pads = self.now;
+        // Until the first step is due (a leading `wait`, say) the tape has said nothing yet: the live pads stay.
+        if self.at > 0 || self.steps.is_empty() {
+            *pads = self.now;
+        }
         if playing && self.at == self.steps.len() {
             tracing::info!(ms, "input replay: played out, its last readings stay");
         }
@@ -394,6 +397,24 @@ mod tests {
         assert_eq!(seen(5_250), Some(b));
         assert_eq!(seen(5_349), Some(b));
         assert_eq!(seen(5_350), Some(c));
+    }
+
+    #[test]
+    fn a_leading_wait_leaves_the_live_pads_until_go() {
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("lead.tape.go");
+        let a = pad(0x4, 0.0);
+        let tape = ["wait".to_string(), text(500, 1, Some(a))].join("\n");
+        let mut r = replay(&tape, go.clone());
+        let live = Some(pad(0x10, 1.0));
+        let mut pads = [live; PADS + 1];
+        // Nothing taped has played: a pad the user is navigating with stays connected.
+        assert_eq!(r.apply(0, &mut pads), []);
+        assert_eq!(pads, [live; PADS + 1]);
+        std::fs::write(&go, "").unwrap();
+        let mut pads = [live; PADS + 1];
+        r.apply(300, &mut pads);
+        assert_eq!(pads, [None, Some(a), None, None, None]);
     }
 
     #[test]
