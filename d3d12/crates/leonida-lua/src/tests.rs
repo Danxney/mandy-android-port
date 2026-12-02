@@ -899,6 +899,56 @@ fn files_are_the_mods_own() {
 }
 
 #[test]
+fn write_file_replaces_hard_link_without_changing_outside_file() {
+    let dir = folder(&[(
+        "a",
+        JSON,
+        r#"
+        local l = leonida.log
+        l("w1", leonida.write_file("h.txt", "MOD"))
+        l("w2", leonida.write_file("h.txt", "MOD2"))
+        l("w3", leonida.write_file("sub/h2.txt", "NESTED"))
+        l("dir", leonida.write_file("occupied", "nope"))
+    "#,
+    )]);
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "KEEP").unwrap();
+    let at = dir.path().join("a");
+    std::fs::hard_link(&outside, at.join("h.txt")).unwrap();
+    std::fs::create_dir_all(at.join("sub")).unwrap();
+    std::fs::hard_link(&outside, at.join("sub/h2.txt")).unwrap();
+    std::fs::create_dir_all(at.join("occupied")).unwrap();
+
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    rt.load_dir(dir.path());
+
+    let log = fake.of("a");
+    assert_eq!(log[0], "w1 true", "{log:?}");
+    assert_eq!(log[1], "w2 true", "{log:?}");
+    assert_eq!(log[2], "w3 true", "{log:?}");
+    assert!(log[3].starts_with("dir false "), "{log:?}");
+
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "KEEP");
+    assert_eq!(std::fs::read_to_string(at.join("h.txt")).unwrap(), "MOD2");
+    assert_eq!(
+        std::fs::read_to_string(at.join("sub/h2.txt")).unwrap(),
+        "NESTED"
+    );
+
+    for folder in [&at, &at.join("sub")] {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".leonida-write-"),
+                "leftover temp file in {}: {name}",
+                folder.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn require_loads_the_mods_own_modules_once() {
     let dir = folder(&[(
         "a",
