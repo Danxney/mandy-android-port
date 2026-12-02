@@ -488,6 +488,8 @@ mod tests {
                         stride: 0,
                         size: (16, 16),
                         mesh_groups: 1,
+                        vertex_count: 0,
+                        instances: 0,
                     },
                 )
                 .unwrap_or_else(|e| panic!("draw: {e}"));
