@@ -520,8 +520,8 @@ def _operand_rules():
     (tools/rdna2_isa_tables.py), one operand per field. A GFX10 v_cmpx writes only EXEC (OPR_EXEC, or VDST in VOP3)
     and prints no destination, so it has none. The implicit VCC operands of a VOP2/VOPC line do not count: the
     assembler's short forms leave them out (v_cndmask_b32 vD, src0, src1, v_add_co_ci_u32 vD, src0, src1, see
-    explicit_carry_vcc, v_add_co_ci_u32_e32 vD, vcc, src0, src1, v_cmp_class_f32_e32 src0, src1). `dst_flag` names the modifier that decides whether the first operand is printed: "glc" for a FLAT/GLOBAL/SCRATCH
-    atomic (no destination without glc, or with lds, as rdna2_decode.py prints it), "lds" for a buffer or FLAT-family
+    explicit_carry_vcc, v_add_co_ci_u32_e32 vD, vcc, src0, src1, v_cmp_class_f32_e32 src0, src1). `dst_flag` names
+    the modifier that decides whether the first operand is printed: "glc" for a FLAT/GLOBAL/SCRATCH atomic (no destination without glc, or with lds, as rdna2_decode.py prints it), "lds" for a buffer or FLAT-family
     load (no destination with lds: LLVM prints buffer_load_dword v0, s[4:7], 0 offen lds). The key with family None (a
     mnemonic printed without a suffix) takes the fewest of every encoding. NOOPS are left out: the translator reads
     none of their operands (s_waitcnt_vscnt vscnt(0) is as good as s_waitcnt_vscnt null, 0x0)."""
