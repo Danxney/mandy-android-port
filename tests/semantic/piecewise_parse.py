@@ -6,10 +6,13 @@ Why: from CPython 3.12.0 (PEP 701) the tokenizer copies the rest of its input at
 f-string: `update_fstring_expr` in Parser/tokenizer.c (in Parser/lexer/lexer.c from 3.13, as
 `_PyLexer_update_fstring_expr` and then `_PyLexer_update_ftstring_expr`) does `strlen(tok->cur)`, `PyMem_Malloc`
 and `strncpy`. `import`, `compile` and `ast.parse` hand the module over as one string, so "the rest" is the rest of
-the file and the time grows with the square of its size: tools/rdna2spirv.py (1.2 MB, 4,759 f-strings with about
-12,700 fields) takes 7 s to parse and 0.1 s to turn into code. A file run as a script is read line by line and is
-not affected. CPython 3.13.16, 3.14.8 and 3.15.0 fixed it (gh-155525); 3.12, which CI runs, only gets security fixes
-now and keeps it (3.12.16 has it). `needed()` says whether the running interpreter is one that still copies.
+the file and the time grows with the square of its size. A whole-file parse of tools/rdna2spirv.py (1.4 MB, 24 544
+lines, 5,350 f-strings with about 14,200 fields) took about 37 s on CPython 3.14.0 (Windows 11, against about 3 s in
+pieces) and about 2 s on CPython 3.12.3 and 3.12.13 (Linux, against under 1 s in pieces, and 0.4 to 0.7 s whole on
+3.13.18, which has the fix); turning the tree into code takes 0.2 s (2 December 2026, Linux figures best of three).
+A file run as a script is read line by line and is not affected. CPython 3.13.16, 3.14.8 and 3.15.0 fixed it
+(gh-155525); 3.12, which CI runs, only gets security fixes now and keeps it (3.12.16 has it). `needed()` says
+whether the running interpreter is one that still copies.
 
 What a field costs depends on how much source follows it, so the same statements are cheap in a short string:
 
