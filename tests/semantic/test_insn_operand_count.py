@@ -52,6 +52,14 @@ SHORT = (
     ("cs", "ds_write_b32 v0", 2, 1),                              # Gen.lds_op: IndexError
     ("cs", "global_load_dword v[0:1], off", 3, 2),                # a load without lds prints its destination
     ("ps", "v_cndmask_b32_e64 v0, v1, v2", 4, 3),                 # VOP3 has no implicit VCC
+    # Lines a pass before lowering used to read or rewrite, so Gen.insn's check never saw them as written:
+    ("ps", "s_setreg_imm32_b32", 2, 0),                           # the rounding-mode scan read args[0]: IndexError
+    ("ps", "s_setreg_b32", 2, 0),
+    # explicit_carry_vcc gave these the two VCC operands of the VOP2 short form and they translated; VOP3B names
+    # both SGPRs and has no short form (LLVM rejects the line).
+    ("ps", "v_add_co_ci_u32_e64 v0, v1, v2", 5, 3),
+    ("ps", "v_sub_co_ci_u32_e64 v0, v1, v2", 5, 3),
+    ("ps", "v_subrev_co_ci_u32_e64 v0, v1, v2", 5, 3),
 )
 
 
@@ -81,6 +89,7 @@ class ShortOperandLists(unittest.TestCase):
               "v_cmp_class_f32_e32 v1, v0",               # VOPC short form: the destination is VCC
               "v_cndmask_b32_e32 v0, v1, v0",             # VOP2 short form: the condition is VCC
               "v_add_co_ci_u32_e32 v0, v1, v0",           # VOP2 short form: carry-out and carry-in are VCC
+              "v_add_co_ci_u32_e64 v0, s4, v1, v0, vcc_lo",  # VOP3B: all five operands
               "s_add_u32 s0, s1, s2",
               "s_load_dwordx4 s[4:7], s[0:1], 0x0",
               "buffer_load_dword v1, v0, s[4:7], 0 offen",
@@ -98,6 +107,16 @@ class ShortOperandLists(unittest.TestCase):
         with self.assertRaises(Unsupported) as cm:
             support.translate_lines("ps_buffer_lds", ["buffer_load_dword v0, s[4:7], 0 offen lds"] + PS_END)
         self.assertEqual(str(cm.exception), "buffer_load_dword form")
+
+    def test_bare_exp_in_a_vertex_shader_is_not_a_translator_error(self):
+        # exp is outside the ISA tables; the vertex-stage scan of its param targets read args[0] before lowering:
+        # IndexError. The scan now skips the bare line and leaves it to lowering.
+        try:
+            support.translate_lines("vs_bare_exp", ["exp"] + CS_END)
+        except Unsupported:
+            pass
+        except Exception as e:     # noqa: BLE001 - the regression is exactly a non-Unsupported error
+            self.fail(f"bare exp: raised {type(e).__name__}: {e}, not Unsupported")
 
     def test_short_line_after_s_endpgm_is_not_checked(self):
         # Constant tables after the end of the program decode into arbitrary, possibly short, lines; they are never

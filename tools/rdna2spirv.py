@@ -21145,10 +21145,13 @@ def restore_vcc_tuples(insns, blob, code_start, code_end, wave32=True):
 def explicit_carry_vcc(insns):
     """In place: the assembler's short form v_add_co_ci_u32 vD, src0, src1 (also v_sub_co_ci_u32, v_subrev_co_ci_u32)
     gets its carry-out and carry-in operands, VCC, as llvm-mc and the disassembler print it
-    (v_add_co_ci_u32_e32 vD, vcc_lo, src0, src1, vcc_lo). Every analysis then sees the VCC it writes."""
+    (v_add_co_ci_u32_e32 vD, vcc_lo, src0, src1, vcc_lo). Every analysis then sees the VCC it writes. The _e64
+    (VOP3B) form names both SGPRs and has no short form (LLVM rejects v_add_co_ci_u32_e64 vD, src0, src1), so a
+    short _e64 line is left as it is for check_operand_count to refuse."""
     for ins in insns:
-        a = ins["args"]
-        if base_op(ins["op"]) in ("v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32") and len(a) == 3:
+        a, op = ins["args"], ins["op"]
+        if base_op(op) in ("v_add_co_ci_u32", "v_sub_co_ci_u32", "v_subrev_co_ci_u32") and len(a) == 3 \
+                and not op.endswith("_e64"):
             ins["args"] = [a[0], {"k": "special", "t": "vcc"}, a[1], a[2], {"k": "special", "t": "vcc"}]
 
 
@@ -22492,10 +22495,10 @@ def _translate(path):
                               and "dim:SQ_RSRC_IMG_3D" in i["mods"]
                               and len(i["args"]) >= 3 and i["args"][2]["k"] in ("sgpr", "slist")}
     if stage in ("vs", "ms"):   # --f16-interp-fallback places the decoded halves clear of every param
-        g.param_max = max((int(t[5:]) for i in insns if base_op(i["op"]) == "exp" for t in
+        g.param_max = max((int(t[5:]) for i in insns if base_op(i["op"]) == "exp" and i["args"] for t in
                            (i["args"][0].get("t", ""),) if t.startswith("param") and t[5:].isdigit()), default=-1)
     g.round_mode = any(i["op"] == "s_round_mode" or
-                       (i["op"].startswith("s_setreg") and "HW_REG_MODE" in i["args"][0].get("t", ""))
+                       (i["op"].startswith("s_setreg") and i["args"] and "HW_REG_MODE" in i["args"][0].get("t", ""))
                        for i in insns)
     g.ftz32 = bool(FLOAT_CONTROLS and FTZ32 and not _disables_ftz32(insns))
     w64_marks, code_w64, code_w32 = wave_markers(insns)
