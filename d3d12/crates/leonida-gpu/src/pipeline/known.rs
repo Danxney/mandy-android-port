@@ -126,8 +126,10 @@ static WRITER: OnceLock<writer::Writer> = OnceLock::new();
 /// last two seconds (the pipelines the next run needs most: those made just
 /// before the device was lost) was not written yet. Asks the writer thread
 /// to write it and waits a quarter of a second at most: the failing thread
-/// may hold a lock the write needs, so it takes none itself. After
-/// Yoshi-233's fix in TaynanGT/Vice-Tay (33439c8), suggested by sharan104.
+/// may hold a lock the write needs, so it takes none itself. Best effort:
+/// it returns once the write was tried, and a write that fails drops what
+/// it was writing, as the periodic write does. After Yoshi-233's fix in
+/// TaynanGT/Vice-Tay (33439c8), suggested by sharan104.
 pub fn flush_on_gpu_failure() {
     if let Some(writer) = WRITER.get() {
         writer.request_flush(std::time::Duration::from_millis(250));
@@ -172,7 +174,8 @@ mod writer {
             Ok(Self { requests })
         }
 
-        /// Asks for a write and waits for it up to `timeout`.
+        /// Asks for a write and waits for it up to `timeout`. The answer
+        /// means the write was tried, not that it succeeded.
         pub(super) fn request_flush(&self, timeout: Duration) {
             let (done, finished) = mpsc::channel();
             if self.requests.send(done).is_ok() {
