@@ -14,8 +14,8 @@ The red side comes from the pull request's diff against its merge base with the 
   `tests.rs`;
 - in other Rust files, the hunks that change only `#[cfg(test)]` items (a `#[cfg(test)] mod x { ... }` block, a
   `#[cfg(test)] mod x_tests;` line, a `#[cfg(test)]` function), blank lines and comments around them allowed.
-That change is committed on the merge base, then cherry-picked onto the base. A conflict, or a pull request with no
-test, is "red not constructible".
+That change is committed on the merge base, then cherry-picked onto the base. A conflict, a head already included
+in the base, or a pull request with no test is "red not constructible".
 
 It runs `cargo test --no-fail-fast` for the D3D12 crates the pull request touches (from `d3d12/`, so the pinned
 toolchain applies) and the changed `tests/**/test*.py` files with unittest, on both sides, in one worktree and one
@@ -662,7 +662,9 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
 
     red, red_why = None, None
     commit, red_files = red_commit(repo, merge_base, head)
-    if commit is None:
+    if head == merge_base:
+        red_why = "not constructible: the head is already included in the base"
+    elif commit is None:
         red_why = "not constructible: the pull request changes no test"
     else:
         git(tree, "cherry-pick", "--no-commit", commit, env=env, check=False)
