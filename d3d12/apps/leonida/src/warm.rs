@@ -404,6 +404,7 @@ fn watch_child(
     quiet_limit: Duration,
     mut report: impl FnMut(usize, f64, bool),
 ) -> (usize, Option<String>) {
+    const STACK_OVERFLOW: &str = "compiler process stack overflow";
     let (Some(out), Some(err)) = (process.stdout.take(), process.stderr.take()) else {
         return (total, None);
     };
@@ -429,12 +430,15 @@ fn watch_child(
         let status = process.try_wait();
         let stopped = !matches!(status, Ok(None));
         stdout.poll(stopped, &mut report_progress);
+        // A helper can share stderr. The direct child's successful exit takes precedence.
+        if matches!(&status, Ok(Some(status)) if status.success()) {
+            return (total, None);
+        }
         if stderr.poll(stopped, &mut is_stack_overflow) {
             // Wine can leave the process alive after the Rust thread reports this diagnostic.
-            break "compiler process stack overflow".into();
+            break STACK_OVERFLOW.into();
         }
         match status {
-            Ok(Some(status)) if status.success() => return (total, None),
             Ok(Some(status)) => return (made, Some(status.to_string())),
             Err(error) => break error.to_string(),
             Ok(None) => {}
@@ -445,8 +449,16 @@ fn watch_child(
         std::thread::sleep(Duration::from_millis(50));
     };
     let _ = process.kill();
-    let _ = process.wait();
+    let status = process.wait();
     stdout.poll(true, &mut report_progress);
+    if status.is_ok_and(|status| status.success()) {
+        return (total, None);
+    }
+    let why = if stderr.poll(true, &mut is_stack_overflow) {
+        STACK_OVERFLOW.into()
+    } else {
+        why
+    };
     (made, Some(why))
 }
 
@@ -605,13 +617,25 @@ mod tests {
                 io::stderr().flush().unwrap();
                 std::process::exit(7);
             }
+            "overflow-partial" => {
+                eprint!("thread 'main' (36) has overflowed its stack");
+                io::stderr().flush().unwrap();
+            }
+            "overflow-success" => {
+                eprintln!("thread 'main' (36) has overflowed its stack");
+                return;
+            }
             "success" => {
                 eprintln!("compiler status: thread 'main' has overflowed its stack counter");
                 return;
             }
             "exit" => std::process::exit(7),
             "inherited" => {
-                fixture_command("hold")
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "the fixture must exit while the short-lived helper still owns stderr"
+                )]
+                let _helper = fixture_command("hold")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::inherit())
@@ -666,6 +690,30 @@ mod tests {
             run_fixture("overflow-exit", Duration::from_secs(8)),
             (1, Some("compiler process stack overflow".into()))
         );
+    }
+
+    #[test]
+    fn reads_the_final_diagnostic_after_stopping_a_child() {
+        assert_eq!(
+            run_fixture("overflow-partial", Duration::from_secs(2)),
+            (1, Some("compiler process stack overflow".into()))
+        );
+    }
+
+    #[test]
+    fn keeps_a_successful_exit_with_a_matching_stderr_line() {
+        let mut process = fixture_command("overflow-success")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert!(process.wait().unwrap().success());
+        let mut reported = Vec::new();
+        let result = collect_child(process, 2, Duration::from_secs(8), |n, ms, there| {
+            reported.push((n, ms, there));
+        });
+        assert_eq!(reported, [(7, 2.0, true)]);
+        assert_eq!(result, (2, None));
     }
 
     #[test]
