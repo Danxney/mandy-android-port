@@ -172,7 +172,7 @@ def parse_failed(fields):
     return names
 
 
-def read_text(path):
+def read_record_text(path):
     """The record's text, or None when it is not UTF-8. A byte-order mark is dropped; a NUL byte, which no text
     record holds, marks UTF-16 even where its bytes would decode as UTF-8."""
     with open(path, "rb") as f:
@@ -186,7 +186,7 @@ def read_text(path):
 
 
 def parse_record(path):
-    text = read_text(path)
+    text = read_record_text(path)
     if text is None:
         return {"file": os.path.basename(path), "gpu": "", "family": "", "vendor": "other", "driver": "", "os": "",
                 "commit": None, "behind": None, "subgroup": None, "runs": [], "failed": [],
