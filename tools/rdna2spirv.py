@@ -41,6 +41,7 @@ import descriptor_sources  # noqa: E402
 import fssm_header  # noqa: E402
 import fssm_unpack  # noqa: E402
 import lane_masks  # noqa: E402
+import rdna2_isa_tables  # noqa: E402
 import shader_meta as _shader_meta  # noqa: E402
 import wave64_emulate_opt  # noqa: E402
 import wave64_halves  # noqa: E402
@@ -507,6 +508,48 @@ def base_op(op):
 
 class Unsupported(Exception):
     pass
+
+
+def _optional_operand(table, name, field):
+    """Whether a listing can leave out operand `field` of `name` (one of the decoder's ISA tables, `table`): a GFX10
+    v_cmpx writes only EXEC and prints no destination; a FLAT/GLOBAL/SCRATCH atomic without glc and a load with lds
+    print no VDST (rdna2_decode.py prints the same); the implicit VCC of a VOP2 or VOPC line may be left out, as in
+    the assembler's short forms v_cndmask_b32 vD, src0, src1, v_add_co_ci_u32 vD, src0, src1 (explicit_carry_vcc)
+    and v_cmp_class_f32_e32 src0, src1."""
+    if field == "VCC" or (name.startswith("v_cmpx_") and field == "VDST"):
+        return True
+    return table in ("FLAT", "GLOBAL", "SCRATCH") and field == "VDST"
+
+
+def _min_operand_counts():
+    """Mnemonic -> the fewest operands a listing prints for it, from the RDNA2 ISA tables the decoder uses
+    (tools/rdna2_isa_tables.py): one operand per field, less the optional ones, the minimum over every encoding
+    that has the mnemonic (v_add_f32 is VOP2 and VOP3, both with three). NOOPS are left out: the translator reads
+    none of their operands (s_waitcnt_vscnt vscnt(0) is as good as s_waitcnt_vscnt null, 0x0)."""
+    counts = {}
+    for table in ("DS", "FLAT", "GLOBAL", "MIMG", "MTBUF", "MUBUF", "SCRATCH", "SMEM", "SOP1", "SOP2", "SOPC",
+                  "SOPK", "SOPP", "VINTRP", "VOP1", "VOP2", "VOP3", "VOP3B", "VOP3P", "VOPC"):
+        for name, spec in getattr(rdna2_isa_tables, table).values():
+            if name in NOOPS:
+                continue
+            n = sum(1 for field, _, _ in spec if not _optional_operand(table, name, field))
+            counts[name] = min(counts.get(name, n), n)
+    return counts
+
+
+MIN_OPERANDS = _min_operand_counts()
+
+
+def check_operand_counts(insns):
+    """Refuse a line with fewer operands than its mnemonic has. LLVM prints them all, so a short line is a hand-written
+    or corrupted listing; lowering would read past the end of its operands and fail with IndexError, ValueError or
+    TypeError somewhere inside Gen, which cannot be told apart from a translator bug. Mnemonics outside the ISA
+    tables (exp, the translator's own pseudo-ops) are not checked."""
+    for ins in insns:
+        op = ins["op"]
+        want = MIN_OPERANDS.get(base_op(op), 0)
+        if len(ins["args"]) < want:
+            raise Unsupported(f"{op}: expects {want} operand{'s' if want != 1 else ''}, got {len(ins['args'])}")
 
 
 def _modifier_bits(mod):
@@ -8412,10 +8455,11 @@ class Gen:
                 args[0]["sdwa_dst"] = (kv.get("dst_sel", "DWORD"), kv.get("dst_unused", "UNUSED_PAD"))
             return self._insn({**ins, "args": args})
         except (IndexError, TypeError):
-            # A line with no operands (hand-written input only: LLVM always prints them) fails the first
-            # operand read with IndexError, or TypeError where v_cmpx pads the source list with a None that
-            # never met a real operand. Report it as a rejection, not a translator error. With at least one
-            # operand printed either is internal and stays one.
+            # check_operand_counts refuses short lines of every mnemonic in the ISA tables before lowering. A
+            # line of another mnemonic (exp) with no operands fails the first operand read with IndexError, or
+            # TypeError where a source list is padded with a None that never met a real operand. Report it as a
+            # rejection, not a translator error. With at least one operand printed either is internal and
+            # stays one.
             if any(a is not None for a in ins["args"]):
                 raise
             raise Unsupported(ins["op"] + ": no operands") from None
@@ -22332,6 +22376,7 @@ def _translate(path):
         # parse_file only reads tab-indented instructions, so a hand-written or re-indented .s parses to nothing
         # and used to translate to a module that passes spirv-val and does no work at all. Refuse it instead.
         raise Unsupported("no instructions (nothing tab-indented?)")
+    check_operand_counts(insns)
     if info["invalid"]:
         # Undecodable words are constant tables embedded in the code range (147/155 such VS/PS use s_getpc_b64 to
         # read them). LLVM skips them, so re-anchor every instruction to its true offset in the FSSM blob, then
