@@ -332,19 +332,42 @@ impl Drop for Span {
 /// List calls closer than this (microseconds) are one event.
 const RUN_GAP: u64 = 10;
 
+thread_local! {
+    /// The run under way: from, to, calls, ticks inside them.
+    static LIST_RUN: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
+}
+
 /// A list call of the title's that took `took` has returned.
+#[allow(dead_code)]
+#[inline(never)]
 pub(crate) fn called(took: std::time::Duration) {
+    record_list_call(took, "a long list call", 0, 1);
+}
+
+/// [`called`] from a command list method (`op`), carrying the list's bound
+/// title `pipeline` pointer (`0`: none).
+#[inline(never)]
+pub(crate) fn called_from_list(
+    took: std::time::Duration,
+    op: &'static str,
+    pipeline: u64,
+) {
+    // `skip = 0` is `called_from_list`, `1` is `copystat::recorded_op`
+    // (`#[inline(never)]`, non-tail-called), `2` is the `list.rs` op fn
+    // (`black_box(&started)` prevents sibcall), and `3` is its caller
+    // (`thin::translate` / `thin::run_plain` or the title callsite).
+    record_list_call(took, op, pipeline, 3);
+}
+
+#[inline(always)]
+fn record_list_call(took: std::time::Duration, op: &'static str, pipeline: u64, skip: u32) {
     if !on() {
         return;
     }
     let inside = (took.as_nanos() as u64).saturating_mul(frequency()) / 1_000_000_000;
     let t1 = ticks();
     let t0 = t1.saturating_sub(inside);
-    thread_local! {
-        /// The run under way: from, to, calls, ticks inside them.
-        static RUN: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
-    }
-    RUN.with(|run| {
+    LIST_RUN.with(|run| {
         let (from, to, calls, sum) = run.get();
         if calls > 0 && micros(t0.saturating_sub(to)) < RUN_GAP {
             run.set((from, t1, calls + 1, sum + inside));
@@ -356,8 +379,37 @@ pub(crate) fn called(took: std::time::Duration) {
         run.set((t0, t1, 1, inside));
     });
     if micros(inside) >= DEEP {
+        // Capture a single return address directly on the stack without
+        // touching `STACK` (keeps `Event::stack == 0` in stall mode and never
+        // exhausts `STACKS`).
+        let mut frame = std::ptr::null_mut();
+        // SAFETY: `frame` is a valid single-pointer out slot on the stack.
+        let count = unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+                skip,
+                1,
+                &mut frame,
+                std::ptr::null_mut(),
+            )
+        };
+        let caller = if count == 1 && !frame.is_null() {
+            frame as usize as u64
+        } else if skip > 1 {
+            // SAFETY: fallback if a synthetic call stack is shallower than `skip`.
+            let fallback = unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(
+                    1,
+                    1,
+                    &mut frame,
+                    std::ptr::null_mut(),
+                )
+            };
+            if fallback == 1 { frame as usize as u64 } else { 0 }
+        } else {
+            0
+        };
         let site = if timed_on() { stack() } else { 0 };
-        put(Kind::Span, "a long list call", (t0, t1), 0, 0, site);
+        put(Kind::Span, op, (t0, t1), caller, pipeline, site);
     }
 }
 
@@ -2495,5 +2547,208 @@ mod tests {
         assert!(txt.contains("GPU execution timing: unavailable in stall mode"));
         assert!(txt.contains("elapsed CPU-side submission time"));
         assert!(txt.contains("fence 512"));
+    }
+
+    #[test]
+    fn long_list_calls_record_op_caller_site_and_pipeline_in_stall_and_timed_modes() {
+        use crate::object::{IUNKNOWN, S_OK, This, slot};
+        use std::time::Duration;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn RtlLookupFunctionEntry(
+                control_pc: u64,
+                image_base: *mut u64,
+                history_table: *mut std::ffi::c_void,
+            ) -> *const [u32; 3];
+        }
+
+        fn function_entry(pc: u64) -> (u64, u32) {
+            let mut base = 0u64;
+            // SAFETY: pure read of PE `.pdata` unwind table for `pc`.
+            let rf = unsafe { RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut()) };
+            assert!(!rf.is_null(), "missing .pdata RUNTIME_FUNCTION for {pc:#x}");
+            // SAFETY: `rf` points to a valid 3-u32 `RUNTIME_FUNCTION` entry in `.pdata`.
+            let begin = unsafe { (*rf)[0] };
+            (base, begin)
+        }
+
+        #[inline(never)]
+        fn call_direct_for_test() {
+            called(Duration::from_micros(120));
+            std::hint::black_box(0u64);
+        }
+
+        #[inline(never)]
+        fn call_external_for_test(list: This) {
+            let ok = crate::list::external(
+                list,
+                Box::new(|_host| {
+                    let until = ticks() + frequency() / 10_000; // ~100 us >= DEEP
+                    while ticks() < until {
+                        std::hint::spin_loop();
+                    }
+                    false
+                }),
+            );
+            assert!(ok);
+            std::hint::black_box(ok);
+        }
+
+        let _global = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const TITLE_PIPELINE: usize = 0x0000_024a_3b01_7c00;
+
+        let null: This = std::ptr::null();
+        let mut allocator: This = null;
+        assert_eq!(
+            crate::list::create_allocator(null, 0, &IUNKNOWN, &mut allocator),
+            S_OK
+        );
+        let mut list: This = null;
+        assert_eq!(
+            crate::list::create_list(
+                null,
+                0,
+                0,
+                allocator,
+                TITLE_PIPELINE as This,
+                &IUNKNOWN,
+                &mut list,
+            ),
+            S_OK
+        );
+
+        let expected_direct_fn = function_entry(call_direct_for_test as *const () as usize as u64);
+        let expected_external_fn =
+            function_entry(call_external_for_test as *const () as usize as u64);
+
+        // 1. Stall mode (`MODE_STALL`): both direct `called` and a real list op record
+        // exact caller return site `Event.a` and bound title pipeline pointer `Event.b`,
+        // while keeping `Event.stack == 0`.
+        let guard = GlobalStallGuard::start(ROLLING_CAPACITY);
+        assert!(on() && !timed_on());
+        let start_tick = ticks();
+        let start_mark = PresentMark {
+            tick: start_tick,
+            thread: thread(),
+            cpu: current_cpu(),
+        };
+        ROLLING.try_push(frame_event(start_mark));
+
+        emit_global_until(
+            |e| e.kind == Kind::Span && e.name == "a long list call",
+            call_direct_for_test,
+        );
+
+        let has_host = crate::host::host().is_some();
+        if has_host {
+            emit_global_until(
+                |e| e.kind == Kind::Span && e.name == "a long list call: external",
+                || call_external_for_test(list),
+            );
+        }
+
+        let end_tick = ticks().max(start_tick + 1);
+        let end_mark = PresentMark {
+            tick: end_tick,
+            thread: thread(),
+            cpu: current_cpu(),
+        };
+        let frozen = guard.freeze();
+        let stall_data = finalize_stall(
+            frozen,
+            StallTrigger {
+                start: start_mark,
+                end: end_mark,
+                threshold_ms: 1,
+                threshold_ticks: 1,
+                gap_ticks: end_tick - start_tick,
+            },
+        );
+        assert!(
+            stall_data.events.iter().all(|e| e.stack == 0),
+            "stall mode must keep Event.stack == 0"
+        );
+        let plain_stall = stall_data
+            .events
+            .iter()
+            .find(|e| e.kind == Kind::Span && e.name == "a long list call")
+            .expect("missing direct long list call in stall mode");
+        assert_ne!(
+            plain_stall.a, 0,
+            "stall mode must record non-zero caller return site in Event.a"
+        );
+        assert_eq!(
+            function_entry(plain_stall.a.saturating_sub(1)),
+            expected_direct_fn,
+            "direct called() Event.a must resolve to call_direct_for_test"
+        );
+        assert_eq!(plain_stall.stack, 0);
+
+        if has_host {
+            let op_stall = stall_data
+                .events
+                .iter()
+                .find(|e| e.kind == Kind::Span && e.name == "a long list call: external")
+                .expect("missing named list op in stall mode");
+            assert_ne!(
+                op_stall.a, 0,
+                "named list op must record non-zero caller return site in Event.a"
+            );
+            assert_eq!(
+                function_entry(op_stall.a.saturating_sub(1)),
+                expected_external_fn,
+                "named list op Event.a must resolve to call_external_for_test (not internal frames or outer caller)"
+            );
+            assert_eq!(
+                op_stall.b, TITLE_PIPELINE as u64,
+                "named list op must record bound title pipeline pointer in Event.b"
+            );
+            assert_eq!(op_stall.stack, 0);
+        }
+
+        // 2. Timed mode (`MODE_TIMED`): records the same `Op`, exact `Event.a`, and
+        // `Event.b` alongside a non-zero `Event.stack` slot.
+        make_room();
+        begin();
+        frame();
+        call_direct_for_test();
+        if has_host {
+            call_external_for_test(list);
+        }
+        frame();
+        let timed_data = end();
+        let plain_timed = timed_data
+            .events
+            .iter()
+            .find(|e| e.kind == Kind::Span && e.name == "a long list call")
+            .expect("missing direct long list call in timed mode");
+        assert_ne!(plain_timed.a, 0);
+        assert_eq!(
+            function_entry(plain_timed.a.saturating_sub(1)),
+            expected_direct_fn,
+            "timed mode direct called() Event.a must resolve to call_direct_for_test"
+        );
+        assert_ne!(plain_timed.stack, 0);
+
+        if has_host {
+            let op_timed = timed_data
+                .events
+                .iter()
+                .find(|e| e.kind == Kind::Span && e.name == "a long list call: external")
+                .expect("missing named list op in timed mode");
+            assert_ne!(op_timed.a, 0);
+            assert_eq!(
+                function_entry(op_timed.a.saturating_sub(1)),
+                expected_external_fn,
+                "timed mode named list op Event.a must resolve to call_external_for_test"
+            );
+            assert_eq!(op_timed.b, TITLE_PIPELINE as u64);
+            assert_ne!(op_timed.stack, 0);
+        }
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }
