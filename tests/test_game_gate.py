@@ -197,7 +197,7 @@ class Measures(unittest.TestCase):
     def test_the_median_is_not_the_fastest_half(self):
         # Every fixture in this file writes one frame rate, so median, mean and maximum were the same number and
         # replacing statistics.median() with max() in parse_frames left all of them passing. This case has two
-        # halves: 40 fps and then 60, equal in length, so the median gap sits between the two and the a
+        # halves: 40 fps and then 60, equal in length, so the median gap sits between the two and the value
         # that gets read as a median is 48, while max() would answer 40 (1000 / the longest gap).
         f = Fake()
         f.event(1, "game", pid=1)
