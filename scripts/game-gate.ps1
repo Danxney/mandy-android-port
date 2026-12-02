@@ -177,7 +177,10 @@ $gpu = Get-CimInstance Win32_VideoController | Sort-Object { [uint64]$_.AdapterR
 } | ConvertTo-Json | Set-Content (Join-Path $RunDir 'run.json')
 
 & pwsh -NoProfile -ExecutionPolicy Bypass -File $launch -DryRun *> (Join-Path $RunDir 'settings.txt')
-$launcher = Start-Process pwsh -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $launch) -WindowStyle Hidden -PassThru `
+# Start-Process joins its arguments with spaces and quotes none of them: the path is quoted here, or a run folder
+# with a space in it (the default is under -Data) hands -File half a path. It ends in launch.ps1 and holds no quote.
+$launchArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$launch`"")
+$launcher = Start-Process pwsh -ArgumentList $launchArgs -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput (Join-Path $RunDir 'launcher.txt') -RedirectStandardError (Join-Path $RunDir 'leonida.log')
 Add-Event 'started' @{ launcher = $launcher.Id }
 
