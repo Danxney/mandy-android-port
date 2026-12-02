@@ -251,6 +251,25 @@ class Python(unittest.TestCase):
         self.assertIn("does not import", r["red"]["no_build"][0])
         self.assertEqual(code, 1)
 
+    def test_a_skipped_test_that_fails_on_green_is_a_regression(self):
+        tests = self.TEST + """
+    def test_available_on_green(self):
+        if bar.two() == 1:
+            self.skipTest("available only on green")
+        self.assertEqual(bar.two(), 3)
+"""
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": tests})
+        code, r, _ = repo.run("--no-cargo")
+        regression = "tests/test_bar.py::test_bar.T.test_available_on_green"
+        self.assertEqual(r["red"]["tests"][regression], "ignored")
+        self.assertEqual(r["green"]["tests"][regression], "failed")
+        self.assertEqual(r["rows"]["red_to_green"], ["tests/test_bar.py::test_bar.T.test_two"])
+        self.assertEqual((code, r["verdict"]), (1, "green fails"))
+        self.assertEqual(r["rows"]["regressions"], [regression])
+
     # The same test, and once more in a process it starts, as the tests of a command-line tool do.
     CHILD_TEST = TEST + (
         "\n    def test_two_in_a_child(self):\n"
