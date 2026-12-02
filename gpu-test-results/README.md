@@ -5,8 +5,9 @@ what to post; a record is a pull request that adds a file here.
 
 ## Format
 
-A record is a list of fields. A field starts in the first column as `Key:` and continues on indented lines. The
-files here are the examples; these are the fields `tools/gpu_results.py` reads:
+A record is a UTF-8 text file (a byte-order mark is fine; UTF-16 is not read) and a list of fields. A field starts
+in the first column as `Key:` and continues on indented lines. The files here are the examples; these are the fields
+`tools/gpu_results.py` reads:
 
 | Field | What goes in it |
 |---|---|

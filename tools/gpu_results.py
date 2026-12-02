@@ -16,8 +16,8 @@ prints:
 - the records it could not count, and why.
 
 `--markdown` prints the record table for a document, `--json` everything as one object. `--check` only verifies
-the records: it names each one that lacks GPU, Driver, OS or Commit, or whose Commit has no hash, and exits 1 when
-there is one, which is the check for a pull request that adds a record.
+the records: it names each one that is not UTF-8 text, lacks GPU, Driver, OS or Commit, or whose Commit has no
+hash, and exits 1 when there is one, which is the check for a pull request that adds a record.
 
 What is read from the prose is a convention, not a grammar: a run is a line with `N/M passed`, labelled by what
 stands before it (`native:`, `LEONIDA_W64_EMULATE=1:`) or after it in parentheses; a failed fixture is a fixture
@@ -34,6 +34,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import urllib.parse
 from collections import Counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,8 +47,10 @@ FIELD = re.compile(r"^([A-Za-z][^:,\n]{0,60}?):(?:[ \t]+|$)")
 HEADING = re.compile(r"^((?:run_gpu_tests\.py|Failed)\b[^\n]*?):(?:[ \t]+|$)")
 # Keys older records use for a required field: `OS/host:`, and `Baseline:` for the commit that was built.
 ALIASES = {"OS": ("OS/host",), "Commit": ("Baseline",)}
-# A record that covers two adapters in one file has no single GPU or Driver field to read.
+# A record that covers two adapters in one file has no single GPU or Driver field to read; it still needs the
+# OS and the Commit the two runs share.
 MULTI_ADAPTER = ("PR1608-Radeon860M-RTX5060Laptop-Win11.txt",)
+PER_ADAPTER = ("GPU", "Driver")
 COUNTS = re.compile(r"(\d+)\s*/\s*(\d+)\s+passed(?:\s*,\s*(\d+)\s+skipped)?(?:\s*,\s*(\d+)\s+failed)?")
 FIXTURE = r"(?:cs|ps|vs|ms|gs|hs|ds)_[a-z0-9_]+"
 FAILED_LEAD = re.compile(rf"^(?:[-*]\s+)?({FIXTURE}(?:\s*(?:,|/|&|and|,\s*and)\s*{FIXTURE})*)")
@@ -169,9 +172,26 @@ def parse_failed(fields):
     return names
 
 
+def read_text(path):
+    """The record's text, or None when it is not UTF-8. A byte-order mark is dropped; a NUL byte, which no text
+    record holds, marks UTF-16 even where its bytes would decode as UTF-8."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+
+
 def parse_record(path):
-    with open(path, encoding="utf-8", errors="replace") as f:
-        fields = parse_fields(f.read())
+    text = read_text(path)
+    if text is None:
+        return {"file": os.path.basename(path), "gpu": "", "family": "", "vendor": "other", "driver": "", "os": "",
+                "commit": None, "behind": None, "subgroup": None, "runs": [], "failed": [],
+                "problems": ["not UTF-8 text (UTF-16 or another encoding): save the record as UTF-8"], "notes": []}
+    fields = parse_fields(text)
     first = {}
     for key, value in fields:
         first.setdefault(key, value)
@@ -191,12 +211,14 @@ def parse_record(path):
         "commit": commit.group(0) if commit else None, "behind": None,
         "subgroup": [int(subgroup.group(1)), int(subgroup.group(2))] if subgroup else None,
         "runs": runs, "failed": parse_failed(fields),
-        "problems": [f"no {key} field" for key in REQUIRED if not first.get(key)],
-        "notes": [],
+        "problems": [], "notes": [],
     }
-    if os.path.basename(path) in MULTI_ADAPTER and record["problems"]:
-        record["notes"].append("two adapters in one record, " + ", ".join(record["problems"]))
-        record["problems"] = []
+    exempt = PER_ADAPTER if os.path.basename(path) in MULTI_ADAPTER else ()
+    missing = [key for key in REQUIRED if not first.get(key)]
+    record["problems"] = [f"no {key} field" for key in missing if key not in exempt]
+    excused = [f"no {key} field" for key in missing if key in exempt]
+    if excused:
+        record["notes"].append("two adapters in one record, " + ", ".join(excused))
     if first.get("Commit") and not commit:
         record["problems"].append("the Commit field has no commit hash")
     if not runs:
@@ -328,7 +350,7 @@ def print_markdown(report, folder_url):
     cell = lambda text: text.replace("|", "\\|")  # noqa: E731
     for r in sorted(report["records"], key=lambda r: (r["vendor"], r["gpu"], r["file"])):
         print("| " + " | ".join((
-            f"[{cell(r['file'])}]({folder_url}/{r['file']})",
+            f"[{cell(r['file'])}]({folder_url}/{urllib.parse.quote(r['file'])})",
             cell(r["gpu"] + (f" ({r['family']})" if r["family"] else "")), cell(r["driver"]), cell(r["os"]),
             f"`{r['commit'][:9]}`" if r["commit"] else "?", show_run(run_of(r, "native")),
             show_run(run_of(r, "emulated")), failed_cell(r, "none"))) + " |")

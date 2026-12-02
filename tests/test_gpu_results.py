@@ -215,6 +215,27 @@ class ParseTest(RecordsCase):
         r = self.parse(text, name=gpu_results.MULTI_ADAPTER[0])
         self.assertEqual(r["problems"], [])
         self.assertIn("two adapters in one record, no GPU field, no Driver field", r["notes"])
+        # The exception is for the per-adapter fields only: the OS and the Commit are still required.
+        r = self.parse("", name=gpu_results.MULTI_ADAPTER[0])
+        self.assertEqual(r["problems"], ["no OS field", "no Commit field"])
+        self.assertIn("two adapters in one record, no GPU field, no Driver field", r["notes"])
+
+    def test_a_record_is_utf8_with_or_without_a_byte_order_mark(self):
+        path = os.path.join(self.dir, "Bom.txt")
+        with open(path, "wb") as f:
+            f.write(b"\xef\xbb\xbf" + record().encode("utf-8"))
+        r = gpu_results.parse_record(path)
+        self.assertEqual((r["problems"], r["gpu"]), ([], "AMD Radeon RX 1"))
+        not_utf8 = ["not UTF-8 text (UTF-16 or another encoding): save the record as UTF-8"]
+        for name, data in (("Utf16.txt", record().encode("utf-16")), ("Utf16le.txt", record().encode("utf-16-le")),
+                           ("Latin1.txt", record(gpu="AMD Caf\u00e9").encode("latin-1"))):
+            with self.subTest(name=name):
+                with open(os.path.join(self.dir, name), "wb") as f:
+                    f.write(data)
+                r = gpu_results.parse_record(os.path.join(self.dir, name))
+                self.assertEqual((r["problems"], r["notes"], r["runs"]), (not_utf8, [], []))
+        code, out, _ = self.run_tool(os.path.join(self.dir, "Utf16.txt"), "--check")
+        self.assertEqual((code, out), (1, f"Utf16.txt: {not_utf8[0]}\n1 record(s) checked, 1 to fix\n"))
 
     def test_failures_without_a_name_are_not_shown_as_clean(self):
         r = self.parse(record(runs="native: 1/9 passed, 0 skipped, 8 failed", failed="eight of them, see below"))
@@ -344,6 +365,10 @@ class CommandLineTest(RecordsCase):
                       "Windows 11 Pro 10.0.30000 | `012345678` | 197/248 49s 2f | 229/248 17s 2f | `cs_alpha`, `cs_beta_d16` |", lines)
         self.assertEqual(len(lines), 5)
         self.assertIn("](../gpu-test-results/P.txt)", self.run_tool(self.dir, "--markdown", "--no-git")[1])
+        # A file name that is not a valid link target as written is percent-encoded in the link only.
+        self.write("RX 1 #2 (100%).txt", record())
+        out = self.run_tool(self.dir, "--markdown", "--no-git")[1]
+        self.assertIn("| [RX 1 #2 (100%).txt](../gpu-test-results/RX%201%20%232%20%28100%25%29.txt) |", out)
 
     def test_json_is_the_whole_report_without_local_paths(self):
         code, out, _ = self.run_tool(self.dir, "--json", "--no-git")
