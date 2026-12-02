@@ -510,46 +510,62 @@ class Unsupported(Exception):
     pass
 
 
-def _optional_operand(table, name, field):
-    """Whether a listing can leave out operand `field` of `name` (one of the decoder's ISA tables, `table`): a GFX10
-    v_cmpx writes only EXEC and prints no destination; a FLAT/GLOBAL/SCRATCH atomic without glc and a load with lds
-    print no VDST (rdna2_decode.py prints the same); the implicit VCC of a VOP2 or VOPC line may be left out, as in
-    the assembler's short forms v_cndmask_b32 vD, src0, src1, v_add_co_ci_u32 vD, src0, src1 (explicit_carry_vcc)
-    and v_cmp_class_f32_e32 src0, src1."""
-    if field == "VCC" or (name.startswith("v_cmpx_") and field == "VDST"):
-        return True
-    return table in ("FLAT", "GLOBAL", "SCRATCH") and field == "VDST"
+# The encoding a printed suffix names: _e64 is VOP3 (VOP3B for the carry ops), _e32/_sdwa/_dpp are VOP1/VOP2/VOPC.
+_SUFFIX_FAMILY = {"_e64": "e64", "_e32": "e32", "_sdwa": "e32", "_dpp": "e32"}
+_TABLE_FAMILY = {"VOP1": "e32", "VOP2": "e32", "VOPC": "e32", "VOP3": "e64", "VOP3B": "e64"}
 
 
-def _min_operand_counts():
-    """Mnemonic -> the fewest operands a listing prints for it, from the RDNA2 ISA tables the decoder uses
-    (tools/rdna2_isa_tables.py): one operand per field, less the optional ones, the minimum over every encoding
-    that has the mnemonic (v_add_f32 is VOP2 and VOP3, both with three). NOOPS are left out: the translator reads
+def _operand_rules():
+    """(mnemonic, encoding family or None) -> (fewest operands, dst_flag) from the RDNA2 ISA tables the decoder uses
+    (tools/rdna2_isa_tables.py), one operand per field. A GFX10 v_cmpx writes only EXEC (OPR_EXEC, or VDST in VOP3)
+    and prints no destination, so it has none. The implicit VCC operands of a VOP2/VOPC line do not count: the
+    assembler's short forms leave them out (v_cndmask_b32 vD, src0, src1, v_add_co_ci_u32 vD, src0, src1, see
+    explicit_carry_vcc, v_add_co_ci_u32_e32 vD, vcc, src0, src1, v_cmp_class_f32_e32 src0, src1). `dst_flag` names the modifier that decides whether the first operand is printed: "glc" for a FLAT/GLOBAL/SCRATCH
+    atomic (no destination without glc, or with lds, as rdna2_decode.py prints it), "lds" for a buffer or FLAT-family
+    load (no destination with lds: LLVM prints buffer_load_dword v0, s[4:7], 0 offen lds). The key with family None (a
+    mnemonic printed without a suffix) takes the fewest of every encoding. NOOPS are left out: the translator reads
     none of their operands (s_waitcnt_vscnt vscnt(0) is as good as s_waitcnt_vscnt null, 0x0)."""
-    counts = {}
+    rules = {}
     for table in ("DS", "FLAT", "GLOBAL", "MIMG", "MTBUF", "MUBUF", "SCRATCH", "SMEM", "SOP1", "SOP2", "SOPC",
                   "SOPK", "SOPP", "VINTRP", "VOP1", "VOP2", "VOP3", "VOP3B", "VOP3P", "VOPC"):
+        flat = table in ("FLAT", "GLOBAL", "SCRATCH")
         for name, spec in getattr(rdna2_isa_tables, table).values():
             if name in NOOPS:
                 continue
-            n = sum(1 for field, _, _ in spec if not _optional_operand(table, name, field))
-            counts[name] = min(counts.get(name, n), n)
-    return counts
+            fields = [f for f, _, _ in spec if not (name.startswith("v_cmpx_") and f in ("OPR_EXEC", "VDST"))]
+            n = len(fields) - fields.count("VCC")
+            if flat and "_atomic_" in name:
+                flag = "glc"
+            elif (flat or table in ("MUBUF", "MTBUF")) and "_load_" in name:
+                flag = "lds"
+            else:
+                flag = None
+            for key in {(name, None), (name, _TABLE_FAMILY.get(table))}:
+                old = rules.get(key)
+                rules[key] = (n if old is None else min(old[0], n), flag)
+    return rules
 
 
-MIN_OPERANDS = _min_operand_counts()
+OPERAND_RULES = _operand_rules()
 
 
-def check_operand_counts(insns):
-    """Refuse a line with fewer operands than its mnemonic has. LLVM prints them all, so a short line is a hand-written
-    or corrupted listing; lowering would read past the end of its operands and fail with IndexError, ValueError or
-    TypeError somewhere inside Gen, which cannot be told apart from a translator bug. Mnemonics outside the ISA
-    tables (exp, the translator's own pseudo-ops) are not checked."""
-    for ins in insns:
-        op = ins["op"]
-        want = MIN_OPERANDS.get(base_op(op), 0)
-        if len(ins["args"]) < want:
-            raise Unsupported(f"{op}: expects {want} operand{'s' if want != 1 else ''}, got {len(ins['args'])}")
+def check_operand_count(ins):
+    """Refuse a line with fewer operands than its instruction has. A short line is a hand-written or corrupted
+    listing; lowering would read past the end of its operands and fail with IndexError, ValueError or TypeError
+    somewhere inside Gen, which cannot be told apart from a translator bug. Gen.insn calls this for each instruction
+    it lowers, so constant tables after s_endpgm that decode into short lines are never looked at. Mnemonics outside
+    the ISA tables (exp, the translator's own pseudo-ops) are not checked."""
+    op, n = ins["op"], len(ins["args"])
+    bop = base_op(op)
+    rule = OPERAND_RULES.get((bop, _SUFFIX_FAMILY.get(op[len(bop):]))) or OPERAND_RULES.get((bop, None))
+    if rule is None:
+        return
+    want, flag = rule
+    mods = ins["mods"]
+    if (flag == "glc" and ("glc" not in mods or "lds" in mods)) or (flag == "lds" and "lds" in mods):
+        want -= 1
+    if n < want:
+        raise Unsupported(f"{op}: expects {want} operand{'s' if want != 1 else ''}, got {n}")
 
 
 def _modifier_bits(mod):
@@ -8415,6 +8431,7 @@ class Gen:
         under sext()) before the op and its neg/abs, and a VGPR result is placed at dst_sel with dst_unused
         deciding the other bits (PAD = zero, SEXT = sign-extend, PRESERVE = keep the old bits). VOPC has no
         dst_sel; v_cmpx (GFX10) has no written destination operand."""
+        check_operand_count(ins)
         for a in ins["args"]:
             if a is not None and a["k"] == "raw":
                 raise Unsupported(f"{ins['op']}: operand not understood: {a['t']}")
@@ -8455,7 +8472,7 @@ class Gen:
                 args[0]["sdwa_dst"] = (kv.get("dst_sel", "DWORD"), kv.get("dst_unused", "UNUSED_PAD"))
             return self._insn({**ins, "args": args})
         except (IndexError, TypeError):
-            # check_operand_counts refuses short lines of every mnemonic in the ISA tables before lowering. A
+            # check_operand_count refuses short lines of every mnemonic in the ISA tables before lowering. A
             # line of another mnemonic (exp) with no operands fails the first operand read with IndexError, or
             # TypeError where a source list is padded with a None that never met a real operand. Report it as a
             # rejection, not a translator error. With at least one operand printed either is internal and
@@ -22376,7 +22393,6 @@ def _translate(path):
         # parse_file only reads tab-indented instructions, so a hand-written or re-indented .s parses to nothing
         # and used to translate to a module that passes spirv-val and does no work at all. Refuse it instead.
         raise Unsupported("no instructions (nothing tab-indented?)")
-    check_operand_counts(insns)
     if info["invalid"]:
         # Undecodable words are constant tables embedded in the code range (147/155 such VS/PS use s_getpc_b64 to
         # read them). LLVM skips them, so re-anchor every instruction to its true offset in the FSSM blob, then

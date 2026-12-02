@@ -1,15 +1,17 @@
 """A listing line with too few operands is a rejection naming the instruction, not a translator error.
 
-LLVM prints every operand of an instruction, so a short line (`v_add_f32_e32 v0, v1`) comes only from a hand-written
-fixture or a corrupted listing. Lowering read the missing operand and failed with IndexError, ValueError (tuple
-unpacking) or TypeError deep inside Gen; Gen.insn turned that into Unsupported only when the line had no operands at
-all. rdna2spirv.check_operand_counts now compares each line with the operand count the RDNA2 ISA tables
-(tools/rdna2_isa_tables.py, the decoder's tables) give its mnemonic, before any analysis or lowering, and refuses
-`<op>: expects N operands, got M`. Optional operands do not count: the destination of a GFX10 v_cmpx, the
-destination of a FLAT/GLOBAL/SCRATCH atomic without glc or a load with lds, and the implicit VCC of a VOP2 or VOPC
-line (the short forms v_cndmask_b32 vD, src0, src1, v_add_co_ci_u32 vD, src0, src1 and v_cmp_lt_f32_e32 src0, src1).
-Mnemonics outside the tables (exp and the translator's own pseudo-ops) and the instructions lowered to nothing
-(NOOPS, such as s_waitcnt_vscnt) are not checked.
+A short line (`v_add_f32_e32 v0, v1`) comes from a hand-written fixture or a corrupted listing. Lowering read the
+missing operand and failed with IndexError, ValueError (tuple unpacking) or TypeError deep inside Gen; Gen.insn
+turned that into Unsupported only when the line had no operands at all. Gen.insn now calls
+rdna2spirv.check_operand_count for each instruction it lowers, which compares the line with the operand count the
+RDNA2 ISA tables (tools/rdna2_isa_tables.py, the decoder's tables) give its mnemonic and printed encoding (_e64 is
+VOP3, _e32/_sdwa/_dpp are VOP1/VOP2/VOPC) and refuses `<op>: expects N operands, got M`. Operands a listing may
+leave out do not count: the destination of a GFX10 v_cmpx, the destination of a FLAT/GLOBAL/SCRATCH atomic without
+glc and of a buffer or FLAT-family load with lds (LLVM prints `buffer_load_dword v0, s[4:7], 0 offen lds`), and the
+implicit VCC operands of a VOP2 or VOPC line (v_cndmask_b32 vD, src0, src1, v_add_co_ci_u32 vD, src0, src1,
+v_cmp_class_f32_e32 src0, src1). Code that is never lowered (constant tables after s_endpgm), mnemonics outside
+the tables (exp, the translator's own pseudo-ops) and the instructions lowered to nothing (NOOPS, such as
+s_waitcnt_vscnt) are not checked.
 
     python -I tests/semantic/test_insn_operand_count.py
 
@@ -48,6 +50,8 @@ SHORT = (
     ("ps", "s_load_dwordx4 s[4:7]", 3, 1),                        # Gen.scalar_load: IndexError
     ("ps", "buffer_load_dword v1, v0 offen", 4, 2),               # Gen.buffer_address: IndexError
     ("cs", "ds_write_b32 v0", 2, 1),                              # Gen.lds_op: IndexError
+    ("cs", "global_load_dword v[0:1], off", 3, 2),                # a load without lds prints its destination
+    ("ps", "v_cndmask_b32_e64 v0, v1, v2", 4, 3),                 # VOP3 has no implicit VCC
 )
 
 
@@ -87,6 +91,19 @@ class ShortOperandLists(unittest.TestCase):
               "global_atomic_add v1, v0, s[0:1]",         # no glc: LLVM prints no destination
               "s_endpgm"]
         self.assertIn("OpEntryPoint", support.translate_lines("cs_full_operands", cs, fssm=compute_fssm()))
+
+    def test_buffer_load_lds_has_no_destination(self):
+        # Valid LLVM output: the load into LDS prints no vdata. The translator does not lower it, and says so
+        # with its own message, not as a short line.
+        with self.assertRaises(Unsupported) as cm:
+            support.translate_lines("ps_buffer_lds", ["buffer_load_dword v0, s[4:7], 0 offen lds"] + PS_END)
+        self.assertEqual(str(cm.exception), "buffer_load_dword form")
+
+    def test_short_line_after_s_endpgm_is_not_checked(self):
+        # Constant tables after the end of the program decode into arbitrary, possibly short, lines; they are never
+        # lowered, so they are not refused.
+        self.assertIn("OpEntryPoint", support.translate_lines(
+            "ps_junk_after_end", PS_END + ["v_add_f32_e32 v0, v1", "v_madak_f32_dpp v1, v2, v3 dpp8:[0,1,2,3,4,5,6,7]"]))
 
 
 if __name__ == "__main__":
