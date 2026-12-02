@@ -210,6 +210,19 @@ class Measures(unittest.TestCase):
                                msg="the median of two equal halves is between them, not the slowest one")
         # The two halves are visible in the other statistics too: the 5th percentile of fps is the slow half.
         self.assertAlmostEqual(s["fps"]["p5"], 40.0, delta=1.0)
+        # Two halves of the same length make the median and the mean the same number, so statistics.fmean()
+        # survives the fixture above (MoonEyes measured it: 36 tests OK with the mean in place). Unequal halves
+        # separate them: 60 s at 40 fps and 10 s at 60 leave the median at 40 and put the mean at about 42.9,
+        # where fmean() would answer 42.9 and this assertion stops it.
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(70, 130, 50.0, 4000)      # the world, first minute: not counted
+        f.frames(130, 190, 40.0, 4000)     # counted: 60 s at 25 ms a frame, 2400 presents
+        f.frames(190, 200, 60.0, 4000)     # counted: 10 s at 16.67 ms a frame, 600 presents
+        f.clean_stop(430)
+        s = f.summarize()
+        self.assertAlmostEqual(s["fps"]["median"], 40.0, delta=1.0,
+                               msg="unequal halves keep the median in the longer, slower one")
     def test_a_dip_on_arrival_is_not_the_first_second_under_2(self):
         # One frame a second just after the world (streaming in), then steady, then a dip later on: under_2_at_s
         # counts from 60 s in the world, like the median, and finds the later dip.
