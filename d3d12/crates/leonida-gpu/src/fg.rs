@@ -399,6 +399,8 @@ struct State {
     told: u32,
     /// The followed frame limit (`LEONIDA_FG_LIMIT_FPS=auto`).
     follow: Follow,
+    /// Whether an upscale or G-buffer pass has already handed over depth and motion vectors.
+    had_inputs: bool,
 }
 
 static STATE: OnceLock<Option<Fg>> = OnceLock::new();
@@ -406,6 +408,8 @@ static STATE: OnceLock<Option<Fg>> = OnceLock::new();
 static FRAME: AtomicU32 = AtomicU32::new(1);
 /// A frame was tagged since the last present.
 static TAGGED: AtomicBool = AtomicBool::new(false);
+/// At least one upscale or G-buffer pass has populated `LATEST` with depth and motion vectors.
+static EVER_TAGGED: AtomicBool = AtomicBool::new(false);
 
 const VIEWPORT: sl::ViewportHandle = sl::ViewportHandle::new(0);
 
@@ -914,7 +918,7 @@ fn init(device: &ID3D12Device) -> anyhow::Result<Fg> {
     if limit_follows() && reflex_on() {
         tracing::info!("frame generation: the frame limit follows the rate frames are rendered at (LEONIDA_FG_LIMIT_FPS unset or auto; a number fixes it)");
     }
-    Ok(Fg { sl: s, state: Mutex::new(State { set: None, most: 0, told: 0, follow: Follow::default() }) })
+    Ok(Fg { sl: s, state: Mutex::new(State { set: None, most: 0, told: 0, follow: Follow::default(), had_inputs: false }) })
 }
 
 trait WideZ {
@@ -1018,6 +1022,9 @@ pub(crate) fn tag(render: [u32; 2], jitter: [f32; 2], mv_pixels: [f32; 2], near:
     let first = !UPSCALE_TAGS.swap(true, Ordering::Relaxed);
     let (depth, motion) = latest.as_ref().filter(|_| !first).map_or((0, 0), |l| (l.depth, l.motion));
     *latest = Some(Latest { depth, motion, render, jitter, mv_pixels, near, far, reset });
+    if depth != 0 && motion != 0 {
+        EVER_TAGGED.store(true, Ordering::Release);
+    }
     TAGGED.store(true, Ordering::Relaxed);
 }
 
@@ -1045,6 +1052,9 @@ pub(crate) fn note_titles(depth: u64, motion: u64) {
     let mut latest = LATEST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(l) = latest.as_mut() {
         (l.depth, l.motion) = (depth as usize, motion as usize);
+        if depth != 0 && motion != 0 {
+            EVER_TAGGED.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -1172,6 +1182,9 @@ fn gbuffer_at_present() {
         far: 0.15,
         reset: false,
     });
+    if depth != 0 && motion != 0 {
+        EVER_TAGGED.store(true, Ordering::Release);
+    }
     TAGGED.store(true, Ordering::Relaxed);
 }
 
@@ -1228,6 +1241,50 @@ fn constants(l: &Latest) -> sl::Constants {
     }
 }
 
+/// Whether DLSS-G's options should be refreshed on this present: on the first present, every 8th
+/// present (for F1 menu or A/B changes), or immediately when the first upscale / G-buffer pass
+/// supplies depth and motion vectors.
+fn should_poll_options(set: Option<u32>, count: u32, has_inputs: bool, had_inputs: bool) -> bool {
+    set.is_none() || count.is_multiple_of(8) || (has_inputs && !had_inputs)
+}
+
+/// Effective frames to ask DLSS-G to generate (`0`: `DLSSGMode::eOff`). Stays `0` until the first
+/// upscale or G-buffer pass has populated depth and motion vectors, so Streamline does not warn
+/// `missing common constants` on every menu/loading present and `Follow` does not pace menus.
+fn effective_frames(asked: u32, most: u32, has_inputs: bool) -> u32 {
+    if has_inputs { asked.min(most) } else { 0 }
+}
+
+#[cfg(test)]
+mod defer_enable_tests {
+    use super::{effective_frames, should_poll_options};
+
+    #[test]
+    fn stays_off_until_first_inputs_then_clamps_to_card_max() {
+        assert_eq!(effective_frames(1, 5, false), 0);
+        assert_eq!(effective_frames(3, 1, false), 0);
+        assert_eq!(effective_frames(0, 5, false), 0);
+        assert_eq!(effective_frames(1, 5, true), 1);
+        assert_eq!(effective_frames(5, 2, true), 2);
+        assert_eq!(effective_frames(0, 5, true), 0);
+    }
+
+    #[test]
+    fn polls_on_first_present_on_first_inputs_and_every_eighth_present() {
+        // First present always initializes DLSS-G options.
+        assert!(should_poll_options(None, 1, false, false));
+        // Waiting in menus: only periodic 8-frame polls.
+        assert!(!should_poll_options(Some(0), 5, false, false));
+        assert!(should_poll_options(Some(0), 8, false, false));
+        // First world present on a non-multiple-of-8 frame enables immediately.
+        assert!(should_poll_options(Some(0), 3327, true, false));
+        // Once inputs have arrived, no extra per-frame polling even if user turned FG off.
+        assert!(!should_poll_options(Some(0), 3329, true, true));
+        assert!(!should_poll_options(Some(1), 3329, true, true));
+        assert!(should_poll_options(Some(0), 3336, true, true));
+    }
+}
+
 /// Right before the proxy's `Present` of the title's present number `frame`: generation on
 /// (once), and for a frame the upscale ran in, its constants and its depth and motion vectors
 /// (valid until this present: the next frame's lists come after it on the queue), with the copy
@@ -1239,9 +1296,12 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
     gbuffer_at_present();
     let mut s = fg.state.lock().unwrap_or_else(|e| e.into_inner());
     let count = FRAME.load(Ordering::Relaxed);
-    // The amount, at the first present and whenever the menu changed it (looked at twice a second
-    // or so): no restart, the proxy swap chain stays.
-    if s.set.is_none() || count.is_multiple_of(8) {
+    let has_inputs = EVER_TAGGED.load(Ordering::Acquire);
+    // The amount, at the first present, when the first upscale / G-buffer pass arrives, and
+    // whenever the menu changed it (looked at twice a second or so): no restart, the proxy swap
+    // chain stays.
+    if should_poll_options(s.set, count, has_inputs, s.had_inputs) {
+        s.had_inputs |= has_inputs;
         let asked = wanted_now();
         // No more than the card and driver generate (DLSS 4.5 gives up to 5 here: 6x).
         // Asked once here (each question restarts Streamline's count of presented frames).
@@ -1251,9 +1311,9 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 _ => 1,
             };
         }
-        let want = asked.min(s.most);
+        let want = effective_frames(asked, s.most, has_inputs);
         if s.set != Some(want) {
-            if want != asked {
+            if has_inputs && want != asked {
                 tracing::warn!(asked = asked + 1, given = want + 1, "frame generation: more than this card generates; its most is used");
             }
             let options = sl::DLSSGOptions {
@@ -1263,7 +1323,15 @@ pub(crate) fn present_start(frame: u64, presented: Option<&ID3D12Resource>) {
                 ..Default::default()
             };
             let r = fg.sl.dlssg_set_options(&VIEWPORT, &options);
-            tracing::info!(result = %r, frames = want + 1, "frame generation: amount set (1 = off)");
+            if !has_inputs && asked > 0 {
+                tracing::info!(
+                    result = %r,
+                    asked = asked + 1,
+                    "frame generation: waiting for the first upscale or G-buffer pass before turning on"
+                );
+            } else {
+                tracing::info!(result = %r, frames = want + 1, "frame generation: amount set (1 = off)");
+            }
             s.set = Some(want);
             if want == 0 {
                 SHOWN.store(1, Ordering::Relaxed);
