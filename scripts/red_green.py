@@ -732,7 +732,7 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
             not_run = "not run: there is no green side"
         elif not hunks:
             not_run = ("nothing to undo in the files it modifies: its code changes are in files it adds" if added else
-                       "nothing to undo: the diff changes no Rust or Python code outside its tests")
+                       "nothing to undo: the diff changes no Rust, Python or PowerShell code outside its tests")
         elif not rows["red_to_green"]:
             not_run = "not run: no test went red then green, so none can catch a hunk"
         else:
@@ -750,11 +750,11 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
 
 
 def code_files(repo: Path, merge_base: str, head: str, status: str) -> list[str]:
-    """The Rust and Python files outside the tests that the pull request changes with git status `status` (M
-    modified, A added). Added files are not mutated: undoing one deletes it, which only shows that something uses it."""
+    """The Rust, Python and PowerShell files outside the tests with git status `status` (M modified, A added).
+    Added files are not mutated: undoing one deletes it, which only shows that something uses it."""
     paths = git(repo, "diff", "--name-only", "--no-renames", f"--diff-filter={status}", merge_base, head).splitlines()
     return [p for p in paths if not is_test_file(p)
-            and (p.endswith(".rs") or (p.endswith(".py") and not p.startswith("tests/")))]
+            and (p.endswith(".rs") or (p.endswith((".py", ".ps1")) and not p.startswith("tests/")))]
 
 
 def code_hunks(repo: Path, merge_base: str, head: str) -> list[tuple[str, int, str]]:
