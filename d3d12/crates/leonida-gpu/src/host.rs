@@ -1541,7 +1541,7 @@ fn create() -> windows::core::Result<Host> {
         }
         // `D3D12-MESH-COMPUTE-FALLBACK`: without mesh shaders at shader model 6.6 (Pascal and older) the
         // translator writes mesh programs as compute, drawn through a vertex shader of ours
-        // (`pipeline::host::MeshCompute`). `LEONIDA_MESH_COMPUTE=1` takes that path on any card.
+        // (`pipeline::host::MeshCompute`). `LEONIDA_MESH_COMPUTE=1` runs mesh programs as compute on any card.
         let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
         let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
             HighestShaderModel: D3D_SHADER_MODEL_6_6,

@@ -2904,7 +2904,10 @@ impl<'a> Lower<'a> {
             s.threads = Some([ms.threads, 1, 1]);
             s.lds_dwords = ms.lds_bytes.div_ceil(4);
             s.program_lds_dwords = Some(s.lds_dwords);
-            if super::mesh_counts::on() {
+            // As compute the program's own counts are not taken: `setMeshOutputCounts` and
+            // `emitIndices` are mesh-only operations, and the compute layout keeps the
+            // declared maxima.
+            if super::mesh_counts::on() && !x.mesh_compute {
                 let found = all_lane_blocks(x.st)
                     .ok_or("an indirect exit")
                     .and_then(|all| super::mesh_counts::plan(p, &all, &in_cycle(p)))
