@@ -929,6 +929,20 @@ class Rdna2DecodeUnitTests(unittest.TestCase):
                 for field in ("op", "args", "mods"):
                     self.assertEqual(reparsed[field], expected[field])
 
+        # A trailing literal in SRC2, on VOP3 (v_fma_f64) and VOP3B (v_div_scale_f64): the cases above only put one
+        # in SRC0/SRC1. The expected text is llvm-mc's (LLVM 18.1, gfx1013) for the same bytes; the value 0x1 is below
+        # 100, so an untagged SRC2 would print as inline `1`.
+        for raw, asm in (
+            (words((0x35 << 26) | (0x14C << 16) | 0, (256 + 2) | ((256 + 4) << 9) | (255 << 18), 0x1),
+             "v_fma_f64 v[0:1], v[2:3], v[4:5], 0x1"),
+            (words((0x35 << 26) | (0x16E << 16) | 0, (256 + 2) | ((256 + 4) << 9) | (255 << 18), 0x1),
+             "v_div_scale_f64 v[0:1], s0, v[2:3], v[4:5], 0x1"),
+        ):
+            with self.subTest(asm=asm):
+                (ins,) = rdna2_decode.decode_bytes(raw)["insns"]
+                self.assertEqual(ins["args"][-1], {"k": "imm", "v": 1, "f64_literal": True, "literal_hex_digits": 1})
+                self.assertEqual(rdna2_decode.format_insn(ins).split(";", 1)[0].strip(), asm)
+
         # VOPC & VOP3 f64 compares and class: SRC0 ('f64') is tagged, while integer SRC1 on class/ldexp
         # and integer SRC0 on v_cvt_f64_i32 are not tagged as f64_literal.
         cmp_e32, = rdna2_decode.decode_bytes(words((0x3E << 25) | (0x21 << 17) | (2 << 9) | 255, 0x1))["insns"]
