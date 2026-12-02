@@ -424,7 +424,7 @@ def cargo_tests(tree: Path, crates: list[str], cargo: str, target: Path, timeout
     return result
 
 
-PY_TEST = re.compile(r"^(\w+) \(([\w.]+)\)(?:\n[^\n]*?)? \.\.\. (ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
+PY_TEST = re.compile(r"^(\w+) \(([\w.]+)\)(?:\r?\n[^\n]*?)? \.\.\. (ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
                      re.M)
 # A failed subtest leaves its parent's verbose line unfinished. The failure summary names the parent
 # after unittest's separator, regardless of whether the test has a docstring.
