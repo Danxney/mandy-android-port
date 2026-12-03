@@ -180,6 +180,16 @@ class Sides(unittest.TestCase):
         self.assertIn("changes no test", r["red_why"])
         self.assertEqual(code, 1)
 
+    def test_a_head_already_in_the_base_has_a_distinct_red_reason(self):
+        repo = crate_repo(self)
+        repo.commit("change a test", {"d3d12/crates/foo/src/lib.rs": LIB.replace(
+            "assert_eq!(super::value(), 1);", 'assert_eq!(super::value(), 1, "merged test");')})
+        repo.git("switch", "-q", "main")
+        repo.git("merge", "--no-ff", "-m", "Land the pull request", "pr")
+        code, r, _ = repo.run()
+        self.assertEqual((code, r["verdict"]), (1, "red not constructible"))
+        self.assertEqual(r["red_why"], "not constructible: the head is already included in the base")
+
     def test_a_pull_request_that_breaks_a_test_is_green_fails(self):
         repo = crate_repo(self)
         repo.commit("break", {"d3d12/crates/foo/src/lib.rs": LIB.replace("    1\n", "    3\n").replace(
