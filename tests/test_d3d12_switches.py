@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -170,6 +171,32 @@ class CommandTest(unittest.TestCase):
             self.assertNotIn(b"\r", data)
             # A moved folder must not turn the list into an empty one.
             self.assertGreater(data.count(b"| `LEONIDA_"), 300)
+
+    def test_check_compares_the_catalog_header_with_the_runtime_rows(self):
+        found = ds.collect({
+            GPU + "a.rs": 'v("LEONIDA_RUNTIME");\n// `LEONIDA_COMMENT`',
+            GPU + "a_tests.rs": 'v("LEONIDA_TEST_ONLY");',
+        })
+        page = ds.page(found)
+        count_line = next(line for line in page.splitlines() if line.startswith("1 names;"))
+        without_count = page.replace(count_line + "\n", "", 1)
+        missing_count = "missing runtime name count in the catalog header"
+        cases = (
+            (page, 0, ""),
+            (page.replace("1 names;", "2 names;", 1), 1, "runtime table count 1 does not match the catalog header count 2"),
+            (without_count, 1, missing_count),
+            (without_count + "\n" + count_line + "\n", 1, missing_count),
+        )
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ds, "gather", return_value=found):
+            catalog = os.path.join(tmp, "switches.md")
+            for contents, status, message in cases:
+                with self.subTest(message=message):
+                    with open(catalog, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(contents)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(ds.main(["--check", catalog]), status)
+                    self.assertEqual(out.getvalue().strip(), message)
 
     def test_the_tracked_switches_page_matches_the_sources(self):
         switches = os.path.join(ROOT, "d3d12", "docs", "switches.md")

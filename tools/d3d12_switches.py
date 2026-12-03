@@ -1,7 +1,7 @@
 """List the LEONIDA_* variables the D3D12 runtime (`d3d12/`) names, with what the code says of each.
 
     python -I tools/d3d12_switches.py --out d3d12/docs/switches.md
-    python -I tools/d3d12_switches.py --check d3d12/docs/switches.md     # names missing from the page, or no longer read
+    python -I tools/d3d12_switches.py --check d3d12/docs/switches.md     # compare names and verify the runtime table count
 
 The page is made from the sources alone: where a name is read, whether the code treats it as a switch, whether
 `LEONIDA_AB` can turn it while the title runs, and the sentence of the comment that names it. The sentences are the
@@ -16,6 +16,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = re.compile(r"LEONIDA_[A-Z0-9_]*[A-Z0-9](?![A-Z0-9_])")
+RUNTIME_ROW = re.compile(r"^\| `(LEONIDA_[A-Z0-9_]+)` \|", re.M)
 LITERAL = re.compile(r'"(LEONIDA_[A-Z0-9_]*[A-Z0-9])"')
 COMMENT = re.compile(r"^\s*//[/!]?\s?(.*)$")
 # The launcher's own assignments: `LEONIDA_X = '1'` in a table of settings (several may stand on a line),
@@ -269,7 +270,7 @@ def page(found):
 
 def difference(found, text):
     """(names the sources have and the page lacks, names the page lists that no source has)."""
-    listed = set(re.findall(r"^\| `(LEONIDA_[A-Z0-9_]+)` \|", text, re.M))
+    listed = set(RUNTIME_ROW.findall(text))
     tests = re.search(r"^Read by test code alone.*$", text, re.M)
     if tests:
         listed |= set(NAME.findall(tests.group(0)))
@@ -290,7 +291,7 @@ def main(argv=None):
     ap.add_argument("--root", default=ROOT, help="the repository (default: the one this script is in)")
     what = ap.add_mutually_exclusive_group(required=True)
     what.add_argument("--out", help="write the page here")
-    what.add_argument("--check", help="compare the names of this page with the sources; exit 1 when they differ")
+    what.add_argument("--check", help="compare the catalog names with the sources and verify the runtime table count")
     args = ap.parse_args(argv)
     try:
         found = gather(args.root)
@@ -300,14 +301,24 @@ def main(argv=None):
     if args.check:
         try:
             with open(args.check, encoding="utf-8") as f:
-                missing, gone = difference(found, f.read())
+                text = f.read()
         except OSError as error:
             print(f"d3d12_switches.py: {error}", file=sys.stderr)
             return 2
+        missing, gone = difference(found, text)
         for name in missing:
             print(f"missing from the page: {name}")
         for name in gone:
             print(f"no longer in the sources: {name}")
+        preamble = text.split("\n## ", 1)[0]
+        header = re.search(r"^([0-9]+) names;", preamble, re.M)
+        if header is None:
+            print("missing runtime name count in the catalog header")
+            return 1
+        runtime_count = len(RUNTIME_ROW.findall(text))
+        if header[1] != str(runtime_count):
+            print(f"runtime table count {runtime_count} does not match the catalog header count {header[1]}")
+            return 1
         return 1 if missing or gone else 0
     try:
         with open(args.out, "w", encoding="utf-8", newline="\n") as f:
