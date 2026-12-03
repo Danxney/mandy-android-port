@@ -144,7 +144,9 @@ python -I scripts/red_green.py <pull request number>
   cherry-picked with a 3-way merge. A conflict, or a pull request that changes no test, is "red not constructible".
   A hunk that mixes test and other code stays on the green side only.
 - It runs `cargo test --no-fail-fast` for the crates under `d3d12/crates` and `d3d12/apps` the pull request touches,
-  from `d3d12/` so the pinned toolchain applies. It also runs each changed `tests/**/test*.py` with unittest, after
+  from `d3d12/` so the pinned toolchain applies. Integration-test results include the workspace-relative package
+  path, so equally named targets in different crates retain separate results. It also runs each changed
+  `tests/**/test*.py` with unittest, after
   removing the worktree's `__pycache__` folders so that no test runs stale bytecode. Both sides run in one worktree
   with one cargo target dir, red first, under `<git common dir>/red-green` (`--work-dir` to move it). The worktree
   and the target dir stay for the next run, which then builds only what changed. The target dir takes several GB.
