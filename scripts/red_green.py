@@ -392,8 +392,16 @@ def checkout(repo: Path, tree: Path, base: str) -> None:
     git(tree, "checkout", "--detach", "--force", "-q", base)
 
 
-def conflicts(tree: Path) -> list[str]:
-    return [p for p in git(tree, "diff", "--name-only", "--diff-filter=U").splitlines() if p]
+def apply_without_commit(tree: Path, *args: str, env: dict) -> list[str]:
+    """Apply a merge or cherry-pick, returning conflicting paths or propagating the Git error."""
+    try:
+        git(tree, *args, env=env)
+    except Failure:
+        stuck = git(tree, "diff", "--name-only", "--diff-filter=U").splitlines()
+        if stuck:
+            return stuck
+        raise
+    return []
 
 
 # --- running the tests --------------------------------------------------------------------------------------------
@@ -703,8 +711,7 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
     if commit is None:
         red_why = "not constructible: the pull request changes no test"
     else:
-        git(tree, "cherry-pick", "--no-commit", commit, env=env, check=False)
-        stuck = conflicts(tree)
+        stuck = apply_without_commit(tree, "cherry-pick", "--no-commit", commit, env=env)
         if stuck:
             red_why = "not constructible: the tests conflict with the base in " + ", ".join(stuck)
         else:
@@ -713,8 +720,7 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
 
     green, green_why, green_commit = None, None, None
     checkout(repo, tree, base_commit)
-    git(tree, "merge", "--no-commit", "--no-ff", head, env=env, check=False)
-    stuck = conflicts(tree)
+    stuck = apply_without_commit(tree, "merge", "--no-commit", "--no-ff", head, env=env)
     if stuck:
         green_why = "not constructible: the pull request conflicts with the base in " + ", ".join(stuck)
     else:
