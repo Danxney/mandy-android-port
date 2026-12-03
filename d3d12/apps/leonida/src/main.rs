@@ -36,8 +36,8 @@ use clap::{Parser, Subcommand, ValueEnum};
     version,
     about = "Run an Xbox Series title natively on Windows",
     after_help = "To play, start Launcher.bat (or scripts\\play-d3d12.ps1, d3d12\\scripts\\play-nvidia.ps1): they \
-                  pass `run <title exe> --execute` with the settings. Started with no command, or with a path \
-                  alone, this ends here with exit code 2."
+                  pass `run <title exe> --execute` with the settings. Started with no command, this help ends \
+                  the run with exit code 2."
 )]
 struct Cli {
     #[command(subcommand)]
