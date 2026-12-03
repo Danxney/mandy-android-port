@@ -21,16 +21,19 @@ if (-not $NoDlss -and (Test-Path (Join-Path $DlssSdk 'lib\Windows_x86_64\x64\nvs
 } else {
     Write-Host 'Building without DLSS (Get-NVIDIA-DLSS.cmd fetches its files; without them the picture is stretched to the screen)'
 }
-# cargo comes with Rust (rustup). One installed after this window opened is in CARGO_HOME\bin but not yet on the
-# window's PATH; without Rust at all, say so here rather than leave PowerShell's localized "not recognized" error.
+# Players hit "The term 'cargo' is not recognized" (issue 3117): Rust missing, or installed from a window opened before
+# rustup changed PATH. Take rustup's own folder when PATH does not have it yet, and say what to install otherwise.
+# rustup puts cargo in %CARGO_HOME%\bin when CARGO_HOME is set, in %USERPROFILE%\.cargo\bin otherwise.
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
-    $env:PATH = (Join-Path $cargoHome 'bin') + [IO.Path]::PathSeparator + $env:PATH
-}
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Write-Host 'Rust is not installed (no cargo), so leonida.exe cannot be built. Install it from https://rustup.rs'
-    Write-Host '(or: winget install Rustlang.Rustup), then close this window, open a new one and start again.'
-    exit 1
+    $homes = @($env:CARGO_HOME, $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.cargo' })) | Where-Object { $_ }
+    $cargoBin = $homes | ForEach-Object { Join-Path $_ 'bin' } | Where-Object { Test-Path (Join-Path $_ 'cargo.exe') } |
+        Select-Object -First 1
+    if ($cargoBin) {
+        $env:PATH = "$cargoBin;$env:PATH"
+    } else {
+        Write-Host 'cargo was not found: Rust is probably not installed. Install it from https://rustup.rs with the default options, then start again (the README lists what else the build needs).'
+        exit 9009
+    }
 }
 # The toolchain's target is x86_64-pc-windows-msvc: it links with the Visual Studio C++ build tools, which vswhere
 # finds (a Developer prompt sets VCINSTALLDIR instead). Without them cargo stops at its first link with link.exe.
@@ -51,3 +54,4 @@ Push-Location $root
 try { cargo build --locked --profile diag -p leonida --features $features } finally { Pop-Location }
 if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $root 'target\diag\built-with.txt') -Value $features -Encoding ascii }
 if ($LASTEXITCODE -eq 0) { Write-Host "Built: $(Join-Path $root 'target\diag\leonida.exe'). Next: scripts\play-nvidia.ps1 -Exe <your copy's executable>" }
+exit $LASTEXITCODE

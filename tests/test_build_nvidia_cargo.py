@@ -41,13 +41,37 @@ def system_path() -> list[str]:
     return [str(Path(POWERSHELL).parent), "/usr/bin", "/bin"]
 
 
+# cargo.exe stand-in: writes its arguments to the file named by FAKE_CARGO_LOG and exits 3. The script looks for
+# cargo.exe (not cargo.cmd) in CARGO_HOME\bin, so a batch file would not be found.
+FAKE_CARGO_CS = r"""
+public class FakeCargo {
+    public static int Main(string[] args) {
+        System.IO.File.WriteAllText(System.Environment.GetEnvironmentVariable("FAKE_CARGO_LOG"), string.Join(" ", args));
+        return 3;
+    }
+}
+"""
+
+
+def compile_exe(target: Path, source: str) -> None:
+    compiled = subprocess.run(
+        [WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
+         "Add-Type -OutputAssembly $env:FAKE_EXE -OutputType ConsoleApplication -TypeDefinition $env:FAKE_CS"],
+        env={**os.environ, "FAKE_EXE": str(target), "FAKE_CS": source},
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+    )
+    if compiled.returncode != 0:
+        raise AssertionError(compiled.stdout + compiled.stderr)
+
+
 def fake_cargo(cargo_home: Path) -> Path:
-    """A cargo in CARGO_HOME\\bin that records its arguments and exits 3, so nothing is written under target."""
+    """A cargo in the bin folder of CARGO_HOME that records its arguments and exits 3, so nothing is written under target."""
     bin_dir = cargo_home / "bin"
     bin_dir.mkdir()
     log = cargo_home / "args.txt"
     if ON_WINDOWS:
-        (bin_dir / "cargo.cmd").write_text(f'@echo %* > "{log}"\r\n@exit /b 3\r\n', encoding="ascii")
+        compile_exe(bin_dir / "cargo.exe", FAKE_CARGO_CS)
+        os.environ["FAKE_CARGO_LOG"] = str(log)
     else:
         stub = bin_dir / "cargo"
         stub.write_text(f'#!/bin/sh\necho "$@" > "{log}"\nexit 3\n', encoding="ascii")
@@ -60,7 +84,8 @@ def run_build(cargo_home: Path, **extra: str) -> subprocess.CompletedProcess[str
     if shutil.which("cargo", path=path):
         raise unittest.SkipTest("a cargo in the system folders would run a real build")
     # Windows names are case-insensitive: drop every spelling of the names set here, so each is there once.
-    settings = {"PATH": path, "CARGO_HOME": str(cargo_home), **extra}
+    # USERPROFILE too: the script falls back to %USERPROFILE%\.cargo\bin, where a real Rust may sit.
+    settings = {"PATH": path, "CARGO_HOME": str(cargo_home), "USERPROFILE": str(cargo_home), **extra}
     replaced = {name.upper() for name in settings} | {"VCINSTALLDIR"}
     env = {k: v for k, v in os.environ.items() if k.upper() not in replaced}
     env.update(settings)
@@ -76,8 +101,8 @@ class BuildNvidiaCargo(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             result = run_build(Path(home))
         output = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 1, output)
-        self.assertIn("Rust is not installed", output)
+        self.assertEqual(result.returncode, 9009, output)
+        self.assertIn("Rust is probably not installed", output)
         self.assertIn("https://rustup.rs", output)
         self.assertNotIn("CommandNotFoundException", output)
 
@@ -89,7 +114,7 @@ class BuildNvidiaCargo(unittest.TestCase):
             output = result.stdout + result.stderr
             self.assertTrue(log.exists(), output)
             self.assertIn("build --locked --profile diag -p leonida", log.read_text(encoding="ascii", errors="replace"))
-        self.assertNotIn("Rust is not installed", output)
+        self.assertNotIn("Rust is probably not installed", output)
 
 
 @unittest.skipUnless(ON_WINDOWS and POWERSHELL and WINDOWS_POWERSHELL, "requires Windows PowerShell")
@@ -110,13 +135,7 @@ class BuildNvidiaBuildTools(unittest.TestCase):
             log = fake_cargo(Path(home))
             installer = Path(program_files) / "Microsoft Visual Studio" / "Installer"
             installer.mkdir(parents=True)
-            compiled = subprocess.run(
-                [WINDOWS_POWERSHELL, "-NoProfile", "-NonInteractive", "-Command",
-                 "Add-Type -OutputAssembly $env:FAKE_EXE -OutputType ConsoleApplication -TypeDefinition $env:FAKE_CS"],
-                env={**os.environ, "FAKE_EXE": str(installer / "vswhere.exe"), "FAKE_CS": FAKE_VSWHERE_CS},
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
-            )
-            self.assertEqual(compiled.returncode, 0, compiled.stdout + compiled.stderr)
+            compile_exe(installer / "vswhere.exe", FAKE_VSWHERE_CS)
             result = run_build(Path(home), **{"ProgramFiles(x86)": program_files, "FAKE_VS": program_files})
             output = result.stdout + result.stderr
             self.assertTrue(log.exists(), output)
