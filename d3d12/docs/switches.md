@@ -6,7 +6,7 @@ It says which names exist and what the code's own comments say of them. It is **
 settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,
 and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 
-682 names; 642 have a sentence of a comment below, the others no comment or only a bare list.
+684 names; 645 have a sentence of a comment below, the others no comment or only a bare list.
 
 - **Kind**: how the code reads it, where that can be told. "see the code" is a number, a path, a list or a
   switch read some other way; its default is not given here.
@@ -270,7 +270,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_FG_REFLEX` | see the code |  |  |  | `leonida-gpu/fg.rs` | `LEONIDA_FG_REFLEX=0`: Reflex left off and its sleep not taken (to tell its cost from the rest). |
 | `LEONIDA_FG_RESET_STALE` | see the code |  |  | yes | `leonida-gpu/fg.rs` | Each is told as a reset (`LEONIDA_FG_RESET_STALE`, on; `0`: only the upscale's own), so that no frame is made between two pictures the vectors do not join. |
 | `LEONIDA_FG_TURNS` | see the code | yes |  | yes | `leonida-gpu/fg.rs` | Leonida: by turns, for what generation costs a rendered frame (`LEONIDA_AB=&lt;s&gt;,LEONIDA_FG_TURNS`, diagnostics builds): off in the phases the switch is off, as the F1 menu turns it off (its resources kept). |
-| `LEONIDA_FG_WITH_RT` | see the code |  |  |  | `leonida-gpu/fg.rs` +1 | `LEONIDA_FG_WITH_RT=1` starts it anyway. |
+| `LEONIDA_FG_WITH_RT` | see the code |  | yes |  | `leonida-gpu/fg.rs` +1 | `LEONIDA_FG_WITH_RT=1` starts it anyway. |
 | `LEONIDA_FIDELITYFX_DIR` | see the code |  | yes |  | `leonida-gpu/fsr.rs` +1 | ... the swap chain stays FidelityFX's until the next start. - `LEONIDA_FIDELITYFX_DIR`: the folder of AMD's signed `amd_fidelityfx_loader_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` (the FidelityFX SDK's `bin`;... |
 | `LEONIDA_FILL_TITLE` | see the code | yes | yes |  | `leonida-gpu/host.rs` +2 | Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for flights when the title itself wrote the memory since they were given it (`LEONIDA_FILL_TITLE=1`; off by default). |
 | `LEONIDA_FIRSTLANE_OWN` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | `LEONIDA_FIRSTLANE_OWN=1` takes the host wave's own first lane, exact when the value is the same in every lane of the console wave (the ray-tracing builder's scans read a sum of scalars this way, inside a loop whose exit... |
@@ -550,6 +550,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_TEXTURE_COPY` | see the code |  |  |  | `leonida-gpu/texture.rs` | Whether a texture all of whose memory is mapped is read through the kernel's copy instead of in place (`LEONIDA_TEXTURE_COPY=1`; off by default). |
 | `LEONIDA_TEXTURE_FAVOR_REUSED` | off unless set and not `0` | yes |  |  | `leonida-gpu/resource.rs` | ...idle ([`let_go_idle`], where the card's room sets a limit; `LEONIDA_TEXTURE_FAVOR_REUSED=1`; off by default; `LEONIDA_AB` can name it).... |
 | `LEONIDA_TEXTURE_FILL` | see the code |  |  |  | `leonida-gpu/texture.rs` | Whether a refresh that does not wait ([`no_wait`]) and finds a page missing fills a staging buffer that was never filled from the pages that are there (`LEONIDA_TEXTURE_FILL=0`: it was left as it was made). |
+| `LEONIDA_TEXTURE_FRAME_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` | The most milliseconds all of a frame's texture passes ([`State::heap_textures`]) may take together (`LEONIDA_TEXTURE_FRAME_MS`, 1 to 1000; unset or 0: off, as before). |
 | `LEONIDA_TEXTURE_GUARD` | see the code |  |  |  | `leonida-gpu/texture.rs` | `LEONIDA_TEXTURE_GUARD=0` hashes at every check, as before. |
 | `LEONIDA_TEXTURE_HASH_BACKOFF` | off unless set and not `0` | yes | yes | yes | `leonida-gpu/texture.rs` +1 | ...s, takes only one of every [`backoff_every`] of its turns (`LEONIDA_TEXTURE_HASH_BACKOFF`, off unless asked; `LEONIDA_AB` can turn it while the title runs).... |
 | `LEONIDA_TEXTURE_HASH_BACKOFF_AFTER` | see the code |  |  |  | `leonida-gpu/texture.rs` | Looks in a row that found a texture as it was before it backs off ([`hash_backoff`]; `LEONIDA_TEXTURE_HASH_BACKOFF_AFTER`, 4). |
@@ -562,7 +563,7 @@ and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.
 | `LEONIDA_TEXTURE_ROOM_PERCENT` | see the code |  | yes |  | `leonida-gpu/resource.rs` +1 | The share of the card's budget, in percent, up to which host copies of textures picked by index are made ([`room`]): 90 unless `LEONIDA_TEXTURE_ROOM_PERCENT` says another (50 to 97). |
 | `LEONIDA_TEXTURE_SAME` | see the code |  |  |  | `leonida-gpu/texture.rs` | (Of 787 repeated uploads of a frame that streams 398 were equal in every byte, and a texture uploaded again costs a staging buffer, a detiling and a copy more than this look.) `LEONIDA_TEXTURE_SAME=0`: not asked. |
 | `LEONIDA_TEXTURE_STAGE_MB` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of textures (a scene's first minutes) then drains in fewer frames. |
-| `LEONIDA_TEXTURE_STAGE_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` |  |
+| `LEONIDA_TEXTURE_STAGE_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` | Each pass has its own time (`LEONIDA_TEXTURE_STAGE_MS`, 250) and the frame a budget of bytes, but the pass runs once per list, so while the world streams the passes of one frame could together take far more than any one... |
 | `LEONIDA_TEXTURE_SWEEP` | see the code |  |  |  | `leonida-gpu/resource.rs` | `LEONIDA_TEXTURE_SWEEP=0` lets nothing go. |
 | `LEONIDA_THIN` | see the code |  | yes | yes | `leonida-gpu/draw.rs` +8 | List calls that only write down their arguments (`LEONIDA_THIN=1`); what they mean is worked out by threads of ours, beside the title's. |
 | `LEONIDA_THIN_PARK` | off unless set and not `0` | yes |  | yes | `leonida-gpu/list/thin.rs` +1 | Whether thread `i` of the `threads` that translate takes no work now: with `LEONIDA_THIN_PARK` (off unless asked for; by turns under A/B) the last `LEONIDA_THIN_PARK_N` (2) of them sleep, so that one run measures fewer t... |

@@ -226,6 +226,65 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
+/// The most milliseconds all of a frame's texture passes
+/// ([`State::heap_textures`]) may take together (`LEONIDA_TEXTURE_FRAME_MS`,
+/// 1 to 1000; unset or 0: off, as before). Each pass has its own time
+/// (`LEONIDA_TEXTURE_STAGE_MS`, 250) and the frame a budget of bytes, but
+/// the pass runs once per list, so while the world streams the passes of
+/// one frame could together take far more than any one of them; with this,
+/// what does not fit waits for the next frame, as it does past the bytes. A
+/// backlog (catch-up) gets three times the ceiling, as it gets three times
+/// the span. Early runs and bakes keep their own budgets.
+///
+/// After TrustNo1/Darner `DARNER_TEXSPK_PASS_MS` (draw.rs `texspk_pass_ms`,
+/// GPL-3.0-or-later; 8 ms in its launcher), which measured 39.4 to 47.0 fps
+/// walking through the world on an RTX 4090. Not measured on this tree.
+fn texture_frame_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_texture_frame_ms(std::env::var("LEONIDA_TEXTURE_FRAME_MS").ok().as_deref()))
+}
+
+/// [`texture_frame_ms`]'s value from the variable's text: a whole number of
+/// milliseconds above 0, at most 1000.
+fn parse_texture_frame_ms(text: Option<&str>) -> Option<u64> {
+    text.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&ms| ms > 0).map(|ms| ms.min(1000))
+}
+
+/// What a pass may take of `span` when the frame's passes took `spent_ns`
+/// already, under a ceiling of `cap_ms` for them all.
+fn frame_span_left(span: std::time::Duration, cap_ms: u64, spent_ns: u64) -> std::time::Duration {
+    span.min(std::time::Duration::from_millis(cap_ms).saturating_sub(std::time::Duration::from_nanos(spent_ns)))
+}
+
+#[cfg(test)]
+mod texture_frame_tests {
+    use super::{frame_span_left, parse_texture_frame_ms};
+    use std::time::Duration;
+
+    #[test]
+    fn the_ceiling_is_read_as_said() {
+        assert_eq!(parse_texture_frame_ms(None), None);
+        assert_eq!(parse_texture_frame_ms(Some("0")), None);
+        assert_eq!(parse_texture_frame_ms(Some("x")), None);
+        assert_eq!(parse_texture_frame_ms(Some(" 8 ")), Some(8));
+        assert_eq!(parse_texture_frame_ms(Some("5000")), Some(1000));
+    }
+
+    #[test]
+    fn a_pass_gets_what_the_frame_has_left() {
+        let span = Duration::from_millis(250);
+        // Nothing spent yet: the ceiling, not the pass's own span.
+        assert_eq!(frame_span_left(span, 8, 0), Duration::from_millis(8));
+        // Some spent: the rest.
+        assert_eq!(frame_span_left(span, 8, 5_000_000), Duration::from_millis(3));
+        // All spent, or more: nothing (the pass stops before its first slot).
+        assert_eq!(frame_span_left(span, 8, 8_000_000), Duration::ZERO);
+        assert_eq!(frame_span_left(span, 8, 20_000_000), Duration::ZERO);
+        // A ceiling above the pass's own span leaves the span.
+        assert_eq!(frame_span_left(Duration::from_millis(4), 8, 0), Duration::from_millis(4));
+    }
+}
+
 /// Whether `frame` is new to `seen`, which then holds it. With `peek` the
 /// shared word is read first and written only when the frame changed
 /// (`LEONIDA_FRAME_PEEK=0`: swapped at every ask, as before).
@@ -4187,9 +4246,12 @@ impl State {
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
+        // Nanoseconds this frame's passes took, for `LEONIDA_TEXTURE_FRAME_MS`.
+        static SPENT_NS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
         if FRAME.swap(frame, Ordering::Relaxed) != frame {
             SPENT.store(0, Ordering::Relaxed);
+            SPENT_NS.store(0, Ordering::Relaxed);
         }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
@@ -4306,6 +4368,16 @@ impl State {
                 (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
             }
             None => (span, per_frame),
+        };
+        // The frame's ceiling on the time of all its passes together
+        // (`LEONIDA_TEXTURE_FRAME_MS`), for the plain passes of the lists:
+        // early runs and bakes keep their own budgets.
+        let span = match texture_frame_ms() {
+            Some(cap) if !required && PASS_BUDGET.get().is_none() => {
+                let cap = if catchup && on_time >= 1024 { cap.saturating_mul(3) } else { cap };
+                frame_span_left(span, cap, SPENT_NS.load(Ordering::Relaxed))
+            }
+            _ => span,
         };
         // Apply the shared frame ceiling after early-pass and catch-up budgets.
         // A bake samples its inputs immediately and cannot retry that draw.
@@ -4782,6 +4854,7 @@ impl State {
                 None => host.texture_slot_done(index, write, again),
             }
         }
+        SPENT_NS.fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
         if sync.is_none() && baking && served {
             BAKE_SERVED.store(host.texture_news().0 + 1, Ordering::Relaxed);
         }
