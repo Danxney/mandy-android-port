@@ -77,7 +77,8 @@ Follow the claiming workflow and `ItsNotRexed/Leonida` archive pointers in
   [docs/d3d12_vulkan.md](docs/d3d12_vulkan.md) and the open pull requests first.
 - **The launcher goes through @OreoFR.** A pull request that changes a launcher file (`tools/leonida_launcher.py`,
   `tools/launcher_i18n/`, `Launcher.bat`, `docs/launcher.md`, `launcher/`, the launcher workflow and tests) is
-  claimed with him in the coordination issue first, requests his review and mentions him in its body. Only he approves or merges launcher changes.
+  claimed with him in the coordination issue first, requests his review and mentions him in its body. Only he
+  approves or merges launcher changes.
 - Never run `gh` against the private `ItsNotRexed/Leonida` repo or cite a pre-23-November-2026 `#N` as readable.
 
 ## Before you guess, look
