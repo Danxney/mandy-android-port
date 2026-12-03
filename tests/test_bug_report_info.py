@@ -48,8 +48,8 @@ class ScrubTests(unittest.TestCase):
 
     def test_hex_values(self):
         out = info.scrub_line("status 0xC0000409 and 0x1f")
-        self.assertNotIn("0x", out)
-        self.assertNotIn("C0000409", out)
+        self.assertIn("0xC0000409", out)  # a Windows status code is kept
+        self.assertNotIn("0x1f", out)
 
     def test_stage_names(self):
         for text in ("ps_1a2b3c", "vs 8F3A9C", "cs=beef", "GS:cafe", "ms-abcd12_main", "ds_deadbeef", "hs_0123", "as_f00d"):
@@ -88,7 +88,7 @@ class LogTests(unittest.TestCase):
         text = "\n".join(["INFO fine", "ERROR a", "WARN device lost", "INFO device removed here", "panicked at x",
                           "an exception", "exit 0xC0000005", "INFO 0 errors", "INFO ok"])
         self.assertEqual(info.error_lines(text), ["ERROR a", "WARN device lost", "INFO device removed here",
-                                                  "panicked at x", "an exception", "<hex>"[:0] or "exit <hex>"])
+                                                  "panicked at x", "an exception", "exit 0xC0000005"])
 
     def test_ten_line_cap_keeps_the_newest(self):
         text = "\n".join(f"ERROR number {i}" for i in range(30))
@@ -153,7 +153,7 @@ class ReportTests(unittest.TestCase):
                          "Frame generation: DLSS 3x", "Options: -Dlss quality -FrameGen 3",
                          "Variables: LEONIDA_FG_LIMIT_FPS=60"):
             self.assertIn(expected, lines)
-        self.assertEqual(lines[-3:], ["Last errors of the newest play log:", "ERROR device removed <hex>",
+        self.assertEqual(lines[-3:], ["Last errors of the newest play log:", "ERROR device removed 0x887A0006",
                                       "ERROR second"])
         self.assertTrue(text.endswith("\n") and "\r" not in text)
 
@@ -227,6 +227,17 @@ class LauncherTests(unittest.TestCase):
                                             windows=True, system="Windows 11 (x)")
         self.assertIn("no play log found", text)
         self.assertIn("GPU: not in the log", text)
+
+
+
+class StatusCodes(unittest.TestCase):
+    def test_windows_status_codes_are_kept_and_addresses_are_not(self):
+        out = info.scrub_line("exception 0xC0000409 at 0x7FF6A1B2C3D4, hr 0x887A0005, then 0x80070057; ptr 0x1234ABCD")
+        self.assertIn("0xC0000409", out)
+        self.assertIn("0x887A0005", out)
+        self.assertIn("0x80070057", out)
+        self.assertNotIn("7FF6A1B2C3D4", out)
+        self.assertNotIn("1234ABCD", out)
 
 
 if __name__ == "__main__":

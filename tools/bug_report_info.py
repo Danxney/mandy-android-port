@@ -41,6 +41,9 @@ NAMED_VALUE = re.compile(
     r"(?P<key>\b\w*(?:program|shader|pipeline|pso|hash)\w*)(?P<eq>\s*=\s*)"
     r"(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)", re.IGNORECASE)
 HEX_VALUE = re.compile(r"0x[0-9A-Fa-f]+", re.IGNORECASE)
+# Windows status and error codes (NTSTATUS 0xC0000409, HRESULT 0x887A0005, 0x80070057) say what went wrong and
+# hold nothing of the game or the user: kept. An address is longer, or does not start with C0 or 8.
+STATUS_CODE = re.compile(r"0x(?:C0|8[0-9A-F])[0-9A-F]{6}", re.IGNORECASE)
 STAGE_NAME = re.compile(r"\b(?:cs|ps|vs|gs|hs|ds|ms|as)(?P<sep>[_:=\-\s]+)(?P<name>\w+)", re.IGNORECASE)
 HEX_RUN = re.compile(r"[0-9A-Fa-f]{8,}")
 LEADING_HEX = re.compile(r"[0-9A-Fa-f]{4,}")
@@ -62,7 +65,7 @@ def scrub_line(line: str) -> str:
 
     1. a home folder (`C:\\Users\\<name>`, `/home/<name>`) becomes %USERPROFILE%;
     2. the value of a `program=`, `shader=`, `pipeline=`, `pso=` or `hash=` (also `shader_hash=`) is removed;
-    3. a `0x...` value is removed;
+    3. a `0x...` value is removed, unless it is a Windows status or error code (0xC0000409, 0x887A0005);
     4. the name after a stage word (cs, ps, vs, gs, hs, ds, ms, as) that is hex-like is removed;
     5. a run of 8 or more hex digits is removed.
 
@@ -70,11 +73,12 @@ def scrub_line(line: str) -> str:
     line = CONTROL.sub("", ANSI.sub("", line.rstrip("\r\n")))
     line = HOME_FOLDER.sub(HOME, line)
     line = NAMED_VALUE.sub(lambda m: m.group("key") + m.group("eq") + "<removed>", line)
-    line = HEX_VALUE.sub("<hex>", line)
+    line = HEX_VALUE.sub(lambda m: m.group(0) if STATUS_CODE.fullmatch(m.group(0)) else "<hex>", line)
     line = STAGE_NAME.sub(_stage_name, line)
     # A run of digits after a dot is a timestamp's fraction (".123456789Z"): kept.
-    line = HEX_RUN.sub(lambda m: m.group(0) if m.group(0).isdigit() and line[m.start() - 1:m.start()] == "."
-                       else "<hex>", line)
+    # A kept status code's digits are not a run to remove.
+    line = HEX_RUN.sub(lambda m: m.group(0) if (m.group(0).isdigit() and line[m.start() - 1:m.start()] == ".")
+                       or line[max(0, m.start() - 2):m.start()].lower() == "0x" else "<hex>", line)
     return line[:MAX_LINE]
 
 
