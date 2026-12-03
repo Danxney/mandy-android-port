@@ -26,12 +26,14 @@ SHELL = shutil.which("pwsh") or shutil.which("powershell.exe")
 @unittest.skipUnless(os.name == "nt" and SHELL, "Windows PowerShell gate")
 class GateLaunchPathTests(unittest.TestCase):
     def test_a_run_folder_with_a_space_starts_its_launch_script(self):
-        # The list the gate hands Start-Process: inline in its call, or in $launchArgs just before it.
+        # Exactly what the gate's call passes to -ArgumentList (a list, or a variable), and the lines before it that
+        # set the variables it names: a call that went back to an inline list fails even while $launchArgs remains.
         text = GATE.read_text(encoding="utf-8-sig")
-        found = (re.search(r"^\$launchArgs = (@\(.*?\))$", text, re.M)
-                 or re.search(r"^\$launcher = Start-Process pwsh -ArgumentList (@\(.*?\)) -WindowStyle", text, re.M))
-        self.assertIsNotNone(found, "game-gate.ps1: the argument list of the run's Start-Process was not found")
-        arguments = found.group(1)
+        call = re.search(r"^\$launcher = Start-Process pwsh -ArgumentList (.+?) -WindowStyle", text, re.M)
+        self.assertIsNotNone(call, "game-gate.ps1: the run's Start-Process was not found")
+        arguments = call.group(1)
+        setup = [m.group(0) for name in re.findall(r"\$(\w+)", arguments) if name != "launch"
+                 for m in [re.search(rf"^\${name} = .*$", text[:call.start()], re.M)] if m]
         with tempfile.TemporaryDirectory() as td:
             run = Path(os.path.realpath(td)) / "John Doe" / "gate-runs" / "one run"
             run.mkdir(parents=True)
@@ -41,7 +43,8 @@ class GateLaunchPathTests(unittest.TestCase):
             command = (
                 "$ErrorActionPreference = 'Stop'\n"
                 "$launch = $env:TEST_LAUNCH\n"
-                f"$p = Start-Process $env:TEST_SHELL -ArgumentList {arguments} -WindowStyle Hidden -PassThru -Wait\n"
+                + "".join(line + "\n" for line in setup)
+                + f"$p = Start-Process $env:TEST_SHELL -ArgumentList {arguments} -WindowStyle Hidden -PassThru -Wait\n"
                 "exit $p.ExitCode\n"
             )
             res = subprocess.run(
