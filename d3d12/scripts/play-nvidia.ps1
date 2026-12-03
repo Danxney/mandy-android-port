@@ -697,6 +697,12 @@ foreach ($k in $More.Keys) { if (-not ($MenuRestart -and $menu.Contains($k))) { 
 # DLSS only where it can be: a menu choice of it without the files or the build falls back to the stretch
 # (Series X: to the title's own upscaler, which is sharper than a stretch to 3840x2160).
 if ($settings.LEONIDA_UPSCALE -eq 'dlss' -and -not $dlssCan) {
+    # Said, not done in silence: the F1 menu's choice looked lost ("it reverts") with nothing on screen to say why.
+    $why = if ($NoDlss) { '-NoDlss was given, or the launcher found a card that is not NVIDIA' }
+        elseif (-not $DlssDir) { "NVIDIA's DLSS files are not here (Get-NVIDIA-DLSS.cmd in the repository's folder fetches them)" }
+        else { 'the layer was built without DLSS (target\diag\built-with.txt): scripts\build-nvidia.ps1 builds it again with DLSS' }
+    $instead = if ($console -eq 'series-x') { "the title's own upscaler" } else { 'the stretch to the screen' }
+    Write-Host "DLSS is chosen but cannot run on this start: $why. This start uses $instead."
     if ($console -eq 'series-x') { $settings.Remove('LEONIDA_UPSCALE') } else { $settings.LEONIDA_UPSCALE = 'stretch' }
 }
 # A saved DLSS choice can replace the game upscaler implied by a fixed resolution on Series S.
