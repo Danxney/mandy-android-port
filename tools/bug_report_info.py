@@ -37,49 +37,62 @@ CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 HOME_FOLDER = re.compile(
     r"(?:[A-Za-z]:[\\/]+Users[\\/]+|[\\/]+(?:home|Users)[\\/]+)"
     r"(?:[^\\/\s\"'<>|:*?]+(?:[ ][^\\/\s\"'<>|:*?]+)*(?=[\\/])|[^\\/\s\"'<>|:*?]+)", re.IGNORECASE)
-NAMED_VALUE = re.compile(
-    r"(?P<key>\b\w*(?:program|shader|pipeline|pso|hash)\w*)(?P<eq>\s*=\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)", re.IGNORECASE)
-HEX_VALUE = re.compile(r"0x[0-9A-Fa-f]+", re.IGNORECASE)
-# Windows status and error codes (NTSTATUS 0xC0000409, HRESULT 0x887A0005, 0x80070057) say what went wrong and
-# hold nothing of the game or the user: kept. An address is longer, or does not start with C0 or 8.
-STATUS_CODE = re.compile(r"0x(?:C0|8[0-9A-F])[0-9A-F]{6}", re.IGNORECASE)
-STAGE_NAME = re.compile(r"\b(?:cs|ps|vs|gs|hs|ds|ms|as)(?P<sep>[_:=\-\s]+)(?P<name>\w+)", re.IGNORECASE)
-HEX_RUN = re.compile(r"[0-9A-Fa-f]{8,}")
-LEADING_HEX = re.compile(r"[0-9A-Fa-f]{4,}")
+# An allowlist, not a blocklist: a log line is cut into words, and only words that cannot carry anything of the game or
+# of the user are kept. The runtime logs program names (`names=["PS_...", ...]`, pipeline/host.rs), file paths
+# (`path=D:\...`, capture.rs) and quoted strings; a blocklist always misses a new form of them.
+_LEAD = r"[(\[]?"
+_TAIL = r"[)\].,;:!?]*"
+KEEP_WORD = re.compile(
+    _LEAD + r"(?:"
+    r"[A-Za-z]+(?:['-][A-Za-z]+)*"                                   # a plain word: no digit, underscore or dot
+    r"|[-+]?\d+(?:[.,]\d+)?(?:%|ms|s|MB|KB|GB|fps)?"                 # a number, with a unit
+    r"|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?"               # a timestamp
+    r"|\d{1,2}:\d{2}:\d{2}(?:\.\d+)?"
+    r"|[a-z][a-z0-9]*(?:_[a-z0-9]+)*(?:::[a-z][a-z0-9_]*)+"            # the module that logged (leonida_gpu::host)
+    r"|%USERPROFILE%"
+    r")" + _TAIL)
+# Windows status and error codes (NTSTATUS 0xC0000409, HRESULT 0x887A0005, 0x80070057, 0x8876xxxx) say what went
+# wrong and hold nothing of the game or the user: kept. Any other 0x value, an address among them, is not.
+STATUS_CODE = re.compile(_LEAD + r"0x(?:C000|8000|8007|887[0-9A-F]|8876)[0-9A-F]{4}" + _TAIL, re.IGNORECASE)
+# A field's value is kept only when it is a number, true/false or a status code: a word there may be a name.
+KEEP_VALUE = re.compile(r"(?:[-+]?\d+(?:[.,]\d+)?(?:%|ms|s|MB|KB|GB|fps)?|true|false)" + _TAIL)
+# A word made only of hex letters (deadbeef, cafebabe) is a hash or an address, not a word.
+HEX_WORD = re.compile(_LEAD + r"[0-9A-Fa-f]{6,}" + _TAIL)
+FIELD = re.compile(r"(?P<key>[A-Za-z]+(?:_[A-Za-z]+)*)(?P<eq>=)(?P<value>.*)")
+REMOVED = "<removed>"
 
 
-def _stage_name(match: re.Match) -> str:
-    """A name after a stage word is dropped when it starts with a run of 4 or more hex digits that holds a digit, or
-    follows a separator other than a space (`ps_beef`, `vs=cafe`); "as added" is left alone."""
-    lead = LEADING_HEX.match(match.group("name"))
-    if not lead:
-        return match.group(0)
-    if any(c.isdigit() for c in lead.group()) or match.group("sep").strip():
-        return match.group(0)[:match.start("name") - match.start()] + "<name>"
-    return match.group(0)
+def _kept(word: str) -> bool:
+    if HEX_WORD.fullmatch(word) and not STATUS_CODE.fullmatch(word):
+        return False
+    return bool(KEEP_WORD.fullmatch(word) or STATUS_CODE.fullmatch(word))
 
 
 def scrub_line(line: str) -> str:
-    """One log line with nothing of the game or of the user left in it, cut at MAX_LINE characters:
+    """One log line with nothing of the game or of the user left in it, cut at MAX_LINE characters.
 
-    1. a home folder (`C:\\Users\\<name>`, `/home/<name>`) becomes %USERPROFILE%;
-    2. the value of a `program=`, `shader=`, `pipeline=`, `pso=` or `hash=` (also `shader_hash=`) is removed;
-    3. a `0x...` value is removed, unless it is a Windows status or error code (0xC0000409, 0x887A0005);
-    4. the name after a stage word (cs, ps, vs, gs, hs, ds, ms, as) that is hex-like is removed;
-    5. a run of 8 or more hex digits is removed.
-
-    The cut comes last, so it cannot leave half of a value that was meant to go."""
+    A home folder (C:/Users/<name>, /home/<name>, either slash) becomes %USERPROFILE% first. Then every word is kept only
+    if it is a plain word (letters, no digit, underscore or dot), a number, a timestamp, the logging module, or a
+    Windows status or error code (0xC0000409, 0x887A0005); a `key=value` field keeps its key and its value only if
+    the value is a number, true/false or such a code. Anything else (names, paths, quoted strings, hashes, addresses) becomes <removed>, and
+    removed words in a row become one. The cut comes last, so it cannot leave half of a value that was meant to go."""
     line = CONTROL.sub("", ANSI.sub("", line.rstrip("\r\n")))
     line = HOME_FOLDER.sub(HOME, line)
-    line = NAMED_VALUE.sub(lambda m: m.group("key") + m.group("eq") + "<removed>", line)
-    line = HEX_VALUE.sub(lambda m: m.group(0) if STATUS_CODE.fullmatch(m.group(0)) else "<hex>", line)
-    line = STAGE_NAME.sub(_stage_name, line)
-    # A run of digits after a dot is a timestamp's fraction (".123456789Z"): kept.
-    # A kept status code's digits are not a run to remove.
-    line = HEX_RUN.sub(lambda m: m.group(0) if (m.group(0).isdigit() and line[m.start() - 1:m.start()] == ".")
-                       or line[max(0, m.start() - 2):m.start()].lower() == "0x" else "<hex>", line)
-    return line[:MAX_LINE]
+    out: list[str] = []
+    for word in line.split():
+        field = FIELD.fullmatch(word)
+        if _kept(word):
+            kept = word
+        elif field:
+            value = field.group("value")
+            kept = field.group("key") + "=" + (value if KEEP_VALUE.fullmatch(value) or STATUS_CODE.fullmatch(value)
+                                                  else REMOVED)
+        else:
+            kept = REMOVED
+        if kept == REMOVED and out and out[-1].endswith(REMOVED):
+            continue
+        out.append(kept)
+    return " ".join(out)[:MAX_LINE]
 
 
 def scrub_home(text: str) -> str:

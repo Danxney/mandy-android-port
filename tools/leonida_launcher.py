@@ -3715,7 +3715,7 @@ def run_gui() -> int:
                 try:
                     text = bug_report_text(settings)
                 except Exception as exc:   # a broken git or an unreadable log must not take the launcher down
-                    text = "Leonida bug report info\n(could not be read: " + str(exc) + ")\n"
+                    text = "Leonida bug report info\n(could not be read: " + info.scrub_line(str(exc)) + ")\n"
                 self.lines.put(("report", None, text))
             self.set_status_note(t("Reading the newest log ..."))
             threading.Thread(target=work, daemon=True).start()

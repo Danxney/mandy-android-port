@@ -28,55 +28,62 @@ def build(head=None, tail=None, **changes):
 
 
 class ScrubTests(unittest.TestCase):
+    """scrub_line keeps only words that cannot carry anything of the game or the user (an allowlist)."""
+
+    def assert_gone(self, line, *leaks):
+        out = info.scrub_line(line)
+        for leak in leaks:
+            self.assertNotIn(leak, out, msg=out)
+        return out
+
     def test_home_folder(self):
         for path in (r"C:\Users\Jean Dupont\AppData\x", "c:/users/bob/x", r"\\?\D:\Users\bob\x", "/home/bob/x",
                      "/Users/bob/x"):
             with self.subTest(path=path):
-                out = info.scrub_line(f"open {path} failed")
-                self.assertIn("%USERPROFILE%", out)
-                self.assertNotIn("bob", out)
-                self.assertNotIn("Dupont", out)
+                self.assert_gone(f"open {path} failed", "bob", "Dupont", "AppData")
         self.assertEqual(info.scrub_line(r"C:\Users\bob started"), "%USERPROFILE% started")
-        self.assertEqual(info.scrub_line("a home/ folder"), "a home/ folder")
 
-    def test_hex_runs(self):
-        out = info.scrub_line("fault at 00007FF6A1B2C3D4 and deadbeef and 1234567")
-        self.assertNotIn("7FF6", out)
-        self.assertNotIn("deadbeef", out)
-        self.assertIn("1234567", out)   # 7 digits stay
-        self.assertEqual(info.scrub_line("t=10:00:00.123456789Z ok"), "t=10:00:00.123456789Z ok")
+    def test_runtime_program_names(self):
+        # pipeline/host.rs logs `?names` of the title's programs when a pipeline is refused.
+        out = self.assert_gone('2026-12-03T10:00:00.1Z  WARN leonida_gpu::pipeline::host: host pipeline refused '
+                               'error=E_INVALIDARG shaders=[1a2b3c4d, 5e6f7a8b] names=["PS_WaterDeep", "VS_Ocean"]',
+                               "WaterDeep", "Ocean", "1a2b", "5e6f", "E_INVALIDARG")
+        self.assertIn("leonida_gpu::pipeline::host:", out)
+        self.assertIn("host pipeline refused", out)
 
-    def test_hex_values(self):
-        out = info.scrub_line("status 0xC0000409 and 0x1f")
-        self.assertIn("0xC0000409", out)  # a Windows status code is kept
-        self.assertNotIn("0x1f", out)
+    def test_paths_and_file_names(self):
+        for line in (r"ERROR leonida_gpu::capture: wrote path=D:\Captures\jsmith\frame.png",
+                     r"open \\server\share\jsmith\x.log failed", r"read D:\Games\jsmith\GTA6\game.exe",
+                     "load 'common:/data/levels/gta6/vice.rpf' cs_terrain_blend.fssm hud_minimap_icon_042",
+                     "file:///C:/x/jsmith/y", r"thread main panicked at C:\Users\jsmith\src\x.rs:10:5:"):
+            with self.subTest(line=line):
+                self.assert_gone(line, "jsmith", "vice", "terrain", "minimap", "Captures", "frame.png", "GTA6")
 
-    def test_stage_names(self):
-        for text in ("ps_1a2b3c", "vs 8F3A9C", "cs=beef", "GS:cafe", "ms-abcd12_main", "ds_deadbeef", "hs_0123", "as_f00d"):
-            with self.subTest(text=text):
-                out = info.scrub_line(f"compile {text} failed")
-                self.assertEqual(out.split()[1][:3].lower().rstrip("_:=-"), text[:2].lower())
-                self.assertIn("<name>", out)
-        for kept in ("as added", "ps_5_0", "cs of the box", "vs bad"):
-            with self.subTest(kept=kept):
-                self.assertEqual(info.scrub_line(f"x {kept} y"), f"x {kept} y")
+    def test_names_hashes_and_addresses(self):
+        for word in ("ps_1a2b3c", "cs=beef", "GS:cafe", "deadbeef", "1a2b3c4", "0x7FF6A1B2C3D4", "0x8fffffff",
+                     "0x1f", "QmFzZTY0TmFtZQ==", "PS_WaterDeep"):
+            with self.subTest(word=word):
+                self.assert_gone(f"error near {word} here", word)
+        self.assert_gone("error 'quoted name' and \"two words\" here", "quoted", "two")
 
-    def test_named_values(self):
-        for key in ("program", "shader", "pipeline", "pso", "hash", "shader_hash", "PSO"):
-            for value in ("secret_name", '"two words"', "'q v'", "12"):
-                with self.subTest(key=key, value=value):
-                    out = info.scrub_line(f"error {key}={value}, next=1")
-                    self.assertNotIn("secret", out)
-                    self.assertNotIn("two", out)
-                    self.assertNotIn("q v", out)
-                    self.assertIn(f"{key}=<removed>", out)
-                    self.assertIn("next=1", out)
-        self.assertIn("hash = <removed>", info.scrub_line("hash = abc"))
+    def test_field_values(self):
+        out = info.scrub_line("error program=secret shader=12 frames=3 ok=true pso=abc hr=0x887A0005")
+        self.assertNotIn("secret", out)
+        self.assertNotIn("abc", out)
+        for kept in ("frames=3", "ok=true", "shader=12", "hr=0x887A0005", "program=<removed>"):
+            self.assertIn(kept, out)
+
+    def test_status_codes_numbers_and_words_stay(self):
+        self.assertEqual(info.scrub_line("device removed (reason 0x887A0006), 3 frames, 12.5 ms"),
+                         "device removed (reason 0x887A0006), 3 frames, 12.5 ms")
+        self.assertEqual(info.scrub_line("exit 0xC0000409"), "exit 0xC0000409")
+        self.assertEqual(info.scrub_line("t 10:00:00.123456789 ok"), "t 10:00:00.123456789 ok")
+
+    def test_removed_words_in_a_row_become_one(self):
+        self.assertEqual(info.scrub_line("x a_1 b_2 c_3 y"), "x <removed> y")
 
     def test_cut_comes_after_the_scrub(self):
-        out = info.scrub_line("error " + "x" * 190 + " shader=" + "y" * 50)
-        self.assertLessEqual(len(out), info.MAX_LINE)
-        self.assertNotIn("y" * 5, out)
+        self.assertLessEqual(len(info.scrub_line("error " + "word " * 100)), info.MAX_LINE)
         self.assertEqual(len(info.scrub_line("g" * 500)), info.MAX_LINE)
 
     def test_ansi_and_control(self):
@@ -105,7 +112,7 @@ class LogTests(unittest.TestCase):
         out = info.error_lines(r"ERROR C:\Users\bob\x shader=abc ps_1a2b3c 0xDEAD deadbeef01")
         self.assertEqual(len(out), 1)
         for leaked in ("bob", "abc", "1a2b3c", "DEAD", "deadbeef"):
-            self.assertNotIn(leaked, out[0].replace("shader=<removed>", ""))
+            self.assertNotIn(leaked, out[0])
 
     def test_card(self):
         self.assertEqual(info.gpu_from_log("noise\n" + CARD_LOG)["name"], "NVIDIA GeForce RTX 4070")
