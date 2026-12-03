@@ -1,6 +1,9 @@
 """tools/game_gate.py on synthetic run folders: every log line below is made up by the test, in the runtime's
 formats (no game data). The contract test checks that those formats are still in the runtime's source."""
+import contextlib
+import csv
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -50,8 +53,14 @@ class Fake:
                 self.log.append(f"{stamp(t)}  DEBUG leonida_gpu::frame: present token=1")
                 t += gap
 
-    def memory(self, t, private, used, budget=8000, left=3000, shared=500):
-        """The runtime's video memory line and memory line, as a diagnostics build writes them every 5 s."""
+    def memory(self, t, private, used, budget=8000, left=3000, shared=500, waiting=0, reaper=0):
+        """The runtime's video memory line, census line and memory line, as a diagnostics build writes them every 5 s."""
+        self.log.append(f"{stamp(t)}  INFO leonida_gpu::census: memory, what waits to be let go: {waiting} objects let "
+                        f"go that wait for the submissions that may use them (LEONIDA_BURY_LAG), {reaper} retired "
+                        f"objects, landed host lists and lists' fronts handed to the thread that lets them go and not "
+                        f"let go yet (LEONIDA_REAPER=0: let go by the submitting thread); 0 let go by the thread done "
+                        f"with them instead, since the start, the reaper thread's line holding LEONIDA_REAPER_LIMIT=0 or "
+                        f"more (0: no bound)")
         self.log.append(f"{stamp(t)}  INFO leonida_gpu::host: video memory as the system counts it, with the memory "
                         f"line: the card's own: budget {budget} MB, in use {used} MB, 100 MB could still be reserved, "
                         f"0 MB reserved; the PC's shared with the card: budget 16000 MB, in use {shared} MB, 0 MB could "
@@ -186,6 +195,38 @@ class Verdicts(unittest.TestCase):
         f.event(250, "game_exited", exit_code=1)
         self.assertIn("exited_before_stop", f.summarize()["verdict"]["reasons"])
 
+    def test_a_launcher_only_exit_keeps_the_startup_error_and_records_the_code(self):
+        f = Fake()
+        self.addCleanup(shutil.rmtree, f.dir)
+        f.event(2.5, "launcher_exited", exit_code=23)
+        s = f.summarize()
+        self.assertEqual(s["verdict"]["result"], "ERROR")
+        self.assertEqual(s["verdict"]["reasons"], ["not_started"])
+        self.assertEqual(s["times"]["exit_at_s"], 2.5)
+        self.assertEqual(s["exit"], {"code_hex": "0x00000017", "kind": "other"})
+
+    def test_a_launcher_only_device_loss_fails_with_the_same_signed_or_unsigned_code(self):
+        for code in (0x887A0005, 0x887A0005 - (1 << 32)):
+            with self.subTest(exit_code=code):
+                f = Fake()
+                self.addCleanup(shutil.rmtree, f.dir)
+                f.event(2.5, "launcher_exited", exit_code=code)
+                s = f.summarize()
+                self.assertEqual(s["verdict"]["result"], "FAIL")
+                self.assertIn("device_lost", s["verdict"]["reasons"])
+                self.assertEqual(s["exit"], {"code_hex": "0x887A0005", "kind": "device_lost"})
+                self.assertEqual(s["crash"]["kind"], "device_lost")
+                self.assertEqual(s["crash"]["at_s"], 2.5)
+
+    def test_a_game_exit_takes_precedence_over_the_launcher_exit(self):
+        f = passing()
+        self.addCleanup(shutil.rmtree, f.dir)
+        f.event(391, "launcher_exited", exit_code=0x887A0005)
+        s = f.summarize()
+        self.assertEqual(s["verdict"]["result"], "PASS")
+        self.assertEqual(s["times"]["exit_at_s"], 390.5)
+        self.assertEqual(s["exit"], {"code_hex": "0x00000000", "kind": "clean"})
+
 
 class Measures(unittest.TestCase):
     def test_the_cache_is_warm_after_a_quiet_minute(self):
@@ -211,6 +252,35 @@ class Measures(unittest.TestCase):
         self.assertAlmostEqual(s["fps"]["end_median"], 25.0, delta=0.3)
         self.assertIsNone(s["fps"]["under_2_at_s"])
 
+    def test_the_median_is_not_the_fastest_half(self):
+        # Every fixture in this file writes one frame rate, so median, mean and maximum were the same number and
+        # replacing statistics.median() with max() in parse_frames left all of them passing. This case has two
+        # halves: 40 fps and then 60, equal in length, so the median gap sits between the two and the value
+        # that gets read as a median is 48, while max() would answer 40 (1000 / the longest gap).
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(70, 130, 50.0, 4000)      # the world, first minute: not counted
+        f.frames(130, 190, 40.0, 4000)     # counted: 60 s at 25 ms a frame, 2400 presents
+        f.frames(190, 230, 60.0, 4000)     # counted: 40 s at 16.67 ms a frame, 2400 presents
+        f.clean_stop(430)
+        s = f.summarize()
+        self.assertAlmostEqual(s["fps"]["median"], 48.0, delta=1.0,
+                               msg="the median of two equal halves is between them, not the slowest one")
+        # The two halves are visible in the other statistics too: the 5th percentile of fps is the slow half.
+        self.assertAlmostEqual(s["fps"]["p5"], 40.0, delta=1.0)
+        # Two halves of the same length make the median and the mean the same number, so statistics.fmean()
+        # survives the fixture above (MoonEyes measured it: 36 tests OK with the mean in place). Unequal halves
+        # separate them: 60 s at 40 fps and 10 s at 60 leave the median at 40 and put the mean at about 42.9,
+        # where fmean() would answer 42.9 and this assertion stops it.
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(70, 130, 50.0, 4000)      # the world, first minute: not counted
+        f.frames(130, 190, 40.0, 4000)     # counted: 60 s at 25 ms a frame, 2400 presents
+        f.frames(190, 200, 60.0, 4000)     # counted: 10 s at 16.67 ms a frame, 600 presents
+        f.clean_stop(430)
+        s = f.summarize()
+        self.assertAlmostEqual(s["fps"]["median"], 40.0, delta=1.0,
+                               msg="unequal halves keep the median in the longer, slower one")
     def test_a_dip_on_arrival_is_not_the_first_second_under_2(self):
         # One frame a second just after the world (streaming in), then steady, then a dip later on: under_2_at_s
         # counts from 60 s in the world, like the median, and finds the later dip.
@@ -298,12 +368,119 @@ class Measures(unittest.TestCase):
         f.event(83, "game_exited", exit_code=0)
         self.assertEqual(f.summarize()["verdict"]["reasons"], ["memory_stop"])
 
+    def test_the_memory_series_and_a_pile_ups_slope(self):
+        f = passing()
+        for t in range(10, 390, 5):
+            # From the world on (70 s) the private bytes grow 10 MB every 5 s and the reaper's queue grows.
+            grown = max(0, t - 70) // 5
+            f.memory(t, 20000 + 10 * grown, 7000, waiting=3, reaper=100 * grown)
+        s = f.summarize()
+        m = s["memory"]
+        self.assertEqual(m["private_mb_per_min_in_world"], 120.0)
+        self.assertEqual((m["reaper_queue_max"], m["reaper_queue_max_at_s"]), (100 * 63, 385.0))
+        self.assertEqual(m["waiting_objects_max"], 3)
+        self.assertEqual(m["series"], "memory.csv")
+        # `summary` writes the series beside summary.json, one row per memory line, numbers only.
+        with contextlib.redirect_stdout(io.StringIO()):
+            game_gate.main(["game_gate.py", "summary", f.dir])
+        with open(os.path.join(f.dir, "memory.csv"), encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(len(rows), 76)
+        self.assertEqual(tuple(rows[0]), game_gate.SERIES_COLUMNS)
+        self.assertEqual(rows[-1]["private_mb"], "20630")
+        self.assertEqual(rows[-1]["reaper_queue"], "6300")
+        self.assertEqual(rows[-1]["vram_in_use_mb"], "7000")
+        # The same bytes on every machine: LF line ends, never CRLF.
+        with open(os.path.join(f.dir, "memory.csv"), "rb") as fh:
+            self.assertNotIn(b"\r", fh.read())
+
+    def summary_files(self, f):
+        """`game_gate.py summary` on the folder: (exit code, summary.json, memory.csv rows or None, stderr)."""
+        f.summarize()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = game_gate.main(["game_gate.py", "summary", f.dir])
+        with open(os.path.join(f.dir, "summary.json"), encoding="utf-8") as fh:
+            s = json.load(fh)
+        path = os.path.join(f.dir, "memory.csv")
+        rows = None
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+        return code, s, rows, err.getvalue()
+
+    def test_the_series_takes_the_lines_within_2_s_of_each_memory_line(self):
+        f = passing()
+        f.memory(100, 20000, 7000, waiting=3, reaper=40)  # the three lines at once, as the runtime writes them
+        f.memory(200, 21000, 7500, waiting=5, reaper=50)
+        census, video, memory = f.log[-3:]
+        # The video memory line 2 s before (taken), the census line 2.5 s after (too far: empty cells).
+        f.log[-3:] = [census.replace(stamp(200), stamp(202.5)), video.replace(stamp(200), stamp(198)), memory]
+        f.memory(300, 22000, 8000)
+        f.log[-3:] = f.log[-1:]  # a memory line alone
+        _, _, rows, _ = self.summary_files(f)
+        got = [(r["t_s"], r["vram_in_use_mb"], r["shared_in_use_mb"], r["waiting_objects"], r["reaper_queue"])
+               for r in rows]
+        self.assertEqual(got, [("100.0", "7000", "500", "3", "40"), ("200.0", "7500", "500", "", ""),
+                               ("300.0", "", "", "", "")])
+
+    def test_the_slope_counts_the_world_up_to_the_stop(self):
+        f = Fake()
+        f.event(1, "game", pid=1)
+        f.frames(10, 70, 60.0, 13)
+        f.frames(70, 420, 50.0, 4000)
+        for t in range(70, 420, 5):
+            # 120 MB a minute in the world, then a jump while the title ends after the stop request (390 s).
+            f.memory(t, 20000 + 2 * (t - 70) if t <= 390 else 40000, 7000)
+        f.event(390, "stop_requested", reason="target")
+        f.event(420, "game_exited", exit_code=0)
+        self.assertEqual(f.summarize()["memory"]["private_mb_per_min_in_world"], 120.0)
+        # Fewer than 3 memory lines in the world: no slope.
+        f = passing()
+        for t in (40, 50, 60, 100, 200):
+            f.memory(t, 20000 + t, 7000)
+        self.assertIsNone(f.summarize()["memory"]["private_mb_per_min_in_world"])
+
+    def test_a_series_it_cannot_write_still_leaves_the_summary(self):
+        # memory.csv held by another program: the summary is written all the same, with no series named.
+        f = passing()
+        for t in range(70, 390, 5):
+            f.memory(t, 20000, 7000)
+        os.makedirs(os.path.join(f.dir, "memory.csv"))  # opening it to write fails, as a locked file does
+        code, s, _, err = self.summary_files(f)
+        self.assertEqual(code, 0)
+        self.assertEqual(s["verdict"]["result"], "PASS")
+        self.assertIsNone(s["memory"]["series"])
+        self.assertEqual(s["memory"]["lines"], 64)
+        self.assertIn("memory.csv not written or removed", err)
+
     def test_a_build_without_memory_lines_gives_no_memory_peaks(self):
-        m = passing().summarize()["memory"]
+        f = passing()
+        m = f.summarize()["memory"]
         self.assertIsNone(m["source"])
         self.assertEqual(m["lines"], 0)
         self.assertIsNone(m["private_max_mb"])
         self.assertIsNone(m["vram_in_use_max_mb"])
+        self.assertIsNone(m["series"])
+        self.assertIsNone(m["reaper_queue_max"])
+        self.assertIsNone(m["private_mb_per_min_in_world"])
+        # And `summary` writes no series file: not even a header alone.
+        with contextlib.redirect_stdout(io.StringIO()):
+            game_gate.main(["game_gate.py", "summary", f.dir])
+        self.assertFalse(os.path.exists(os.path.join(f.dir, "memory.csv")))
+
+    def test_a_folder_summarized_again_without_memory_lines_keeps_no_old_series(self):
+        # A memory.csv from an earlier summary, and a log that has no memory lines now: the old rows must not sit
+        # beside `series: null`.
+        f = passing()
+        f.summarize()
+        with open(os.path.join(f.dir, "memory.csv"), "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(",".join(game_gate.SERIES_COLUMNS) + "\n70.0,1000,500,15000,4000,8000,7000,500,0,0\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            game_gate.main(["game_gate.py", "summary", f.dir])
+        with open(os.path.join(f.dir, "summary.json"), encoding="utf-8") as fh:
+            self.assertIsNone(json.load(fh)["memory"]["series"])
+        self.assertFalse(os.path.exists(os.path.join(f.dir, "memory.csv")))
 
     def test_without_present_lines_the_frame_lines_give_the_rate(self):
         f = Fake()
