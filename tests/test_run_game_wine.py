@@ -120,6 +120,21 @@ class RunGameWineTest(unittest.TestCase):
                 self.assertEqual(p.returncode, 2, p.stderr)
                 self.assertIn(word, p.stderr)
 
+    def test_unresolvable_output_stops_before_creating_the_run_lock(self):
+        (self.bin / "readlink").rename(self.bin / "real_readlink")
+        self.stub("readlink", """#!/bin/sh
+for path do :; done
+if [ "$path" = "$STUB_BAD_OUT" ]; then exit 1; fi
+exec "${0%/*}/real_readlink" "$@"
+""")
+        # Stop the old path at the fixture lock too, before it can use an empty run directory.
+        (self.bin / "flock").unlink()
+        self.stub("flock", "#!/bin/sh\nexit 1\n")
+        proc = self.run_script(*self.inputs(), "--visible", "--cache", "fresh", STUB_BAD_OUT=str(self.out))
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn(f"cannot resolve output directory {self.out}", proc.stderr)
+        self.assertFalse(self.lock.exists())
+
     def test_wrong_arguments_are_refused(self):
         cases = (
             (["--seconds", "ten"], "--seconds must be a whole number"),
