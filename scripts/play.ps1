@@ -57,3 +57,4 @@ $process = Start-Process -FilePath $exe -ArgumentList $runArgs -WorkingDirectory
     -RedirectStandardError (Join-Path $logs "run-$stamp.log") -RedirectStandardOutput (Join-Path $logs "out-$stamp.log")
 $process.WaitForExit()
 Write-Host ("exit code 0x{0:X8}" -f $process.ExitCode)
+exit $process.ExitCode
