@@ -138,6 +138,31 @@ def crate_repo(test):
 
 
 class Sides(unittest.TestCase):
+    def test_same_named_cargo_integration_targets_keep_separate_results(self):
+        tree = Path.cwd() / "workspace"
+        target = tree / "target"
+
+        def run(first, second, hashes):
+            artifacts, results = [], []
+            for package, status, digest in zip(("alpha", "omega"), (first, second), hashes):
+                executable = target / f"smoke-{digest}.exe"
+                artifacts.append(json.dumps({
+                    "reason": "compiler-artifact",
+                    "executable": str(executable),
+                    "manifest_path": str(tree / "d3d12" / "crates" / package / "Cargo.toml"),
+                    "target": {"kind": ["test"], "name": "smoke"},
+                }))
+                results += [f"     Running tests/smoke.rs ({executable})", f"test shared ... {status}"]
+            with mock.patch.object(rg, "run_output", return_value=(101, "\n".join(artifacts + results))):
+                return rg.cargo_once(tree, ["alpha", "omega"], "cargo", target, None)
+
+        red = run("ok", "FAILED", ("0" * 16, "1" * 16))
+        green = run("FAILED", "ok", ("2" * 16, "3" * 16))
+        rows = rg.compare(red, green)
+        self.assertEqual(rows["regressions"], ["crates/alpha/smoke::shared"])
+        self.assertEqual(rows["red_to_green"], ["crates/omega/smoke::shared"])
+        self.assertEqual(rg.verdict(None, None, red, green, rows), "green fails")
+
     def test_a_fix_with_its_test_goes_red_then_green(self):
         repo = crate_repo(self)
         repo.commit("fix", {"d3d12/crates/foo/src/lib.rs": LIB.replace("    1\n", "    2\n").replace(
