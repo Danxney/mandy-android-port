@@ -26,6 +26,7 @@ import json
 import os
 import queue
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -229,6 +230,21 @@ def plan(found: dict, desktop: bool) -> list[tuple[str, str]]:
     return steps
 
 
+def _clear_readonly(func, path, _exc) -> None:
+    """shutil.rmtree's error hook: Git marks its object and pack files read-only on Windows, which os.remove
+    refuses there; clear the flag and retry once (a second failure propagates)."""
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def rmtree_force(path: str) -> None:
+    """shutil.rmtree that also removes read-only files (a Git clone's .git/objects on Windows)."""
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_readonly)
+    else:
+        shutil.rmtree(path, onerror=_clear_readonly)
+
+
 # ---------------------------------------------------------------- installing
 
 def extract_app(zip_path: str, target: str) -> int:
@@ -237,7 +253,7 @@ def extract_app(zip_path: str, target: str) -> int:
     for name in ("Mandy.exe", "_internal"):
         old = os.path.join(target, name)
         if os.path.isdir(old):
-            shutil.rmtree(old)
+            rmtree_force(old)
         elif os.path.exists(old):
             os.remove(old)
     size = 0
@@ -613,7 +629,7 @@ def remove_paths(paths) -> list[str]:
     for path in paths:
         try:
             if os.path.isdir(path):
-                shutil.rmtree(path)
+                rmtree_force(path)
             elif os.path.exists(path):
                 os.remove(path)
         except OSError:
