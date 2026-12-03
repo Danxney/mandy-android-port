@@ -44,15 +44,17 @@
   - changed-files:
       - any-glob-to-any-file: ['.github/**']
 
-# A change the in-game gate (docs/game_gate.md) has to cover: the code a frame runs through. One file has to match
-# an include glob AND no exclusion (all-globs-to-any-file), so a change that only touches unit tests under src
-# (tests.rs, tests/) does not ask for a 300 s run.
+# A change the in-game gate (docs/game_gate.md) has to cover: the code a frame runs through, or the play scripts'
+# defaults. all-globs-to-any-file needs ONE file to match every glob, so the three crates share one brace glob and
+# the exclusions keep a change that only touches unit tests (tests.rs, *_tests.rs, tests/) from asking for a 300 s
+# run. Top-level match objects are AND-ed, so the two rules sit under one `any`.
 'needs in-game run':
-  - changed-files:
-      - all-globs-to-any-file:
-          - 'd3d12/crates/leonida-gpu/src/**'
-          - 'd3d12/crates/leonida-shader/src/**'
-          - 'd3d12/crates/leonida-hle/src/**'
-          - 'd3d12/scripts/play*.ps1'
-          - '!**/tests.rs'
-          - '!**/tests/**'
+  - any:
+      - changed-files:
+          - all-globs-to-any-file:
+              - 'd3d12/crates/{leonida-gpu,leonida-shader,leonida-hle}/src/**'
+              - '!**/tests.rs'
+              - '!**/*_tests.rs'
+              - '!**/tests/**'
+      - changed-files:
+          - any-glob-to-any-file: ['d3d12/scripts/play*.ps1']
