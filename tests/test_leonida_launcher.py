@@ -484,6 +484,75 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
+class DarkDialogTests(unittest.TestCase):
+    """The launcher's own dialogs in place of tkinter.messagebox's white boxes (dialog_plan, DarkMessages)."""
+
+    def test_each_kind_answers_like_tkinter_messagebox(self):
+        self.assertEqual(launcher.dialog_plan("yesno"), ((("Yes", True), ("No", False)), True, False))
+        self.assertEqual(launcher.dialog_plan("okcancel"), ((("OK", True), ("Cancel", False)), True, False))
+        for kind in ("info", "warning", "error"):
+            self.assertEqual(launcher.dialog_plan(kind), ((("OK", "ok"),), "ok", "ok"))
+        self.assertEqual(launcher.dialog_plan("unknown"), launcher.dialog_plan("info"))
+
+    def test_enter_is_the_first_button_and_escape_the_last(self):
+        for kind in launcher.DIALOG_KINDS:
+            buttons, enter, cancel = launcher.dialog_plan(kind)
+            self.assertEqual(enter, buttons[0][1], kind)
+            self.assertEqual(cancel, buttons[-1][1], kind)
+
+    def test_mark_colour(self):
+        self.assertEqual(launcher.dialog_mark("warning"), launcher.WARN)
+        self.assertEqual(launcher.dialog_mark("error"), launcher.DANGER)
+        self.assertEqual(launcher.dialog_mark("yesno"), launcher.VIOLET)
+
+    def test_the_launcher_dialogs_return_tkinter_values(self):
+        try:
+            import tkinter as tk
+        except ImportError:
+            self.skipTest("Tkinter is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        answers = []
+
+        def press(key):
+            dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+            self.assertEqual(len(dialogs), 1)
+            dialogs[0].event_generate(key)
+
+        def ask():
+            app = root.report_callback_exception.__self__
+            # run_gui's messagebox is the DarkMessages every page of the Launcher calls.
+            cells = [c.cell_contents for f in vars(type(app)).values() if callable(f)
+                     for name, c in zip(getattr(f, "__code__", None) and f.__code__.co_freevars or (),
+                                        getattr(f, "__closure__", None) or ()) if name == "messagebox"]
+            self.assertTrue(cells)
+            boxes = cells[0]
+            self.assertNotEqual(type(boxes).__module__, "tkinter.messagebox")
+            for call, key in ((boxes.askyesno, "<Return>"), (boxes.askyesno, "<Escape>"),
+                              (boxes.askokcancel, "<Return>"), (boxes.askokcancel, "<Escape>"),
+                              (boxes.showinfo, "<Return>"), (boxes.showwarning, "<Escape>"),
+                              (boxes.showerror, "<Return>")):
+                root.after(100, press, key)
+                answers.append(call("Mandy", "A question?", parent=root))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (patch.object(tk, "Tk", return_value=root), patch.object(root, "mainloop", ask),
+                  patch.object(launcher, "load_settings",
+                               return_value=settings(data_dir=tmp, game_dir="", language="en")),
+                  patch.object(launcher, "update_status", return_value={"kind": "current", "behind": 0}),
+                  patch.dict(launcher.STRINGS, {}, clear=True),   # run_gui loads the system's language
+                  patch.object(launcher, "rail_version", return_value=""),
+                  patch.object(launcher, "graphics_cards", return_value=[]),
+                  patch("tkinter.messagebox.showerror") as showerror):
+                result = launcher.run_gui()
+            self.assertEqual(result, 0, showerror.call_args)
+        self.assertEqual(answers, [True, False, True, False, "ok", "ok", "ok"])
+
+
 @unittest.skipIf(shutil.which("git") is None, "git is not installed")
 class ZipToCloneTests(unittest.TestCase):
     """A zip copy made a clone with the real git: a bare repository as the origin, the "zip" an older version with
@@ -2673,7 +2742,7 @@ class DepsBannerTests(unittest.TestCase):
         self.assertEqual(plan(False, True, "https://h/x.zip"), "zip")
         self.assertEqual(plan(False, True, None), "need_git")
         source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
-        first = source[source.index("    def first_run(root) -> bool:"):]
+        first = source[source.index("    def first_run(root, preview: bool = False) -> bool:"):]
         self.assertIn("isinstance(error, GitInstallFailed)", first)
         self.assertIn('t("Download a zip instead")', first)
         self.assertIn("zip_link.pack(", first)

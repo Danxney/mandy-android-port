@@ -62,6 +62,7 @@ def bundle_dir(frozen: bool = FROZEN, meipass: str | None = None, executable: st
 # The installed app is a thin bootstrapper: once the player has a repository, Mandy.exe runs the repository's own
 # launcher (this file in <repo>/tools) with the Python it carries (hand_over), so Update Mandy updates the launcher
 # like it updates the repository, and a new Mandy Setup is needed only when the bootstrapper itself must change.
+PREVIEW_FIRST_RUN = "--preview-first-run"   # shows the first start's window from a checkout (screenshots)
 HOST_ENV = "MANDY_HOST"            # "frozen": this module is the repository's copy, run inside the installed app
 HOST_VERSION_ENV = "MANDY_BOOTSTRAP"   # the bootstrapper version of the installed app that runs it
 BOOTSTRAP_VERSION = 1   # this file's bootstrapper (hand_over), as the installed app carries it
@@ -2982,6 +2983,28 @@ def blend(a: str, b: str, f: float) -> str:
     return "#%02x%02x%02x" % tuple(int(p + (q - p) * f) for p, q in zip(x, y))
 
 
+# The launcher's own dialogs (DarkDialog in run_gui) in place of Windows' white message boxes. Each kind: its buttons
+# (label, value) left to right, the value Enter gives (the first) and the one Escape or closing the window gives. The
+# show* kinds answer "ok" like tkinter.messagebox; the ask* kinds True or False.
+DIALOG_KINDS = {
+    "info": ((("OK", "ok"),), "ok", "ok"),
+    "warning": ((("OK", "ok"),), "ok", "ok"),
+    "error": ((("OK", "ok"),), "ok", "ok"),
+    "yesno": ((("Yes", True), ("No", False)), True, False),
+    "okcancel": ((("OK", True), ("Cancel", False)), True, False),
+}
+
+
+def dialog_plan(kind: str):
+    """(buttons, Enter's value, Escape's value) for a dialog kind of DIALOG_KINDS (an unknown kind is "info")."""
+    return DIALOG_KINDS.get(kind, DIALOG_KINDS["info"])
+
+
+def dialog_mark(kind: str) -> str:
+    """The colour of the small mark beside a dialog's title: amber for a warning, red for an error, violet else."""
+    return {"warning": WARN, "error": DANGER}.get(kind, VIOLET)
+
+
 ABOUT = """Mandy (formerly Leonida) is a compatibility runtime that runs your own copy of an Xbox Series game on a PC: a \
 loader that maps the game's executable and a Direct3D 12 layer that draws its frames on your graphics card. It is an \
 unofficial, independent project. It is not made, endorsed or supported by the game's publisher, and it contains none of \
@@ -3026,7 +3049,8 @@ def help_steps() -> list[tuple[str, str]]:
 def run_gui() -> int:
     try:
         import tkinter as tk
-        from tkinter import filedialog, messagebox, ttk
+        from tkinter import filedialog, ttk
+        from tkinter import messagebox as tk_messagebox
     except ImportError:
         print("Tkinter is not installed; on Windows install Python from python.org with Tcl/Tk, "
               "on Linux the python3-tk package.", file=sys.stderr)
@@ -3198,6 +3222,161 @@ def run_gui() -> int:
             if self.window is not None:
                 self.window.destroy()
                 self.window = None
+
+    def window_scale(window) -> float:
+        """The screen's scale for `window` (1.0 at 96 dpi), as the launcher's px() uses."""
+        try:
+            return max(1.0, window.winfo_fpixels("1i") / 96.0)
+        except tk.TclError:
+            return 1.0
+
+    def gradient_pill(canvas, w, h, text, size=14):
+        """The PLAY pill's look on `canvas` (violet to pink, round ends, white bold capitals): one vertical line per
+        column cut to the rounded ends. Returns its lines, to recolour on hover (colour_pill)."""
+        r = h / 2
+        lines = []
+        for i in range(w):
+            cx = i + 0.5
+            if cx < r:
+                dy = r - (r * r - (r - cx) ** 2) ** 0.5
+            elif cx > w - r:
+                dy = r - (r * r - (cx - (w - r)) ** 2) ** 0.5
+            else:
+                dy = 0
+            lines.append(canvas.create_line(i, dy, i, h - dy))
+        canvas.create_text(w // 2, h // 2, text=text.upper(), fill=ON_ACCENT, font=("Segoe UI", size, "bold"))
+        colour_pill(canvas, lines, False)
+        return lines
+
+    def colour_pill(canvas, lines, hover, enabled=True):
+        left, right = (VIOLET, PINK) if enabled else (RAISED, RAISED)
+        if hover and enabled:
+            left, right = blend(left, "#ffffff", 0.15), blend(right, "#ffffff", 0.15)
+        last = max(1, len(lines) - 1)
+        for i, item in enumerate(lines):
+            canvas.itemconfigure(item, fill=blend(left, right, i / last))
+
+    class QuietButton(tk.Label):
+        """A secondary action in the launcher's look: a raised surface, text in TEXT, a lighter face on hover."""
+
+        def __init__(self, parent, text, command, k, bg=RAISED):
+            super().__init__(parent, text=text, bg=bg, fg=TEXT, font=("Segoe UI", 10), cursor="hand2",
+                             padx=int(16 * k), pady=int(8 * k))
+            self.command, self.base, self.enabled = command, bg, True
+            self.bind("<Button-1>", lambda _e: self.enabled and self.command())
+            self.bind("<Enter>", lambda _e: self.enabled and self.configure(bg=blend(self.base, "#ffffff", 0.08)))
+            self.bind("<Leave>", lambda _e: self.configure(bg=self.base))
+
+        def set_enabled(self, on: bool):
+            self.enabled = on
+            self.configure(fg=TEXT if on else DISABLED, cursor="hand2" if on else "arrow", bg=self.base)
+
+    class DarkDialog:
+        """A modal dialog in the launcher's dark look (dialog_plan): a dark title bar, a coloured mark, the message,
+        the buttons; Enter gives the first button's value, Escape or closing the window the cancel value."""
+
+        def __init__(self, parent, kind, title, message):
+            buttons, self.enter_value, self.cancel_value = dialog_plan(kind)
+            self.value = self.cancel_value
+            k = window_scale(parent)
+            px = lambda n: int(n * k)   # noqa: E731
+            win = self.win = tk.Toplevel(parent)
+            win.withdraw()
+            win.title(title or "Mandy")
+            win.configure(bg=BG)
+            win.resizable(False, False)
+            if parent.winfo_viewable():
+                win.transient(parent)   # a withdrawn parent would keep its transient dialog hidden
+            dark_window(win)
+            body = tk.Frame(win, bg=BG, padx=px(24), pady=px(20))
+            body.pack(fill="both", expand=True)
+            head = tk.Frame(body, bg=BG)
+            head.pack(anchor="w", fill="x")
+            mark = tk.Canvas(head, width=px(10), height=px(10), bg=BG, highlightthickness=0)
+            mark.create_oval(0, 0, px(10), px(10), fill=dialog_mark(kind), outline="")
+            mark.pack(side="left", padx=(0, px(10)))
+            tk.Label(head, text=title or "Mandy", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 12)).pack(side="left")
+            tk.Label(body, text=message, bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left", anchor="w",
+                     wraplength=px(440)).pack(anchor="w", pady=(px(12), px(20)))
+            row = tk.Frame(body, bg=BG)
+            row.pack(anchor="e")
+            labels = {"OK": t("OK"), "Yes": t("Yes"), "No": t("No"), "Cancel": t("Cancel")}
+            for i, (label, value) in enumerate(buttons):
+                command = (lambda v=value: self.close(v))
+                if i == 0:
+                    PrimaryButton(row, labels.get(label, label), command, k).pack(side="left")
+                else:
+                    QuietButton(row, labels.get(label, label), command, k).pack(side="left", padx=(px(8), 0))
+            win.bind("<Return>", lambda _e: self.close(self.enter_value))
+            win.bind("<KP_Enter>", lambda _e: self.close(self.enter_value))
+            win.bind("<Escape>", lambda _e: self.close(self.cancel_value))
+            win.protocol("WM_DELETE_WINDOW", lambda: self.close(self.cancel_value))
+            win.update_idletasks()
+            try:
+                pw, ph = parent.winfo_width(), parent.winfo_height()
+                x = parent.winfo_rootx() + max(0, (pw - win.winfo_reqwidth()) // 2)
+                y = parent.winfo_rooty() + max(0, (ph - win.winfo_reqheight()) // 3)
+                if pw > 1 and parent.winfo_viewable():
+                    win.geometry(f"+{x}+{y}")
+            except tk.TclError:
+                pass
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            self.grab(10)
+
+        def grab(self, tries):
+            """Modal: the dialog takes every click of the app's windows, once it is mapped (Tk refuses before)."""
+            try:
+                if self.win.winfo_exists():
+                    self.win.grab_set()
+            except tk.TclError:
+                if tries > 1:
+                    self.win.after(50, lambda: self.grab(tries - 1))
+
+        def close(self, value):
+            self.value = value
+            try:
+                self.win.grab_release()
+            except tk.TclError:
+                pass
+            self.win.destroy()
+
+        def run(self):
+            self.win.wait_window()
+            return self.value
+
+    class DarkMessages:
+        """tkinter.messagebox's calls the launcher makes, answered by DarkDialog (the native box if Tk cannot make
+        one). parent= is the window the dialog belongs to; without it, the launcher's root."""
+        root = None
+
+        def ask(self, kind, title, message, parent=None, **_kw):
+            parent = parent or self.root or tk._default_root   # noqa: SLF001 (the app's only root)
+            try:
+                return DarkDialog(parent, kind, title, message).run()
+            except tk.TclError:
+                native = {"info": tk_messagebox.showinfo, "warning": tk_messagebox.showwarning,
+                          "error": tk_messagebox.showerror, "yesno": tk_messagebox.askyesno,
+                          "okcancel": tk_messagebox.askokcancel}[kind]
+                return native(title, message, parent=parent) if parent is not None else native(title, message)
+
+        def showinfo(self, title=None, message=None, **kw):
+            return self.ask("info", title, message, **kw)
+
+        def showwarning(self, title=None, message=None, **kw):
+            return self.ask("warning", title, message, **kw)
+
+        def showerror(self, title=None, message=None, **kw):
+            return self.ask("error", title, message, **kw)
+
+        def askyesno(self, title=None, message=None, **kw):
+            return bool(self.ask("yesno", title, message, **kw))
+
+        def askokcancel(self, title=None, message=None, **kw):
+            return bool(self.ask("okcancel", title, message, **kw))
+
+    messagebox = DarkMessages()
 
     class PrimaryButton(tk.Canvas):
         """The page's main button (Save, Update Mandy): off-white with dark text, no gradient (that is PLAY's)."""
@@ -4688,27 +4867,41 @@ def run_gui() -> int:
             """A question with Yes/No buttons named `yes_label`/`no_label` and "Remember my choice": (yes, remember)."""
             px = self.px
             win = tk.Toplevel(self.root)
+            win.configure(bg=BG)   # the whole body on the launcher's background: no light window behind the labels
+            win.resizable(False, False)
             dark_window(win)
             win.title("Mandy")
-            win.transient(self.root)
-            ttk.Label(win, text=text, font=("Segoe UI Semibold", 12), wraplength=px(460),
-                      justify="left").pack(anchor="w", padx=px(18), pady=(px(16), px(6)))
-            ttk.Label(win, text=detail, wraplength=px(460), justify="left").pack(anchor="w", padx=px(18))
+            if self.root.winfo_viewable():
+                win.transient(self.root)
+            body = tk.Frame(win, bg=BG, padx=px(24), pady=px(20))
+            body.pack(fill="both", expand=True)
+            tk.Label(body, text=text, bg=BG, fg=TEXT, font=("Segoe UI Semibold", 12), wraplength=px(460),
+                     justify="left").pack(anchor="w")
+            tk.Label(body, text=detail, bg=BG, fg=MUTED, font=("Segoe UI", 10), wraplength=px(460),
+                     justify="left").pack(anchor="w", pady=(px(8), 0))
             remember = tk.BooleanVar(value=False)
             if offer_remember:
-                ttk.Checkbutton(win, text=t("Remember my choice"), variable=remember).pack(
-                    anchor="w", padx=px(18), pady=(px(10), 0))
+                tk.Checkbutton(body, text=t("Remember my choice"), variable=remember, bg=BG, fg=MUTED,
+                               activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
+                               font=("Segoe UI", 10), highlightthickness=0, bd=0, cursor="hand2").pack(
+                    anchor="w", pady=(px(12), 0))
             answer = {"yes": False}
-            row = ttk.Frame(win)
-            row.pack(anchor="e", padx=px(18), pady=px(14))
+            row = tk.Frame(body, bg=BG)
+            row.pack(anchor="e", pady=(px(20), 0))
 
             def choose(yes):
                 answer["yes"] = yes
                 win.destroy()
-            ttk.Button(row, text=no_label, command=lambda: choose(False)).pack(side="right")
-            ttk.Button(row, text=yes_label, command=lambda: choose(True)).pack(side="right", padx=(0, px(8)))
+            PrimaryButton(row, yes_label, lambda: choose(True), self.k).pack(side="left")
+            QuietButton(row, no_label, lambda: choose(False), self.k).pack(side="left", padx=(px(8), 0))
+            win.bind("<Return>", lambda _e: choose(True))
+            win.bind("<Escape>", lambda _e: choose(False))
             win.protocol("WM_DELETE_WINDOW", lambda: choose(False))
-            win.grab_set()
+            win.focus_force()
+            try:
+                win.grab_set()
+            except tk.TclError:
+                pass
             self.root.wait_window(win)
             return answer["yes"], remember.get()
 
@@ -6460,49 +6653,76 @@ def run_gui() -> int:
         except tk.TclError:
             pass
 
-    def first_run(root) -> bool:
+    def first_run(root, preview: bool = False) -> bool:
         """The installed app's first start (no repository yet): the player picks a Mandy folder they have, or the
-        launcher downloads it (git clone; without Git, the repository's zip). True once one is saved."""
+        launcher downloads it (git clone; without Git, the repository's zip). True once one is saved. Drawn in the
+        launcher's dark look with plain Tk widgets: the Launcher's ttk styles do not exist yet. A preview
+        (--preview-first-run) saves and downloads nothing."""
         done = {"ok": False}
         results: queue.Queue = queue.Queue()
+        k = window_scale(root)
+        px = lambda n: int(n * k)   # noqa: E731
         root.title("Mandy")
-        frame = ttk.Frame(root, padding=24)
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        frame = tk.Frame(root, bg=BG, padx=px(32), pady=px(28))
         frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text=t("Welcome to Mandy"), font=("Segoe UI Semibold", 18)).pack(anchor="w")
-        ttk.Label(frame, text=t("Mandy needs its folder: the scripts and the runtime's source (no game files). Pick "
-                                "a Mandy folder you already have, or download it."), wraplength=520,
-                  justify="left").pack(anchor="w", pady=(12, 16))
+        # The brand, as the launcher's nav shows it: the icon (when the app has one) beside "Mandy" / "Launcher".
+        brand = tk.Frame(frame, bg=BG)
+        brand.pack(anchor="w")
+        png, _ico = icon_files()
+        if png:
+            try:
+                image = tk.PhotoImage(file=png)
+                step = max(1, image.width() // px(40))
+                root.brand_image = image.subsample(step, step)   # kept: Tk drops an image nothing refers to
+                tk.Label(brand, image=root.brand_image, bg=BG).pack(side="left", padx=(0, px(12)))
+            except tk.TclError:
+                pass
+        names = tk.Frame(brand, bg=BG)
+        names.pack(side="left")
+        tk.Label(names, text="Mandy", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 15)).pack(anchor="w")
+        tk.Label(names, text=t("Launcher"), bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Label(frame, text=t("Welcome to Mandy"), bg=BG, fg=TEXT, font=("Segoe UI Semibold", 20)).pack(
+            anchor="w", pady=(px(24), 0))
+        tk.Label(frame, text=t("Mandy needs its folder: the scripts and the runtime's source (no game files). Pick "
+                               "a Mandy folder you already have, or download it."), bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10), wraplength=px(480), justify="left").pack(anchor="w", pady=(px(8), px(24)))
         status = tk.StringVar(value="")
-        buttons = ttk.Frame(frame)
+        buttons = tk.Frame(frame, bg=BG)
         buttons.pack(anchor="w")
-        ttk.Label(frame, textvariable=status, wraplength=520, justify="left").pack(anchor="w", pady=(16, 0))
+        tk.Label(frame, textvariable=status, bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=px(480),
+                 justify="left").pack(anchor="w", pady=(px(16), 0))
 
         def finish(folder):
-            remember_repo(folder)
+            if not preview:
+                remember_repo(folder)
             done["ok"] = True
             root.quit()
 
         def pick():
-            folder = filedialog.askdirectory(title=t("Your Mandy folder"))
+            folder = filedialog.askdirectory(parent=root, title=t("Your Mandy folder"))
             if not folder:
                 return
             if not is_mandy_repo(folder):
                 messagebox.showwarning("Mandy", t("This is not a Mandy folder: it has no scripts/play-d3d12.ps1 and "
-                                                  "d3d12/scripts/play-nvidia.ps1."))
+                                                  "d3d12/scripts/play-nvidia.ps1."), parent=root)
                 return
             finish(folder)
 
-        state = {"git_failed": False}
-        zip_link = ttk.Button(frame, text=t("Download a zip instead"), width=0)
+        state = {"git_failed": False, "busy": False}
+        zip_link = QuietButton(frame, t("Download a zip instead"), lambda: download(use_zip=True), k)
 
         def download(use_zip=False):
+            if state["busy"]:
+                return
             folder = default_repo_dir()
             if is_mandy_repo(folder):
                 finish(folder)
                 return
             if os.path.isdir(folder) and os.listdir(folder):
                 messagebox.showwarning("Mandy", t("{folder} is not empty: empty it or pick your Mandy folder.",
-                                                  folder=folder))
+                                                  folder=folder), parent=root)
                 return
             git = find_git()
             saved = load_settings()
@@ -6512,7 +6732,7 @@ def run_gui() -> int:
             zip_url = archive_url(url, branch, probe=gitea_probe) if not git and failed else None
             plan = first_download_plan(bool(git), failed, zip_url)
             if plan == "need_git" or (plan == "install_git" and not WINDOWS):
-                messagebox.showwarning("Mandy", shown_problem(ZIP_NEEDS_GIT))
+                messagebox.showwarning("Mandy", shown_problem(ZIP_NEEDS_GIT), parent=root)
                 return
             if plan == "install_git":
                 text = t("Mandy's folder is downloaded with Git from {url} into {folder}. Git is not installed: it is "
@@ -6524,11 +6744,10 @@ def run_gui() -> int:
             else:
                 text = t("Mandy's folder is downloaded with Git from {url} into {folder}.\n\nContinue?",
                          url=plain_repo(url), folder=folder)
-            if not messagebox.askokcancel("Mandy", text):
+            if not messagebox.askokcancel("Mandy", text, parent=root) or preview:
                 return
             zip_link.pack_forget()
-            for child in buttons.winfo_children():
-                child.state(["disabled"])
+            set_busy(True)
             status.set(t("Installing Git first ... (a few minutes)") if plan == "install_git" else
                        t("Downloading Mandy ... (a few minutes)"))
 
@@ -6576,25 +6795,45 @@ def run_gui() -> int:
                 if error is None:
                     finish(folder)
                     return
-                for child in buttons.winfo_children():
-                    child.state(["!disabled"])
+                set_busy(False)
                 if isinstance(error, GitInstallFailed):
                     # The last resort, offered only now: the zip (Update Mandy waits for Git until it is there).
                     state["git_failed"] = True
                     status.set(t("Git could not be installed: {error}", error=error) + " " +
                                t("Try again, or download a zip instead."))
-                    zip_link.configure(command=lambda: download(use_zip=True))
-                    zip_link.pack(anchor="w", pady=(8, 0))
+                    zip_link.pack(anchor="w", pady=(px(8), 0))
                     return
                 status.set(download_error_text(error))
             threading.Thread(target=work, daemon=True).start()
             root.after(200, wait)
 
-        # One under the other, each as wide as its text: side by side, a long translation was cut.
-        ttk.Button(buttons, text=t("Use a Mandy folder I have"), command=pick, width=0).pack(anchor="w", fill="x")
-        ttk.Button(buttons, text=t("Download Mandy"), command=download, width=0).pack(anchor="w", fill="x",
-                                                                                     pady=(8, 0))
+        # The main action is the PLAY pill's look (capitals, no play mark); the other, a quiet raised button under
+        # it. Each as wide as its text, at least the pill's width: a long translation is never cut.
+        import tkinter.font as tkfont
+        label = t("Download Mandy").upper()
+        pill_font = tkfont.Font(family="Segoe UI", size=13, weight="bold")
+        pill_w, pill_h = max(px(260), pill_font.measure(label) + px(64)), px(52)
+        pill = tk.Canvas(buttons, width=pill_w, height=pill_h, bg=BG, highlightthickness=0, cursor="hand2")
+        pill_lines = gradient_pill(pill, pill_w, pill_h, label, size=13)
+        pill.pack(anchor="w")
+        pill.bind("<Button-1>", lambda _e: download())
+        pill.bind("<Enter>", lambda _e: colour_pill(pill, pill_lines, True, not state["busy"]))
+        pill.bind("<Leave>", lambda _e: colour_pill(pill, pill_lines, False, not state["busy"]))
+        have = QuietButton(buttons, t("Use a Mandy folder I have"), lambda: state["busy"] or pick(), k)
+        have.pack(anchor="w", fill="x", pady=(px(12), 0))
+
+        def set_busy(on: bool):
+            state["busy"] = on
+            colour_pill(pill, pill_lines, False, not on)
+            pill.configure(cursor="arrow" if on else "hand2")
+            have.set_enabled(not on)
+
+        root.bind("<Return>", lambda _e: download())
         root.protocol("WM_DELETE_WINDOW", root.quit)
+        root.update_idletasks()
+        x = max(0, (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2)
+        y = max(0, (root.winfo_screenheight() - root.winfo_reqheight()) // 3)
+        root.geometry(f"+{x}+{y}")
         root.mainloop()
         return done["ok"]
 
@@ -6605,12 +6844,14 @@ def run_gui() -> int:
     STRINGS.clear()
     STRINGS.update(load_strings(pick_language(settings["language"], system_language())))
     root = tk.Tk()
+    messagebox.root = root
     apply_icon(root)
     dark_window(root)   # the first start's window and the launcher's: the same root
-    if FROZEN and not is_mandy_repo(REPO):
-        chosen = first_run(root)
+    preview = PREVIEW_FIRST_RUN in sys.argv[1:]
+    if preview or (FROZEN and not is_mandy_repo(REPO)):
+        chosen = first_run(root, preview)
         root.destroy()
-        if chosen:
+        if chosen and not preview:
             # Started again: every default of this module takes the repository from the settings at its start.
             subprocess.Popen(launcher_command())
         return 0
@@ -6630,7 +6871,7 @@ def run_gui() -> int:
         text = traceback.format_exc()
         print(text, file=sys.stderr)
         try:
-            messagebox.showerror("Mandy Launcher", "The launcher could not open its window:\n\n" + text[-1500:])
+            tk_messagebox.showerror("Mandy Launcher", "The launcher could not open its window:\n\n" + text[-1500:])
         except tk.TclError:
             pass
         return 1
