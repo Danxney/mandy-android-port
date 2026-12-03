@@ -193,7 +193,7 @@ class ReportTests(unittest.TestCase):
     def test_paths_in_variables_are_not_shown(self):
         text = build(variables={"LEONIDA_CACHE_DIR": r"C:\Users\bob\cache", "LEONIDA_X": "/home/bob/x", "LEONIDA_Y": "2"})
         self.assertNotIn("bob", text)
-        self.assertIn("LEONIDA_CACHE_DIR=<path>", text)
+        self.assertIn("LEONIDA_CACHE_DIR=<set>", text)
         self.assertIn("LEONIDA_Y=2", text)
 
     def test_commit_hash_stays(self):
@@ -235,6 +235,36 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("no play log found", text)
         self.assertIn("GPU: not in the log", text)
 
+
+
+
+class SettingsLeakTests(unittest.TestCase):
+    def test_program_lists_show_only_their_count(self):
+        text = build(CARD_LOG, "", variables={"LEONIDA_PAIRED_FOR": ",".join(["0123456789abcdef"] * 44),
+                                               "LEONIDA_X": "PS_WaterDeep", "LEONIDA_URL": "http://x/y",
+                                               "LEONIDA_FG_LIMIT_FPS": "60", "LEONIDA_ON": "true"})
+        self.assertNotIn("0123456789abcdef", text)
+        self.assertNotIn("WaterDeep", text)
+        self.assertNotIn("http", text)
+        self.assertIn("LEONIDA_PAIRED_FOR=<44 entries>", text)
+        self.assertIn("LEONIDA_X=<set>", text)
+        self.assertIn("LEONIDA_FG_LIMIT_FPS=60", text)
+        self.assertIn("LEONIDA_ON=true", text)
+
+    def test_names_the_launcher_knows_go_through_the_allowlist(self):
+        log = 'INFO x: card="NVIDIA RTX D:\\jsmith\\x PS_y"\n'
+        text = build(log, "", console="series-s PS_x", args=["-Resolution", "PS_x", "-Dlss", "jsmith\\a"],
+                     system=r"Windows 11 \\srv\jsmith")
+        for leak in ("PS_", "srv", "D:\\", "jsmith\\"):
+            self.assertNotIn(leak, text)
+        self.assertIn("Resolution: <set>", text)
+
+    def test_real_names_stay(self):
+        text = build('INFO x: card="Intel(R) Arc(TM) A770 Graphics"\n', "")
+        self.assertIn("GPU: Intel(R) Arc(TM) A770 Graphics", text)
+        self.assertIn("GPU: AMD Radeon RX 7800 XT", build('INFO y: card="AMD Radeon RX 7800 XT"\n', ""))
+        self.assertIn("Windows: Windows 11 (10.0.26300)", text)
+        self.assertIn("Console profile: series-x", text)
 
 
 class StatusCodes(unittest.TestCase):
