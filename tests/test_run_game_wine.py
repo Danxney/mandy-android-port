@@ -219,6 +219,16 @@ class RunGameWineTest(unittest.TestCase):
         self.assertFalse((self.out / "memory_peak").exists())
         self.assertNotIn("memory peak", p.stdout)
 
+    def test_a_run_is_torn_down_once(self):
+        # The inner run ends its wineserver when the title returns, and the outer half's teardown once more before
+        # the summary. The EXIT trap would do that teardown a second time: a wineserver that is gone killed again
+        # and a folder that is gone removed again, two more spawns at the end of every run.
+        self.stub("wineserver", '#!/bin/sh\necho "$*" >> "$STUB_LOG/wineserver.calls"\nexit 0\n')
+        p = self.run_script(*self.inputs(), "--visible", "--seconds", "30")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = (self.log / "wineserver.calls").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(calls.count("-k"), 2, f"the inner run's and the teardown's, once each: {calls}")
+
     def test_without_a_device_it_warns(self):
         p = self.run_script(*self.inputs(), "--visible", "--seconds", "30")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
