@@ -150,6 +150,18 @@ class PageTest(unittest.TestCase):
         found = ds.collect({GPU + "a.rs": SOURCE})
         self.assertEqual(ds.difference(found, ds.page(found)), ([], []))
 
+    def test_an_added_name_changes_only_its_own_line(self):
+        # ORG-SWITCHES-NO-CONFLICT: no total, no count per section, so that two pull requests which each add a
+        # switch do not both rewrite the same line of the page.
+        base = {GPU + "a.rs": 'v("LEONIDA_ONE")\nv("LEONIDA_TWO")'}
+        more = dict(base, **{GPU + "b.rs": 'v("LEONIDA_ONE_AND_A_HALF")'})
+        before, after = ds.page(ds.collect(base)).splitlines(), ds.page(ds.collect(more)).splitlines()
+        self.assertEqual([line for line in before if line not in after], [])
+        added = [line for line in after if line not in before]
+        self.assertEqual(len(added), 1, added)
+        self.assertIn("LEONIDA_ONE_AND_A_HALF", added[0])
+        self.assertFalse([line for line in after if re.search(r"\b\d+ names\b", line)])
+
     def test_a_name_added_or_gone_is_told(self):
         text = ds.page(ds.collect({GPU + "a.rs": 'v("LEONIDA_GONE")\nv("LEONIDA_KEPT")'}))
         now = ds.collect({GPU + "a.rs": 'v("LEONIDA_KEPT")\nv("LEONIDA_NEW")'})
@@ -171,32 +183,6 @@ class CommandTest(unittest.TestCase):
             self.assertNotIn(b"\r", data)
             # A moved folder must not turn the list into an empty one.
             self.assertGreater(data.count(b"| `LEONIDA_"), 300)
-
-    def test_check_compares_the_catalog_header_with_the_runtime_rows(self):
-        found = ds.collect({
-            GPU + "a.rs": 'v("LEONIDA_RUNTIME");\n// `LEONIDA_COMMENT`',
-            GPU + "a_tests.rs": 'v("LEONIDA_TEST_ONLY");',
-        })
-        page = ds.page(found)
-        count_line = next(line for line in page.splitlines() if line.startswith("1 names;"))
-        without_count = page.replace(count_line + "\n", "", 1)
-        missing_count = "missing runtime name count in the catalog header"
-        cases = (
-            (page, 0, ""),
-            (page.replace("1 names;", "2 names;", 1), 1, "runtime table count 1 does not match the catalog header count 2"),
-            (without_count, 1, missing_count),
-            (without_count + "\n" + count_line + "\n", 1, missing_count),
-        )
-        with tempfile.TemporaryDirectory() as tmp, patch.object(ds, "gather", return_value=found):
-            catalog = os.path.join(tmp, "switches.md")
-            for contents, status, message in cases:
-                with self.subTest(message=message):
-                    with open(catalog, "w", encoding="utf-8", newline="\n") as f:
-                        f.write(contents)
-                    out = io.StringIO()
-                    with contextlib.redirect_stdout(out):
-                        self.assertEqual(ds.main(["--check", catalog]), status)
-                    self.assertEqual(out.getvalue().strip(), message)
 
     def test_check_compares_the_rendered_catalog_with_the_page(self):
         found = ds.collect({
