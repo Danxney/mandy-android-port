@@ -238,9 +238,18 @@ class Python(unittest.TestCase):
                              "tests/test_bar.py": self.TEST.replace("bar.two(), 2", "bar.two(), 1")})
         repo.git("switch", "-q", "-c", "pr")
         repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": self.TEST})
+
+        # Require verification on the real Git command so inherited config cannot override the fixture.
+        run = rg.run
+
+        def verify_merge(args, cwd, env=None, data=None):
+            if args[:4] == ["git", "merge", "--no-commit", "--no-ff"]:
+                args = [*args[:2], "--verify-signatures", *args[2:]]
+            return run(args, cwd, env, data)
+
         # Both tests have the same name. The old base test would pass if run as green after Git refuses the merge.
-        repo.git("config", "merge.verifySignatures", "true")
-        code, r, err = repo.run("--no-cargo")
+        with mock.patch.object(rg, "run", verify_merge):
+            code, r, err = repo.run("--no-cargo")
         self.assertEqual(code, 2, (r, err))
         self.assertIsNone(r)
         self.assertIn("git merge --no-commit --no-ff", err)
