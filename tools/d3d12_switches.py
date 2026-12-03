@@ -232,7 +232,7 @@ def page(found):
     out = [
         "# The D3D12 runtime's `LEONIDA_*` variables", "",
         "Made by `python -I tools/d3d12_switches.py --out d3d12/docs/switches.md` from the sources of `d3d12/`; do not",
-        "edit it by hand. No CI job keeps it up to date: run the command again, or `--check`, when you need it current.",
+        "edit it by hand. CI fails when it is stale (`tests/test_d3d12_switches.py` runs `--check`): run the command again after adding or removing a switch.",
         "It says which names exist and what the code's own comments say of them. It is **not** a list of recommended",
         "settings and says nothing of what a switch gains: for that read [findings.md](findings.md) first,",
         "and [how to measure frame rates](../../docs/measuring_fps.md) before trying one.", "",
