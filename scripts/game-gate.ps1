@@ -100,7 +100,9 @@ function Get-RunningGame {
 if ($Verb -eq 'start') {
     if (Get-RunningGame) { throw 'a leonida run is already running' }
     $pwsh = (Get-Process -Id $PID).Path
-    $quote = { param($s) '"' + ($s -replace '"', '\"') + '"' }
+    # One argument of a Windows command line, as CommandLineToArgvW reads it back: the backslashes in front of a quote
+    # or of the closing quote are doubled, else D:\runs\ would escape its closing quote and swallow what follows.
+    $quote = { param($s) '"' + (($s -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"' }
     $line = @(& $quote $pwsh; '-NoProfile'; '-ExecutionPolicy'; 'Bypass'; '-File'; & $quote $PSCommandPath; 'run'
         '-Game'; & $quote $Game; '-Data'; & $quote $Data; '-DataTemplate'; & $quote $DataTemplate; '-Name'; & $quote $Name
         '-RunRoot'; & $quote $RunRoot; '-RunDir'; & $quote $RunDir; '-WorldSeconds'; $WorldSeconds; '-MaxMinutes'; $MaxMinutes

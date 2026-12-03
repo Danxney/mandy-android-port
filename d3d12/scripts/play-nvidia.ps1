@@ -868,7 +868,11 @@ if ((Test-Path $glyphTool) -and $python) {
     $glyphArgs = @('-I', $glyphTool, '--game', (Split-Path $Exe))
     if ($python.Name -eq 'py.exe') { $glyphArgs = @('-3') + $glyphArgs }
     if ($PcGlyphs) { $glyphArgs += @('--pc-glyphs', $PcGlyphs) }
-    $quoted = $glyphArgs | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }
+    # Quoted as CommandLineToArgvW reads them back: the backslashes in front of a quote or of the closing quote are
+    # doubled, else a folder such as "C:\My glyphs\" would escape its closing quote. An empty one is "" (or it is gone).
+    $quoted = $glyphArgs | ForEach-Object {
+        if ($_ -match '^$|[\s"]') { '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)\z', '$1$1') + '"' } else { $_ }
+    }
     try {
         $glyphRun = Start-Process -FilePath $python.Source -ArgumentList $quoted -NoNewWindow -PassThru -ErrorAction Stop
         if (-not $glyphRun.WaitForExit(120000)) {
