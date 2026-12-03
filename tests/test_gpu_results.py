@@ -254,6 +254,59 @@ class ParseTest(RecordsCase):
                        + "Notes:\n- compared with\nGPU: NVIDIA Second (Zeta)\nCommit: 1234567\n")
         self.assertEqual((r["gpu"], r["vendor"], r["commit"]), ("AMD First", "AMD", "abcdef0"))
 
+    def test_a_re_measured_record_counts_the_measurement_of_the_commit_it_shows(self):
+        # A re-run is put on top, and the earlier measurement is kept below it under its own Commit.
+        text = ("UPDATE, re-run on current main. The sections below are the earlier measurement at 2222222\n"
+                "and are kept for reference; where they differ, THIS block is current.\n\n"
+                "Commit:     1111111 (main); same container and driver as below\n"
+                "run_gpu_tests.py: 30 shaders: 30 translated\n"
+                "            native:                 20/22 passed, 1 skipped, 1 failed\n"
+                "            LEONIDA_W64_EMULATE=1:  21/22 passed, 0 skipped, 1 failed\n"
+                "Failed:     cs_new: \"6 of 64 words differ\"\n"
+                "            (both modes). The cs_old pair, which failed at 2222222, passes now.\n"
+                "-----------------------------------------------------------------\n\n"
+                + record(gpu="NVIDIA Laptop (Zeta)", commit="2222222222222222222222222222222222222222 (main)",
+                         runs="native: 15/20 passed, 3 skipped, 2 failed", failed="cs_old and cs_old_d16: bad"))
+        r = self.parse(text)
+        self.assertEqual((r["commit"], r["failed"]), ("1111111", ["cs_new"]))
+        self.assertEqual([(run["mode"], run["passed"], run["total"]) for run in r["runs"]],
+                         [("native", 20, 22), ("emulated", 21, 22)])
+        self.assertIn("earlier measurement(s) not counted, at 222222222", r["notes"])
+        r["behind"] = 5
+        newer = {**self.parse(record(commit="3333333", gpu="AMD Newer (RDNA9)")), "behind": 0}
+        older = {**self.parse(record(commit="4444444", failed="cs_old: bad",
+                                     runs="native: 9/10 passed, 0 skipped, 1 failed")), "file": "O.txt",
+                 "behind": 40}
+        by = {e["fixture"]: e for e in gpu_results.fixtures([r, newer, older])}
+        # cs_old was last seen at the earlier commit, so the re-measured record is newer and does not list it.
+        self.assertEqual((by["cs_old"]["records"], by["cs_old"]["last_behind"], by["cs_old"]["newer_without"]),
+                         (["O.txt"], 40, 2))
+        self.assertEqual((by["cs_new"]["last_behind"], by["cs_new"]["newer_without"]), (5, 1))
+
+    def test_a_paragraph_with_a_heading_of_its_own_ends_the_run_above(self):
+        # Other programs' counts follow the run_gpu_tests.py run, each under a heading that is no field.
+        text = record(gpu="AMD Radeon Pro (Vega 20 / gfx906)", commit="5555555 (upstream main)", failed="none",
+                      runs="1/1 passed").replace(
+            "run_gpu_tests.py: 20 shaders: 20 translated\n            1/1 passed\n",
+            "run_gpu_tests.py --require-pass --assembler spirv-as (unfiltered):\n"
+            "  277 inputs; 276 translated.\n  209/268 passed, 58 skipped, 1 failed (exit 1).\n\n"
+            "vk_pipeline_check on that synthetic index (--jobs 4 --large-parallel 1):\n"
+            "  266 pipelines created, 10 skipped, 0 failed (exit 0).\n\n"
+            "check.py on the full run_gpu_tests.py output, with the same harness build and f16 fallback:\n"
+            "  159/234 passed, 74 skipped, 1 failed (exit 1).\n\n"
+            "w64_graphics.py on the dedicated fixtures assembled by build.py:\n"
+            "  18/30 passed (10 tier A, 8 tier B), 12 tier C skipped, 0 failed.\n\n")
+        r = self.parse(text, "Vega.txt")
+        self.assertEqual([(run["label"], run["passed"], run["total"]) for run in r["runs"]],
+                         [("--require-pass --assembler spirv-as (unfiltered)", 209, 268)])
+        code, out, _ = self.run_tool(os.path.join(self.dir, "Vega.txt"), "--json", "--no-git")
+        self.assertEqual((code, [(run["passed"], run["total"]) for run in json.loads(out)["records"][0]["runs"]]),
+                         (0, [(209, 268)]))
+        # A line that wraps a field, with no blank line before it, still continues the field.
+        wrapped = self.parse(record(runs="native: 10/12 passed, 2 skipped, 0 failed\n"
+                                         "emulated runs (each case 3 times, then:\n            emulated: 11/12 passed"))
+        self.assertEqual([run["mode"] for run in wrapped["runs"]], ["native", "emulated"])
+
 
 class OverviewTest(RecordsCase):
     def three(self):

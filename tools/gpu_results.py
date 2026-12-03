@@ -22,6 +22,8 @@ hash, and exits 1 when there is one, which is the check for a pull request that 
 What is read from the prose is a convention, not a grammar: a run is a line with `N/M passed`, labelled by what
 stands before it (`native:`, `LEONIDA_W64_EMULATE=1:`) or after it in parentheses; a failed fixture is a fixture
 name (`cs_`, `ps_`, `vs_`, `ms_`, `gs_`...) that a line of the `Failed:` field starts with, alone or as a list.
+A record re-measured later shows its first `Commit:`, and its runs and failures are the ones read before the next
+`Commit:`; a paragraph headed by a line of its own that ends in a colon is another program's, not the run above.
 A record that words these differently is still shown, with what could be read.
 
 Exit 0, or 1 when `--check` finds a record to fix, 2 on a usage error. Reads the records and asks git for commit
@@ -55,6 +57,7 @@ COUNTS = re.compile(r"(\d+)\s*/\s*(\d+)\s+passed(?:\s*,\s*(\d+)\s+skipped)?(?:\s
 FIXTURE = r"(?:cs|ps|vs|ms|gs|hs|ds)_[a-z0-9_]+"
 FAILED_LEAD = re.compile(rf"^(?:[-*]\s+)?({FIXTURE}(?:\s*(?:,|/|&|and|,\s*and)\s*{FIXTURE})*)")
 ENTRY_END = re.compile(r"\s*(?:\([^)]*\))?\s*:")
+STANDALONE = re.compile(r"^[A-Za-z][^\n]*:[ \t]*$")
 HASH = re.compile(r"\b[0-9a-f]{7,40}\b")
 VENDORS = (("NVIDIA", ("nvidia", "geforce", "quadro", "tesla")), ("AMD", ("amd", "radeon")),
            ("Intel", ("intel",)), ("Apple", ("apple",)), ("software", ("llvmpipe", "lavapipe", "swiftshader")))
@@ -62,14 +65,20 @@ VENDORS = (("NVIDIA", ("nvidia", "geforce", "quadro", "tesla")), ("AMD", ("amd",
 
 def parse_fields(text):
     """[(key, value)] in file order. A field starts in the first column; indented lines, blank lines and lines
-    that are no field continue the one before."""
+    that are no field continue the one before. A paragraph that opens with a heading of its own, an unindented
+    line after a blank one that ends in a colon (`check.py on the full run_gpu_tests.py output, ...:`), starts a
+    field too, so that the counts under it are not read as more of the field above."""
     fields = []
+    blank = True
     for line in text.splitlines():
         m = HEADING.match(line) or FIELD.match(line)
         if m:
             fields.append([m.group(1).strip(), line[m.end():].strip()])
+        elif blank and STANDALONE.match(line):
+            fields.append([line.strip()[:-1].strip(), ""])
         elif fields:
             fields[-1][1] += "\n" + line.strip()
+        blank = not line.strip()
     return [(key, value.strip()) for key, value in fields]
 
 
@@ -192,6 +201,11 @@ def parse_record(path):
                 "commit": None, "behind": None, "subgroup": None, "runs": [], "failed": [],
                 "problems": ["not UTF-8 text (UTF-16 or another encoding): save the record as UTF-8"], "notes": []}
     fields = parse_fields(text)
+    # A record re-measured later keeps the earlier measurement below the new one, each under a Commit of its own.
+    # The commit shown is the first, so the runs and the failures are the ones before the next Commit.
+    commits = [i for i, (key, _) in enumerate(fields) if key == "Commit"]
+    earlier = [HASH.search(value) for key, value in fields[commits[1]:] if key == "Commit"] if len(commits) > 1 else []
+    current = fields[:commits[1]] if len(commits) > 1 else fields
     first = {}
     for key, value in fields:
         first.setdefault(key, value)
@@ -202,7 +216,7 @@ def parse_record(path):
     gpu, family = gpu_name(first.get("GPU", ""))
     commit = HASH.search(first.get("Commit", ""))
     subgroup = re.search(r"(\d+)\s*\.\.\s*(\d+)", first.get("Subgroup", "") + "\n" + first.get("GPU", ""))
-    runs = parse_runs(fields)
+    runs = parse_runs(current)
     record = {
         "file": os.path.basename(path),
         "gpu": gpu, "family": family, "vendor": vendor_of(first.get("GPU", "")),
@@ -210,9 +224,12 @@ def parse_record(path):
         "os": short(first.get("OS", "")),
         "commit": commit.group(0) if commit else None, "behind": None,
         "subgroup": [int(subgroup.group(1)), int(subgroup.group(2))] if subgroup else None,
-        "runs": runs, "failed": parse_failed(fields),
+        "runs": runs, "failed": parse_failed(current),
         "problems": [], "notes": [],
     }
+    if earlier:
+        record["notes"].append("earlier measurement(s) not counted, at "
+                               + ", ".join(m.group(0)[:9] if m else "?" for m in earlier))
     exempt = PER_ADAPTER if os.path.basename(path) in MULTI_ADAPTER else ()
     missing = [key for key in REQUIRED if not first.get(key)]
     record["problems"] = [f"no {key} field" for key in missing if key not in exempt]

@@ -25,7 +25,10 @@ in the first column as `Key:` and continues on indented lines. The files here ar
 Older records say `OS/host:` for the system and `Baseline:` for the commit; the tool reads those when `OS:` or
 `Commit:` is missing. The headings `run_gpu_tests.py, 256 fixtures; ...:` and `Failed in all runs, ...:`, and a
 qualified `Failed (in both profiles):`, count as the run and failed fields. A record whose runs report failures but
-whose fixtures could not be read is shown as `unparsed`, not as clean.
+whose fixtures could not be read is shown as `unparsed`, not as clean. A record re-run later puts the new
+measurement on top with its own `Commit:` and keeps the earlier one below; the tool counts the runs and failures
+before the second `Commit:`. A paragraph that opens with a line of its own ending in a colon (`check.py on the full
+output:`) is a field of its own, so its counts are not read as more runs of `run_gpu_tests.py`.
 
 Other fields (`build.py:`, `check.py:`, `ctest:`, `CPU:`, `RAM:` and so on) are kept as written. A run of a few
 selected tests says so, as docs/testing.md asks.
