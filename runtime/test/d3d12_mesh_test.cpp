@@ -135,7 +135,8 @@ int main(int argc, char** argv) {
     std::filesystem::create_directories(library);
     const auto ms_spv = vktest::shader_fixture_path(LEONIDA_TEST_MS_SPV);
     const auto ps_spv = vktest::shader_fixture_path(LEONIDA_TEST_PS_SPV);
-    if (!testfiles::copy_file(ms_spv, library / "ms_draw.spv") || !testfiles::copy_file(ms_spv, library / "ms_old.spv") ||
+    if (!testfiles::copy_file(ms_spv, library / "ms_draw.spv") ||
+        !testfiles::copy_file(ms_spv, library / "ms_old.spv") ||
         !testfiles::copy_file(ps_spv, library / "ps_draw.spv") ||
         !testfiles::copy_file(ps_spv, library / "ps_offset.spv") ||
         !testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_TEST_VS_FULLSCREEN_SPV),
