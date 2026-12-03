@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Launcher code: changes go through @OreoFR (see AGENTS.md).
 """Mandy Launcher (formerly Leonida): a desktop window to start the port, set its options and look after it.
 
 Pages: Play (the PLAY button, the launcher's output and the state), Settings (game and data folders, the switches of
@@ -20,6 +21,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import platform
 import queue
 import re
 import shutil
@@ -29,6 +31,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
+import zipfile
 
 EXPECTED_EXE = "game_scarlett_master.exe"
 # Shown beside "Precompile every pipeline" and when it is ticked: players kept compiling in the game after the full
@@ -39,6 +44,80 @@ NVIDIA_CACHE_NOTE = ("Set NVIDIA's shader cache to Unlimited first: NVIDIA Contr
                      "compiles them again while it runs.")
 WINDOWS = os.name == "nt"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# The installed Mandy app (Mandy-Setup-<tag>.exe): this file frozen by PyInstaller (--onedir). Its own files (the
+# translations, the helper modules, the icon) are then in the bundle, and the repository is the folder the player
+# chose or the launcher downloaded at its first start (REPO below, from the settings), not the folder above this file.
+FROZEN = bool(getattr(sys, "frozen", False))
+
+
+def bundle_dir(frozen: bool = FROZEN, meipass: str | None = None, executable: str | None = None) -> str:
+    """Where the launcher's own files are: tools/ from the repository, or the PyInstaller bundle when frozen (its
+    _MEIPASS folder, else the exe's folder)."""
+    if not frozen:
+        return os.path.dirname(os.path.abspath(__file__))
+    meipass = meipass if meipass is not None else getattr(sys, "_MEIPASS", None)
+    return meipass or os.path.dirname(os.path.abspath(executable or sys.executable))
+
+
+# The installed app is a thin bootstrapper: once the player has a repository, Mandy.exe runs the repository's own
+# launcher (this file in <repo>/tools) with the Python it carries (hand_over), so Update Mandy updates the launcher
+# like it updates the repository, and a new Mandy Setup is needed only when the bootstrapper itself must change.
+PREVIEW_FIRST_RUN = "--preview-first-run"   # shows the first start's window from a checkout (screenshots)
+HOST_ENV = "MANDY_HOST"            # "frozen": this module is the repository's copy, run inside the installed app
+HOST_VERSION_ENV = "MANDY_BOOTSTRAP"   # the bootstrapper version of the installed app that runs it
+BOOTSTRAP_VERSION = 1   # this file's bootstrapper (hand_over), as the installed app carries it
+MIN_BOOTSTRAP = 1       # the oldest installed app this file runs under (needed_bootstrap reads it without running it)
+
+
+def inside_folder(path: str, folder: str | None) -> bool:
+    """Whether `path` is in `folder` (case-insensitive on Windows)."""
+    if not folder:
+        return False
+    path, folder = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(folder))
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def is_hosted(frozen: bool = FROZEN, environ=None, here: str | None = None, bundle: str | None = None) -> bool:
+    """Whether this module is the repository's launcher run by the installed app (hand_over), not the app's own copy:
+    frozen, told so by the host, and not a file of the bundle."""
+    environ = os.environ if environ is None else environ
+    if not frozen or environ.get(HOST_ENV) != "frozen":
+        return False
+    return not inside_folder(here or os.path.abspath(__file__), bundle or bundle_dir(True))
+
+
+HOSTED = is_hosted()
+
+
+def code_dir(frozen: bool = FROZEN, hosted: bool | None = None) -> str:
+    """Where this launcher's code and its own files (translations, helper modules) are: beside this file from source
+    and in the repository copy the installed app runs, else the bundle (the app's own copy, first start)."""
+    hosted = HOSTED if hosted is None else hosted
+    if not frozen or hosted:
+        return os.path.dirname(os.path.abspath(__file__))
+    return bundle_dir(True)
+
+
+def _load_deps():
+    """tools/mandy_deps.py (what Mandy needs on the PC: Git, Rust, the C++ Build Tools), shared with Mandy Setup:
+    the bundle's copy in the installed app, the one beside this file from source. Loaded by path, as the other
+    helper modules (`python -I` leaves this folder off sys.path)."""
+    path = os.path.join(code_dir(), "mandy_deps.py")
+    spec = importlib.util.spec_from_file_location("mandy_deps", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("mandy_deps", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+deps = _load_deps()
+
+
+def dark_window(window) -> None:
+    """Windows' dark title bar on one of the launcher's windows (the main one, its dialogs), once Tk has mapped it:
+    the same call as Mandy Setup's (deps.dark_title_bar). Windows only; nothing elsewhere."""
+    if WINDOWS:
+        window.after(0, lambda: deps.dark_title_bar(window))
 
 # Switches of scripts/play-d3d12.ps1 that the Settings page offers, with the value they have by default.
 RESOLUTIONS = ("", "2160", "1440", "1080", "720", "540", "480")
@@ -81,8 +160,13 @@ DEFAULTS: dict = {
     "dred": False,           # crash tracing: LEONIDA_D3D12_DRED=1 (names what the card was doing when it stopped)
     "advanced": "",          # LEONIDA_* variables for -More, "NAME=value" separated by ; or new lines
     "kbm_binds": "",         # the Controls page's binds: LEONIDA_KBM_BINDS, "scope:key=action;..." (kbm.rs syntax)
-    "fetch_needed": True,    # PLAY fetches the upscaler and frame generation files the card needs first (needed_files)
+    "repo_url": "",          # where Update Mandy pulls from (the clone's origin); "" = leave origin as it is
+    "repo_branch": "",       # the branch Update Mandy follows there; "" = main, and the copy's branch is left alone
+    "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
+    "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
+                             # while a runtime is built (without one, PLAY always says what is missing)
 }
+# The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
 FG_LIMITS = ("", "30", "40", "60", "0")
 # The languages the window is translated into (tools/launcher_i18n/<code>.json); "" follows the system.
@@ -143,6 +227,36 @@ def save_settings(settings: dict, path: str | None = None) -> None:
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(normalise(settings), f, indent=2, ensure_ascii=False)
         f.write("\n")
+
+
+# ---------------------------------------------------------------- the installed app's repository
+
+# What makes a folder a Mandy repository for the launcher: the start scripts it runs.
+REPO_MARKERS = (("scripts", "play-d3d12.ps1"), ("d3d12", "scripts", "play-nvidia.ps1"))
+
+
+def is_mandy_repo(folder: str) -> bool:
+    """Whether `folder` holds Mandy's start scripts (REPO_MARKERS), so the launcher can run them from it."""
+    return bool(folder) and all(os.path.isfile(os.path.join(folder, *parts)) for parts in REPO_MARKERS)
+
+
+def default_repo_dir(env=None) -> str:
+    """Where the installed app downloads the repository when the player has none: <local app data>/Mandy/repo."""
+    env = os.environ if env is None else env
+    base = env.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+    return os.path.join(base, "Mandy", "repo")
+
+
+def frozen_repo(path: str | None = None) -> str:
+    """The repository the installed app was given at its first start ("" before that)."""
+    folder = load_settings(path)["repo_dir"].strip()
+    return os.path.abspath(folder) if folder else ""
+
+
+if FROZEN:
+    # Every function below takes REPO as its default: it is the chosen repository from here on. Before the first
+    # start's choice it is the download folder, and run_gui asks first (first_run).
+    REPO = frozen_repo() or default_repo_dir()
 
 
 def game_exe_present(folder: str) -> bool:
@@ -739,39 +853,18 @@ def state_for_line(state: str, line: str) -> str:
 
 # ---------------------------------------------------------------- updates
 
-REPO_URL = "https://github.com/ProjectLeonida/mandy.git"   # what a zip copy becomes a clone of (README's)
+REPO_URL = "https://git.leonida.now/leonida/mandy.git"   # what a zip copy becomes a clone of: the default source
 REPO_BRANCH = "main"
+# The installed app's mod manager runs on the Python it carries (python_command); this is the last resort.
+PYTHON_WINGET = ["install", "--id", "Python.Python.3.12", "-e", "--source", "winget", "--accept-package-agreements",
+                 "--accept-source-agreements"]
 GIT_WINGET = ["install", "--id", "Git.Git", "-e", "--source", "winget", "--silent", "--accept-package-agreements",
               "--accept-source-agreements"]
 
 
-def find_git(windows: bool = WINDOWS, which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
-    """git's program: the one on PATH, else (Windows) where Git for Windows installs it, for the machine or for this
-    user. A launcher started before Git was installed (by Update, below) still has the PATH it started with."""
-    found = which("git")
-    if found:
-        return found
-    if not windows:
-        return None
-    env = os.environ if env is None else env
-    for base in (env.get("ProgramFiles"), env.get("ProgramW6432"), env.get("ProgramFiles(x86)"),
-                 os.path.join(env["LOCALAPPDATA"], "Programs") if env.get("LOCALAPPDATA") else None):
-        if base:
-            path = os.path.join(base, "Git", "cmd", "git.exe")
-            if isfile(path):
-                return path
-    return None
-
-
-def find_winget(which=shutil.which, isfile=os.path.isfile, env=None) -> str | None:
-    found = which("winget")
-    if found:
-        return found
-    env = os.environ if env is None else env
-    if not env.get("LOCALAPPDATA"):
-        return None
-    path = os.path.join(env["LOCALAPPDATA"], "Microsoft", "WindowsApps", "winget.exe")
-    return path if isfile(path) else None
+# Git and winget where Mandy Setup looks for them (tools/mandy_deps.py).
+find_git = deps.find_git
+find_winget = deps.find_winget
 
 
 def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
@@ -782,7 +875,92 @@ def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProc
                           stdin=subprocess.DEVNULL, check=False, **kwargs)
 
 
-def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
+# What git or an HTTP server answers when the update source itself is gone (taken down, deleted, made private): no
+# retry helps, the player is told calmly and pointed at Settings > Mandy repository. Network trouble (offline, DNS,
+# a timeout) is told apart: it passes once the PC is back online.
+SOURCE_GONE_MARKERS = ("repository unavailable", "dmca", "repository not found", "returned error: 403",
+                       "returned error: 404", "returned error: 451", "does not appear to be a git repository")
+NETWORK_MARKERS = ("could not resolve host", "failed to connect", "network is unreachable", "connection refused",
+                   "unable to access", "no route to host", "getaddrinfo failed", "temporary failure in name resolution")
+# An overloaded or briefly broken server: a temporary problem, never "gone". The check runs again at the next start
+# or on Check now; nothing retries in a loop.
+BUSY_MARKERS = ("expected flush after ref listing", "rpc failed", "early eof", "unexpected disconnect",
+                "returned error: 429", "returned error: 500", "returned error: 502", "returned error: 503",
+                "returned error: 504", "timed out", "connection was reset", "connection reset", "reset by peer")
+GONE_HTTP_CODES = (403, 404, 451)
+BUSY_HTTP_CODES = (429, 500, 502, 503, 504)
+
+
+def source_gone(text: str) -> bool:
+    """Whether git's or a download's error text says the update source is gone (SOURCE_GONE_MARKERS)."""
+    low = (text or "").lower()
+    return any(marker in low for marker in SOURCE_GONE_MARKERS)
+
+
+def server_busy(text: str) -> bool:
+    """Whether the error text is a temporary server problem (BUSY_MARKERS): overloaded, timed out, cut off."""
+    low = (text or "").lower()
+    return not source_gone(text) and any(marker in low for marker in BUSY_MARKERS)
+
+
+def network_trouble(text: str) -> bool:
+    """Whether the error text is a network problem (NETWORK_MARKERS) rather than a source that is gone or busy."""
+    low = (text or "").lower()
+    return not source_gone(text) and not server_busy(text) and any(marker in low for marker in NETWORK_MARKERS)
+
+
+def classify_failure(detail: str) -> dict:
+    """An update check's failure as a status: "gone" (the source is unavailable), "offline" (no connection) or
+    "error" (anything else, `detail` kept for the log)."""
+    detail = (detail or "").strip()[:300]
+    if source_gone(detail):
+        return {"kind": "gone", "behind": 0, "detail": detail}
+    if server_busy(detail):
+        return {"kind": "busy", "behind": 0, "detail": detail}
+    if network_trouble(detail):
+        return {"kind": "offline", "behind": 0, "detail": detail}
+    return {"kind": "error", "behind": 0, "detail": detail}
+
+
+def download_failure(exc: BaseException) -> str:
+    """The first start's or a zip update's download error as "gone", "offline" or "error": an HTTP 403, 404 or 451
+    is a source that is gone; a URLError (no answer) is the network."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and code in GONE_HTTP_CODES:
+        return "gone"
+    if isinstance(code, int) and code in BUSY_HTTP_CODES:
+        return "busy"
+    if isinstance(exc, urllib.error.HTTPError):
+        return "error"
+    reason = getattr(exc, "reason", None)
+    if isinstance(exc, (TimeoutError, ConnectionResetError)) or isinstance(reason, (TimeoutError, ConnectionResetError)):
+        return "busy"
+    if isinstance(exc, (urllib.error.URLError, ConnectionError)):
+        return "offline"
+    return classify_failure(str(exc))["kind"]
+
+
+def check_due(seen: dict | None, manual: bool) -> bool:
+    """Whether an update check runs: always when the player pressed Check now; an automatic one (at start, after an
+    update) not while the last answer was a source that is gone, so the launcher never retries it in a loop."""
+    return manual or (seen or {}).get("kind") != "gone"
+
+
+def download_error_text(exc: BaseException) -> str:
+    """The first start's download error, told by kind (download_failure): a source that is gone, no connection, or
+    the error itself."""
+    kind = download_failure(exc)
+    if kind == "gone":
+        return t("The download source is unavailable. If the project announces a new address, set it in Settings > "
+                 "Mandy repository; or use a Mandy folder you already have.")
+    if kind == "busy":
+        return busy_text()
+    if kind == "offline":
+        return t("No connection: the download could not start. Check your internet, then try again.")
+    return t("The download failed: {error}", error=exc)
+
+
+def update_status(repo: str = REPO, git=_git, fetch: bool = True, branch: str | None = None) -> dict:
     """Whether this copy can be updated, how far behind it is and what the new commits are.
 
     `kind` is "zip" (no .git: downloaded as an archive), "nogit" (git is not installed), "noupstream" (the branch
@@ -794,12 +972,22 @@ def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
     if not os.path.exists(os.path.join(repo, ".git")):
         return {"kind": "zip", "behind": 0}
     try:
+        if branch:
+            current = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+            if current.returncode == 0 and current.stdout.strip() != branch:
+                # Another branch chosen in the settings: Update Mandy moves the copy there if origin has it.
+                found = git(repo, "ls-remote", "--heads", "origin", branch)
+                if found.returncode != 0:
+                    return classify_failure(found.stderr or found.stdout)
+                if not found.stdout.strip():
+                    return {"kind": "error", "behind": 0, "detail": f"the repository has no branch {branch}"}
+                return {"kind": "switch", "behind": 1, "branch": branch}
         if git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").returncode != 0:
             return {"kind": "noupstream", "behind": 0}
         if fetch:
             done = git(repo, "fetch", "--quiet")
             if done.returncode != 0:
-                return {"kind": "error", "behind": 0, "detail": (done.stderr or done.stdout).strip()[:300]}
+                return classify_failure(done.stderr or done.stdout)
         # First-parent only: one per pull request merged (or commit pushed) on the followed branch, the same as the
         # lines of "what is new", not every commit inside each pull request.
         count = git(repo, "rev-list", "--first-parent", "--count", "HEAD..@{u}")
@@ -812,7 +1000,7 @@ def update_status(repo: str = REPO, git=_git, fetch: bool = True) -> dict:
     except FileNotFoundError:
         return {"kind": "nogit", "behind": 0}
     except subprocess.TimeoutExpired:
-        return {"kind": "error", "behind": 0, "detail": "git took too long"}
+        return {"kind": "busy", "behind": 0, "detail": "git took too long"}
     if count.returncode != 0 or not count.stdout.strip().isdigit():
         return {"kind": "error", "behind": 0, "detail": (count.stderr or count.stdout).strip()[:300]}
     behind = int(count.stdout.strip())
@@ -856,26 +1044,402 @@ def change_line(change: dict, limit: int = 70) -> str:
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "\u2026"
 
 
+# The launcher's own files: an update that changes one restarts the launcher (launcher_files_changed).
+LAUNCHER_FILES = ("tools/leonida_launcher.py", "tools/launcher_i18n/", "tools/mandy_deps.py",
+                  "tools/bug_report_info.py", "tools/leonida_mods.py", "tools/leonida_saves.py", "Launcher.bat")
+# The line --update prints when it changed one of them; the window restarts once the update is over.
+LAUNCHER_UPDATED = "@@launcher-updated"
+
+
+def launcher_files_changed(paths) -> bool:
+    """Whether one of `paths` (repository-relative, as git prints them) is one of the launcher's own files."""
+    for path in paths:
+        path = path.strip().replace("\\", "/")
+        if any(path == f or (f.endswith("/") and path.startswith(f)) for f in LAUNCHER_FILES):
+            return True
+    return False
+
+
+def restart_due(updated: bool, code: int, game_running: bool) -> bool:
+    """After Update Mandy: start the launcher again when the update changed its own files, succeeded and no game
+    runs. From source and in the installed app alike: Mandy.exe started again runs the repository's new launcher
+    (hand_over)."""
+    return updated and code == 0 and not game_running
+
+
+def repo_url_problem(url: str) -> str:
+    """What is wrong with `url` as the repository Update Mandy follows ("" = nothing; empty = the default one). Any
+    host: https://host/owner/name(.git), ssh://, git://, or git@host:owner/name; never a user name or password in an
+    https address, never spaces."""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if any(c.isspace() for c in url):
+        return "The address has spaces."
+    m = re.match(r"^(https|ssh|git)://([^/]+)(/.+)$", url)
+    if m:
+        if "@" in m.group(2) and m.group(1) == "https":
+            return "The address holds a user name or password: give the repository's plain address."
+        if "/" not in m.group(3).strip("/"):
+            return "Give the repository's full address, like https://host/owner/name."
+        return ""
+    if re.match(r"^git@[A-Za-z0-9.-]+:[^\s]+/[^\s]+$", url):
+        return ""
+    return "Give an https, ssh or git address, like https://host/owner/name."
+
+
+DEFAULT_REPO = "https://git.leonida.now/leonida/mandy"   # what the Repository setting shows and Reset brings back
+# The project's earlier homes on GitHub (both taken down): a clone still following one of them, with no address of
+# the player's own set, is moved to DEFAULT_REPO (migrate_origin).
+OLD_DEFAULT_REPOS = ("https://github.com/ProjectLeonida/mandy", "https://github.com/OreoFR/leonida")
+MOVED_LINE = "Update source moved to git.leonida.now"
+
+
+def plain_repo(url: str) -> str:
+    """`url` without spaces, a trailing slash or .git, lower-cased host: two spellings of one repository compare equal."""
+    url = (url or "").strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    m = re.match(r"^([a-z]+://)([^/]+)(.*)$", url)
+    return (m.group(1) + m.group(2).lower() + m.group(3)) if m else url
+
+
+def is_default_repo(url: str) -> bool:
+    """Whether `url` is the default repository (empty counts as it)."""
+    return not (url or "").strip() or plain_repo(url) == plain_repo(DEFAULT_REPO) or is_old_default(url)
+
+
+def is_old_default(url: str) -> bool:
+    """Whether `url` is one of the project's earlier homes (OLD_DEFAULT_REPOS)."""
+    return bool((url or "").strip()) and plain_repo(url) in {plain_repo(u) for u in OLD_DEFAULT_REPOS}
+
+
+def source_url(settings: dict) -> str:
+    """The repository Update Mandy and the first download use: the setting when it is a valid other address, else the
+    default one (REPO_URL)."""
+    url = (settings.get("repo_url") or "").strip()
+    return url if url and not is_default_repo(url) and not repo_url_problem(url) else REPO_URL
+
+
+def branch_problem(name: str) -> str:
+    """What is wrong with `name` as the branch Update Mandy follows ("" = nothing; empty = main): a git ref name, so no
+    spaces, no "..", no leading "-", none of ~^:?*[\\ and no empty part."""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    if (any(c.isspace() for c in name) or ".." in name or name.startswith("-") or name.startswith("/")
+            or name.endswith("/") or name.endswith(".") or name.endswith(".lock") or "//" in name or "@{" in name
+            or any(c in name for c in "~^:?*[\\")):
+        return "The branch is not a valid git branch name (no spaces, no .., not starting with -)."
+    return ""
+
+
+def source_branch(settings: dict) -> str:
+    """The branch Update Mandy and the first download use: the setting when valid, else main (REPO_BRANCH)."""
+    name = (settings.get("repo_branch") or "").strip()
+    return name if name and not branch_problem(name) else REPO_BRANCH
+
+
+def chosen_branch(settings: dict) -> str | None:
+    """The branch Update Mandy moves the copy to, or None to leave the copy's branch alone (the setting is empty: a
+    player who never touched it, a developer on a work branch)."""
+    name = (settings.get("repo_branch") or "").strip()
+    return name if name and not branch_problem(name) else None
+
+
+def shown_problem(text: str) -> str:
+    """repo_url_problem's, branch_problem's and set_origin's English messages in the window's language (each one a
+    literal t() call, so the translation files carry them); anything else (git's own words) as it is."""
+    return {
+        "The address has spaces.": t("The address has spaces."),
+        "The address holds a user name or password: give the repository's plain address.":
+            t("The address holds a user name or password: give the repository's plain address."),
+        "Give the repository's full address, like https://host/owner/name.":
+            t("Give the repository's full address, like https://host/owner/name."),
+        "Give an https, ssh or git address, like https://host/owner/name.":
+            t("Give an https, ssh or git address, like https://host/owner/name."),
+        "The branch is not a valid git branch name (no spaces, no .., not starting with -).":
+            t("The branch is not a valid git branch name (no spaces, no .., not starting with -)."),
+        "This copy is not a git clone yet: the next Update Mandy makes it one from that address.":
+            t("This copy is not a git clone yet: the next Update Mandy makes it one from that address."),
+        ZIP_NEEDS_GIT: t("Downloading without Git works from GitHub, GitLab, Codeberg, Gitea or Forgejo only: install "
+                         "Git (the Missing banner on the Play page) and try again."),
+    }.get(text, text)
+
+
+def stored_branch(old: str, new: str) -> str:
+    """What Save keeps for the branch: "" while it is main and was never set (nothing changes for that player), the
+    name otherwise; main after another branch is kept as "main", so the next Update Mandy moves the copy back."""
+    new = (new or "").strip()
+    if not new or new == REPO_BRANCH:
+        return REPO_BRANCH if (old or "").strip() and old.strip() != REPO_BRANCH else ("" if not old else old)
+    return new
+
+
+def origin_change_due(old: str, new: str) -> bool:
+    """Whether Save points origin somewhere: only when the setting changed and one side is another repository than the
+    default. A player who never touches it, or keeps the default, never gets a set-url."""
+    if is_default_repo(old) and is_default_repo(new):
+        return False
+    return plain_repo(old or DEFAULT_REPO) != plain_repo(new or DEFAULT_REPO)
+
+
+# Hosts known to run Gitea or Forgejo (their archive address is /archive/<branch>.zip), the project's own included.
+GITEA_HOSTS = ("codeberg.org", "git.leonida.now")
+
+
+def gitea_probe(host: str, timeout: float = 5) -> bool:
+    """Whether `host` answers Gitea's and Forgejo's /api/v1/version (an unknown host's archive address)."""
+    try:
+        request = urllib.request.Request(f"https://{host}/api/v1/version", headers={"User-Agent": "Mandy-Launcher"})
+        with urllib.request.urlopen(request, timeout=timeout) as answer:
+            return answer.status == 200 and b'"version"' in answer.read(512)
+    except (OSError, ValueError):
+        return False
+
+
+def archive_url(url: str, branch: str = REPO_BRANCH, probe=None) -> str:
+    """The branch's zip on the repository's host, for a download without Git ("" when the host is not one whose
+    archive address is known): GitHub, GitLab, and Gitea / Forgejo / Codeberg. `probe(host)` (gitea_probe), when
+    given, asks an unknown host whether it serves Gitea's or Forgejo's API, which then gives the same address form."""
+    base = plain_repo(url)
+    m = re.match(r"^https://([^/]+)/(.+)$", base)
+    if not m:
+        return ""
+    host, path = m.group(1), m.group(2)
+    name = path.rsplit("/", 1)[-1]
+    if host == "github.com":
+        return f"{base}/archive/refs/heads/{branch}.zip"
+    if host == "gitlab.com" or "gitlab" in host:
+        return f"{base}/-/archive/{branch}/{name}-{branch}.zip"
+    if host in GITEA_HOSTS or "gitea" in host or "forgejo" in host:
+        return f"{base}/archive/{branch}.zip"
+    if probe is not None and probe(host):
+        return f"{base}/archive/{branch}.zip"
+    return ""
+
+
+ZIP_NEEDS_GIT = ("Downloading without Git works from GitHub, GitLab, Codeberg, Gitea or Forgejo only: install Git (the "
+                 "Missing banner on the Play page) and try again.")
+
+
+def set_origin(repo: str, url: str, git=_git) -> tuple[bool, str]:
+    """Points the clone's origin at `url` (git remote set-url origin), the only remote touched; (done, message)."""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return False, "This copy is not a git clone yet: the next Update Mandy makes it one from that address."
+    current = git(repo, "remote", "get-url", "origin")
+    if current.returncode == 0 and plain_repo(current.stdout.strip()) == plain_repo(url):
+        return True, ""
+    verb = ("set-url",) if current.returncode == 0 else ("add",)
+    done = git(repo, "remote", *verb, "origin", url)
+    if done.returncode != 0:
+        return False, (done.stderr or done.stdout).strip()[:300]
+    return True, ""
+
+
+def migrate_origin(repo: str, custom: str = "", git=_git) -> str:
+    """Moves a clone that still follows one of the project's earlier homes (OLD_DEFAULT_REPOS) to DEFAULT_REPO, when
+    the player set no address of their own (`custom`, the Repository setting); returns MOVED_LINE when it did, ""
+    otherwise. A player's own address is never touched; the move is made even while the new host is busy."""
+    if (custom or "").strip() and not is_default_repo(custom):
+        return ""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return ""
+    try:
+        current = git(repo, "remote", "get-url", "origin")
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+    if current.returncode != 0 or not is_old_default(current.stdout.strip()):
+        return ""
+    done = git(repo, "remote", "set-url", "origin", REPO_URL)
+    return MOVED_LINE if done.returncode == 0 else ""
+
+
+def origin_url(repo: str = REPO, git=_git) -> str:
+    """The clone's origin address, "" when there is none (a zip copy, no Git)."""
+    if not os.path.exists(os.path.join(repo, ".git")) or find_git() is None:
+        return ""
+    try:
+        done = git(repo, "remote", "get-url", "origin")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
 def update_note(status: dict) -> str:
     """The line the launcher shows for an update status ("" when there is nothing to say)."""
     kind = status.get("kind")
     if kind == "behind":
         return t("Update available: {n} new commit(s): the Update button, or Tools > Update Mandy.",
                  n=status["behind"])
+    if kind == "switch":
+        return t("Update Mandy moves this copy to the branch {branch}.", branch=status.get("branch", ""))
     if kind == "zip":
         return t("This copy was downloaded as a zip: Update Mandy turns it into a git copy that updates itself.")
     if kind == "nogit":
         return t("Git is not installed: the launcher cannot check for updates.")
+    if kind == "gone":
+        return gone_text()
+    if kind == "busy":
+        return busy_text()
+    if kind == "offline":
+        return t("No connection: the launcher could not reach the update source. Check your internet, then press "
+                 "Check now.")
     if kind == "error":
         return t("Could not check for updates: {detail}", detail=status.get("detail") or "git failed")
     return ""
 
 
+def busy_text() -> str:
+    """The calm line for an update server that is overloaded or briefly down (server_busy): try again later."""
+    return t("The update server is busy, try again in a moment. Your game stays playable.")
+
+
+def gone_text() -> str:
+    """The calm line for an update source that is gone (source_gone): the game stays playable, and where to set a
+    new address if the project announces one. No replacement address is ever built in."""
+    return t("The update source is unavailable. Your game stays playable. If the project announces a new address, "
+             "set it in Settings > Mandy repository.")
+
+
 def update_command(repo: str = REPO, install_git: bool = False) -> list[str]:
     """The Update button's command: this file's own --update (git pull --ff-only, then a rebuild if d3d12/ moved),
     so its output streams into the launcher like the other tools. `install_git`: the window asked already."""
-    command = [sys.executable, "-I", os.path.abspath(__file__), "--update", repo]
+    command = launcher_command("--update", repo)
     return command + ["--install-git"] if install_git else command
+
+
+def launcher_command(*args: str, frozen: bool = FROZEN, executable: str | None = None) -> list[str]:
+    """This launcher run again with `args`: the installed app's exe itself, or Python with this file."""
+    executable = executable or sys.executable
+    if frozen:
+        return [executable, *args]
+    return [executable, "-I", os.path.abspath(__file__), *args]
+
+
+# The installed app's hidden mode that runs one of the repository's Python tools with the Python it carries.
+RUN_PYTHON = "--run-python"
+
+
+def python_command(frozen: bool = FROZEN, which=shutil.which, executable: str | None = None,
+                   bundled: bool = True) -> list[str] | None:
+    """A Python to run one of the repository's tools (the mod manager) with: this launcher's own from source; in the
+    installed app the Python it carries (Mandy.exe --run-python), else the PC's (python, else the py launcher), or
+    None when there is none."""
+    if not frozen:
+        return [sys.executable, "-I"]
+    if bundled:
+        return [executable or sys.executable, RUN_PYTHON, "-I"]
+    found = which("python")
+    if found:
+        return [found, "-I"]
+    found = which("py")
+    return [found, "-3", "-I"] if found else None
+
+
+def tool_python_env(frozen: bool = FROZEN, executable: str | None = None) -> dict:
+    """LEONIDA_PYTHON for the start scripts: the program and first arguments (a JSON list) that run a Python tool
+    (play-nvidia.ps1's button prompts, prompt_glyph_movies.py). Only the installed app sets it; the scripts take
+    python or py otherwise."""
+    if not frozen:
+        return {}
+    return {"LEONIDA_PYTHON": json.dumps([executable or sys.executable, RUN_PYTHON])}
+
+
+def run_python(args: list[str]) -> int:
+    """`Mandy.exe --run-python [-I] [-3] <script.py> [args...]`: the script run as __main__ with this Python, its
+    sys.argv set as python would, the working folder left as it is. Returns its exit code."""
+    import runpy
+    while args and args[0] in ("-I", "-3", "-E", "-s"):
+        args = args[1:]
+    if not args:
+        print("--run-python needs a script.", file=sys.stderr)
+        return 2
+    saved, saved_path = sys.argv, list(sys.path)
+    sys.argv = list(args)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(args[0])))   # as python does: the script's siblings import
+    try:
+        runpy.run_path(args[0], run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            return 0
+        if isinstance(code, int):
+            return code
+        print(code, file=sys.stderr)
+        return 1
+    finally:
+        sys.argv = saved
+        sys.path[:] = saved_path
+    return 0
+
+
+def needed_bootstrap(launcher: str) -> int:
+    """The MIN_BOOTSTRAP a launcher file declares, read without running it (1 when it says none or cannot be read)."""
+    try:
+        with open(launcher, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^MIN_BOOTSTRAP\s*=\s*(\d+)", line)
+                if m:
+                    return int(m.group(1))
+    except OSError:
+        pass
+    return 1
+
+
+def host_bootstrap(environ=None) -> int:
+    """The bootstrapper version of the installed app running this launcher (this file's own when not hosted)."""
+    environ = os.environ if environ is None else environ
+    try:
+        return int(environ.get(HOST_VERSION_ENV) or BOOTSTRAP_VERSION)
+    except ValueError:
+        return BOOTSTRAP_VERSION
+
+
+def repo_launcher(repo: str = REPO, frozen: bool = FROZEN, hosted: bool | None = None) -> str:
+    """The repository's launcher the installed app hands over to: <repo>/tools/leonida_launcher.py when this is the
+    app's own copy and the repository is set ("" otherwise: from source, already hosted, or before the first start's
+    choice)."""
+    hosted = HOSTED if hosted is None else hosted
+    if not frozen or hosted or not is_mandy_repo(repo):
+        return ""
+    path = os.path.join(repo, "tools", "leonida_launcher.py")
+    return path if os.path.isfile(path) else ""
+
+
+def hand_over(launcher: str, argv: list[str], environ=None, run=None) -> int | None:
+    """Runs the repository's launcher in this process, as python would run the file: __main__, its tools/ first on
+    sys.path, the same arguments, the host's flags in the environment. Returns its exit code, or None when it could
+    not start (the caller then runs the installed app's own copy, which says why)."""
+    import runpy
+    import traceback
+    environ = os.environ if environ is None else environ
+    run = run or runpy.run_path
+    environ[HOST_ENV] = "frozen"
+    environ[HOST_VERSION_ENV] = str(BOOTSTRAP_VERSION)
+    saved_argv, saved_path = sys.argv, list(sys.path)
+    sys.argv = [launcher, *argv[1:]]
+    sys.path.insert(0, os.path.dirname(launcher))
+    try:
+        run(launcher, run_name="__main__")
+    except SystemExit as exc:
+        code = exc.code
+        return code if isinstance(code, int) else (0 if code is None else 1)
+    except Exception:
+        traceback.print_exc()
+        sys.argv, sys.path[:] = saved_argv, saved_path
+        environ.pop(HOST_ENV, None)
+        return None
+    return 0
+
+
+def releases_url(settings: dict) -> str:
+    """Where a new Mandy Setup is: the update source's releases page."""
+    return plain_repo(source_url(settings)) + "/releases"
+
+
+# Set by main() when the installed app could not hand over: what its own copy says in the output at start.
+BOOTSTRAP_NOTE: dict = {}
 
 
 def install_git(windows: bool = WINDOWS, run=None, find=find_git, winget=find_winget) -> str | None:
@@ -976,6 +1540,10 @@ def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO
         print(f"Downloading {url} ({branch}): a few minutes the first time ...", flush=True)
         done = git(repo, "fetch", "--quiet", "origin", branch, timeout=3600)
         if done.returncode != 0:
+            if source_gone(done.stderr + done.stdout):
+                print(gone_text(), flush=True)
+            elif server_busy(done.stderr + done.stdout):
+                print(busy_text(), flush=True)
             return give_up("the download failed", done)
         for args, what in ((("update-ref", f"refs/heads/{branch}", f"refs/remotes/origin/{branch}"),
                             "git could not make the branch"),
@@ -1028,13 +1596,18 @@ def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO
     return 0, any(p.startswith("d3d12/") for p in replaced)
 
 
-def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS) -> int:
-    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so)."""
+def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WINDOWS, cargo=None) -> int:
+    """The end of an update: rebuild the runtime when d3d12/ changed (Windows; on Linux only say so). Without cargo
+    nothing is built: the next PLAY offers the build tools (with_build_tools) and the start script builds it."""
     if not changed:
         print("Updated. The runtime did not change: no rebuild needed.", flush=True)
         return 0
     if not windows:
         print("Updated. d3d12/ changed: rebuild the runtime (docs/linux.md).", flush=True)
+        return 0
+    if build is None and (cargo or cargo_path)() is None:
+        print("Updated. d3d12/ changed, and there is no cargo here to rebuild the runtime: PLAY offers the build "
+              "tools (Rust and the C++ Build Tools), then builds it.", flush=True)
         return 0
     print("Updated. d3d12/ changed: rebuilding the runtime (a few minutes) ...", flush=True)
     if build is None:
@@ -1042,14 +1615,373 @@ def rebuild_if_changed(changed: bool, repo: str, build=None, windows: bool = WIN
     return build()
 
 
+# ---------------------------------------------------------------- the build tools (Rust, the C++ Build Tools)
+
+# The launcher builds the runtime on this PC (build-nvidia.ps1, with DLSS on NVIDIA cards): it needs Rust and
+# Visual Studio's C++ build tools, the same winget packages as Mandy Setup's installer.
+# The packages Mandy Setup installs for the build (tools/mandy_deps.py), and where it finds them.
+BUILD_TOOLS_WINGET = (deps.winget_args(deps.RUST), deps.winget_args(deps.BUILD_TOOLS))
+MSVC_COMPONENT = deps.MSVC_COMPONENT
+cargo_path = deps.find_cargo
+
+
+def add_cargo_to_path(env=None, find=cargo_path) -> None:
+    """cargo's folder on this launcher's PATH, which the start scripts inherit, when it is only in rustup's folder."""
+    env = os.environ if env is None else env
+    found = find(env=env)
+    if not found:
+        return
+    folder = os.path.dirname(found)
+    parts = env.get("PATH", "").split(os.pathsep)
+    if folder not in parts:
+        env["PATH"] = os.pathsep.join([folder] + [p for p in parts if p])
+
+
+msvc_present = deps.msvc_present
+
+
+def build_tools_present(cargo=cargo_path, msvc=msvc_present) -> bool:
+    """Whether this PC can build the runtime: cargo and the C++ build tools."""
+    return bool(cargo()) and msvc()
+
+
+def runtime_built(repo: str = REPO) -> bool:
+    """Whether a runtime is built here (target/diag/leonida.exe, where play-d3d12.ps1 and play-nvidia.ps1 take it)."""
+    return os.path.isfile(os.path.join(repo, "d3d12", "target", "diag", "leonida.exe"))
+
+
+# Git, Rust and the C++ Build Tools are required: what the banner, PLAY and Update Mandy say while one is missing.
+DEPS_REASON = "Mandy needs Git, Rust and the C++ Build Tools to build and update. Install them to continue."
+# Only Git missing and a runtime built: the game starts, Update Mandy waits for Git (play_gate).
+GIT_ONLY_NOTE = ("Git is missing: the game starts on the runtime built earlier, but Update Mandy needs Git. Install it "
+                 "from the banner on the Play page.")
+
+
+def deps_banner(names) -> str | None:
+    """The Play page's banner for what is missing (tools/mandy_deps.py's names), None when nothing is. There is no
+    "Not now": the tools are required, the banner stays until they are installed."""
+    if not names:
+        return None
+    return t("Missing: {names}", names=", ".join(deps.labels(names))) + ". " + t(DEPS_REASON)
+
+
+def deps_install_note(names, winget=True) -> str:
+    """What the install does, said before it runs: the Build Tools are the only ones that ask for permission."""
+    if winget:
+        note = t("Installs {names} with winget, one after the other, in the Output panel.",
+                 names=", ".join(deps.labels(names)))
+    else:
+        note = t("winget is not on this PC: Mandy downloads the official installer of {names}, checks each one's "
+                 "signature, then runs it, in the Output panel.", names=", ".join(deps.labels(names)))
+    if deps.BUILD_TOOLS in names:
+        note += " " + t("The C++ Build Tools (about 5 GB) ask Windows for administrator rights.")
+    return note
+
+
+def no_winget_text(names) -> str:
+    """Without winget: what to install by hand (no link, nothing downloaded)."""
+    return t("winget (Windows' package manager) is not on this PC, so Mandy cannot install these itself: {names}. "
+             "Install them, then start the launcher again.", names=", ".join(deps.labels(names)))
+
+
+def deps_install_command(names, winget: str | None) -> list[str]:
+    """One PowerShell run of the winget installs (deps.install_plan), stopping at nothing: each one's result shows.
+    Without winget: tools/mandy_deps.py --install, which downloads each tool's official installer, checks it and runs
+    it (as Mandy Setup does), with this launcher's Python."""
+    if not winget:
+        return [*(python_command() or [sys.executable, "-I"]), os.path.abspath(deps.__file__), "--install", *names]
+    steps = [f"& {ps_quote(c[0])} " + " ".join(ps_quote(a) for a in c[1:]) for c in deps.install_plan(names, winget)]
+    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(steps)]
+
+
+def game_dir_from_repo(repo: str = REPO) -> str:
+    """The game folder make_game.py noted in the repository (game_path.txt, its first line), when the game's
+    executable is there: what an existing copy brings into the installed app at its first start."""
+    try:
+        with open(os.path.join(repo, "game_path.txt"), encoding="utf-8") as f:
+            line = f.readline().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    if not line:
+        return ""
+    folder = os.path.dirname(line) if os.path.isfile(line) else line
+    return folder if game_exe_present(folder) else ""
+
+
+def desktop_shortcut(desktop: str | None = None) -> str:
+    """Where the "Mandy" desktop shortcut is (Mandy Setup's, or the one the launcher makes from source)."""
+    return os.path.join(desktop or deps.desktop_dir(), deps.SHORTCUT_NAME)
+
+
+def shortcut_offer_due(settings: dict, lnk_exists: bool, frozen: bool = FROZEN, windows: bool = WINDOWS) -> bool:
+    """Whether the launcher offers the desktop shortcut at this start: from source on Windows, once, and only when
+    the desktop has no Mandy.lnk (the installed app's shortcuts are Mandy Setup's)."""
+    return windows and not frozen and not settings.get("shortcut_offered") and not lnk_exists
+
+
+def shortcut_icon(repo: str = REPO, folder: str | None = None) -> str:
+    """The shortcut's icon: the repository's assets/mandy.ico, else one made once from assets/mandy.png in the
+    launcher's settings folder (deps.png_to_ico); "" when neither can be had (Windows then shows Launcher.bat's)."""
+    ico = os.path.join(repo, "assets", "mandy.ico")
+    if os.path.isfile(ico):
+        return ico
+    made = os.path.join(folder or config_dir(), "mandy.ico")
+    if os.path.isfile(made):
+        return made
+    try:
+        with open(os.path.join(repo, "assets", "mandy.png"), "rb") as f:
+            data = deps.png_to_ico(f.read())
+        os.makedirs(os.path.dirname(made), exist_ok=True)
+        with open(made, "wb") as f:
+            f.write(data)
+    except (OSError, ValueError):
+        return ""
+    return made
+
+
+def make_desktop_shortcut(repo: str = REPO, desktop: str | None = None, create=None, icon=None) -> str:
+    """The "Mandy" desktop shortcut from source: Launcher.bat (its console minimized), started in the repository,
+    Mandy's icon, the AppUserModelID the window and Mandy Setup's shortcuts have. Returns its path; an existing
+    Mandy.lnk is left as it is (FileExistsError). OSError when it could not be written."""
+    lnk = desktop_shortcut(desktop)
+    if os.path.lexists(lnk):
+        raise FileExistsError(lnk)
+    (create or deps.create_shortcut)(lnk, os.path.join(repo, "Launcher.bat"), "", repo,
+                                     (icon or shortcut_icon)(repo), APP_ID, deps.SHOW_MINIMIZED)
+    return lnk
+
+
+def deps_prompt_due(missing, prompted: bool, busy: bool) -> bool:
+    """Whether the launcher offers the install by itself: something is missing, it has not asked yet this session,
+    and nothing runs (the first start, without waiting for PLAY)."""
+    return bool(missing) and not prompted and not busy
+
+
+def play_gate(missing, built: bool) -> str:
+    """PLAY with Git, Rust and the C++ Build Tools required: "play" when none is missing, or when only Git is and a
+    runtime is already built (the game does not need Git to start); "locked" otherwise (the install is offered)."""
+    missing = set(missing)
+    if not missing or (missing == {deps.GIT} and built):
+        return "play"
+    return "locked"
+
+
+def update_gate(missing) -> str:
+    """Update Mandy needs every tool: "update" when none is missing, "locked" otherwise."""
+    return "locked" if missing else "update"
+
+
+class GitInstallFailed(Exception):
+    """The installed app's first start could not install Git (first_download_plan then allows the zip)."""
+
+
+def first_download_plan(git_found: bool, git_failed: bool, zip_url: str | None) -> str:
+    """The installed app's first download: "clone" with Git; without it, "install_git" first; the zip only once
+    Git's install failed ("zip", when the host serves one), else "need_git"."""
+    if git_found:
+        return "clone"
+    if not git_failed:
+        return "install_git"
+    return "zip" if zip_url else "need_git"
+
+
+def build_tools_command(winget: str | None) -> list[str]:
+    """The one-click install of the build tools (Rust and the C++ Build Tools), one after the other."""
+    return deps_install_command([deps.RUST, deps.BUILD_TOOLS], winget)
+
+
+# ---------------------------------------------------------------- the installed app's first start
+
+MAIN_ZIP = "https://git.leonida.now/leonida/mandy/archive/main.zip"   # archive_url(DEFAULT_REPO)
+
+
+def clone_command(git: str, folder: str, url: str = REPO_URL, branch: str = REPO_BRANCH) -> list[str]:
+    """The first start's download with git: a clone of the repository's branch into `folder`."""
+    return [git, "clone", "--branch", branch, url, folder]
+
+
+def http_download(url: str, target: str, timeout: float = 60) -> int:
+    """Downloads `url` into `target` (the repository's zip, on a PC without Git) and returns its size."""
+    request = urllib.request.Request(url, headers={"User-Agent": "Mandy-Launcher"})
+    size = 0
+    with urllib.request.urlopen(request, timeout=timeout) as response, open(target, "wb") as out:
+        while True:
+            block = response.read(1 << 20)
+            if not block:
+                return size
+            out.write(block)
+            size += len(block)
+
+
+def unpack_source_zip(archive: str, folder: str) -> int:
+    """The repository's zip (GitHub's: one top folder) unpacked into `folder`; returns the files written. Raises
+    ValueError for an entry that would land outside. Update Mandy later makes it a git copy (zip_to_clone)."""
+    written = 0
+    target_root = os.path.abspath(folder)
+    with zipfile.ZipFile(archive) as z:
+        for entry in z.infolist():
+            parts = entry.filename.replace("\\", "/").split("/")[1:]   # GitHub's <repo>-<branch>/ folder dropped
+            if not [p for p in parts if p]:
+                continue
+            target = os.path.abspath(os.path.join(target_root, *[p for p in parts if p]))
+            if ".." in parts or os.path.commonpath([target_root, target]) != target_root:
+                raise ValueError(f"an entry would land outside the folder: {entry.filename}")
+            if entry.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(entry) as source, open(target, "wb") as out:
+                shutil.copyfileobj(source, out)
+            written += 1
+    return written
+
+
+def remember_repo(folder: str, path: str | None = None) -> dict:
+    """Saves the installed app's repository in the settings and returns them."""
+    settings = load_settings(path)
+    settings["repo_dir"] = os.path.abspath(folder)
+    save_settings(settings, path)
+    return settings
+
+
+# ---------------------------------------------------------------- the window's icon
+
+ICON_PNG = "mandy.png"   # assets/mandy.png; the installed app has it at its bundle's root, and mandy.ico by the exe
+ICON_ICO = "mandy.ico"
+APP_ID = "ProjectLeonida.Mandy"   # the shortcuts' AppUserModelID (packaging/windows/mandy.iss): one taskbar icon
+
+
+def icon_files(frozen: bool = FROZEN, bundle: str | None = None, repo: str | None = None,
+               executable: str | None = None) -> tuple[str | None, str | None]:
+    """(png, ico) of Mandy's icon that exist: from source assets/mandy.png; in the installed app the bundle's copies
+    (its root, or its assets/), the .ico beside the exe too, else the repository's assets/."""
+    if frozen:
+        inside = bundle or bundle_dir(True)
+        places = [inside, os.path.join(inside, "assets"), os.path.dirname(os.path.abspath(executable or sys.executable)),
+                  os.path.join(repo or REPO, "assets")]
+    else:
+        places = [os.path.join(repo or REPO, "assets")]
+    png = next((os.path.join(p, ICON_PNG) for p in places if os.path.isfile(os.path.join(p, ICON_PNG))), None)
+    ico = next((os.path.join(p, ICON_ICO) for p in places if os.path.isfile(os.path.join(p, ICON_ICO))), None)
+    return png, ico
+
+
+def set_app_id(windows: bool = WINDOWS) -> None:
+    """An explicit AppUserModelID, so Windows' taskbar shows Mandy's icon for the window, not Python's."""
+    if not windows:
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except (OSError, AttributeError, ImportError):
+        pass
+
+
+def reaches(repo: str, ref: str, target: str, git=_git) -> bool:
+    """Whether `ref` is an ancestor of `target` (a fast-forward gets there). Only git's clear "no" (exit 1) is a no:
+    any other failure is left to the fast-forward, which then says what went wrong."""
+    return git(repo, "merge-base", "--is-ancestor", ref, target).returncode != 1
+
+
+def safe_ref_part(name: str) -> str:
+    """A branch name made one path part of a backup branch's name (feature/x -> feature-x)."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "branch"
+
+
+def backup_branch_name(now: float | None = None) -> str:
+    return "backup/before-update-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+
+
+def move_to_server_history(repo: str, branch: str, upstream: str, git=_git, extra=(), now: float | None = None) -> int:
+    """Moves the copy onto `upstream` (origin/<branch>) when a fast-forward cannot: the server's history was rewritten
+    or this copy diverged. Never over local changes to tracked files. HEAD is first kept as the branch
+    backup/before-update-<date>-<time>; each (commit, suffix) of `extra` (a local branch's own tip) as that name plus
+    the suffix. Then `branch` is reset to `upstream` and follows it (checkout -B --track). Prints what it did and how
+    to go back; returns git's exit code (0 when moved)."""
+    dirty = git(repo, "status", "--porcelain", "--untracked-files=no")
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        print("The update stopped: this copy has local changes, and the server's history changed, so it cannot be "
+              "fast-forwarded. Nothing was changed: keep or undo them first (git stash, or git checkout -- <file>).",
+              flush=True)
+        return 1
+    name = backup_branch_name(now)
+    saved = []
+    for commit, suffix in [("HEAD", "")] + list(extra):
+        done = git(repo, "branch", name + suffix, commit)
+        if done.returncode != 0:
+            print("The update stopped: git could not save this copy's state as a backup branch. Nothing else was "
+                  "changed. " + (done.stderr or done.stdout).strip()[:300], flush=True)
+            return done.returncode
+        saved.append(name + suffix)
+    done = git(repo, "checkout", "-B", branch, "--track", upstream, timeout=600)
+    if done.returncode != 0:
+        print(f"The update stopped: git checkout failed. This copy's state is saved as the branch {saved[0]}. "
+              + (done.stderr or done.stdout).strip()[:300], flush=True)
+        return done.returncode
+    kept = saved[0] if len(saved) == 1 else ", ".join(saved[:-1]) + " and " + saved[-1]
+    print(f"The server's history changed, so this copy could not simply be fast-forwarded. Its old state was saved as "
+          f"the branch{'es' if len(saved) > 1 else ''} {kept}, and {branch} now follows {upstream}. "
+          f"To go back: git checkout {saved[0]}", flush=True)
+    return 0
+
+
+def switch_branch(repo: str, branch: str, git=_git, build=None, windows: bool = WINDOWS) -> int:
+    """Moves the clone to origin's `branch` (the Repository settings' branch): never over local changes; a branch new
+    here is checked out tracking origin's, an existing one is fast-forwarded (pull --ff-only), or, when origin's
+    history no longer contains it, kept as a backup branch and reset to origin's (move_to_server_history). Then the
+    runtime is rebuilt when d3d12/ differs and the launcher marked when its own files do."""
+    dirty = git(repo, "status", "--porcelain", "--untracked-files=no")
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        print(f"The update stopped: this copy has local changes, so it was not moved to the branch {branch}. "
+              "Nothing was changed: keep or undo them first (git stash, or git checkout -- <file>).", flush=True)
+        return 1
+    print(f"Moving this copy to the branch {branch} ...", flush=True)
+    before = git(repo, "rev-parse", "HEAD").stdout.strip()
+    fetched = git(repo, "fetch", "origin", branch, timeout=600)
+    if fetched.returncode != 0:
+        print("The update stopped: git could not fetch the branch. Nothing was changed. "
+              + (fetched.stderr or fetched.stdout).strip()[:300], flush=True)
+        return fetched.returncode
+    if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+        if not reaches(repo, f"refs/heads/{branch}", f"origin/{branch}", git):
+            # The local branch is not an ancestor of origin's (the server's history was rewritten): checking it out
+            # first would leave the copy on the stale branch if the pull then failed. Keep it, move to origin's.
+            tip = git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+            code = move_to_server_history(repo, branch, f"origin/{branch}", git,
+                                          [] if tip == before else [(tip, f"-{safe_ref_part(branch)}")])
+            if code:
+                return code
+            steps = ()
+        else:
+            steps = (("checkout", branch), ("pull", "--ff-only", "origin", branch))
+    else:
+        steps = (("checkout", "-b", branch, "--track", f"origin/{branch}"),)
+    for step in steps:
+        done = git(repo, *step, timeout=600)
+        if done.returncode != 0:
+            print(f"The update stopped: git {step[0]} failed. " + (done.stderr or done.stdout).strip()[:300],
+                  flush=True)
+            return done.returncode
+    after = git(repo, "rev-parse", "HEAD").stdout.strip()
+    names = git(repo, "diff", "--name-only", before, after)
+    if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+        print(LAUNCHER_UPDATED, flush=True)
+    changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
+    return rebuild_if_changed(changed, repo, build, windows)
+
+
 def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install: bool = False, ask=None,
-               find=find_git, get_git=None, backup: str | None = None) -> int:
+               find=find_git, get_git=None, backup: str | None = None, url: str | None = None,
+               branch: str | None = None) -> int:
     """`--update`: fast-forward the clone to its upstream, then rebuild the runtime when d3d12/ changed. Prints what
     it does; returns the exit code. `build` runs the build (the tests replace it).
 
     A zip copy is made a clone first (zip_to_clone). Without Git, Git is installed first (install_git; `get_git` in
     the tests) when `install` is set (the launcher's window asked already) or `ask()` says yes (a console)."""
-    status = update_status(repo, git)
+    moved = migrate_origin(repo, "" if url is None or is_default_repo(url) else url, git)
+    if moved:
+        print(moved, flush=True)
+    status = update_status(repo, git, branch=branch) if branch else update_status(repo, git)
     if status["kind"] == "zip":
         if find() is None:
             if not (install or (ask is not None and ask())):
@@ -1058,10 +1990,18 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
                 return 1
             if (get_git or (lambda: install_git(windows)))() is None:
                 return 1
-        code, changed = zip_to_clone(repo, git, backup)
+        code, changed = zip_to_clone(repo, git, backup, url=url or REPO_URL, branch=branch or REPO_BRANCH)
         if code:
             return code
+        print(LAUNCHER_UPDATED, flush=True)   # every file is the repository's now: the launcher's too
         return rebuild_if_changed(changed, repo, build, windows)
+    if status["kind"] == "nogit" and (install or (ask is not None and ask())):
+        # A git copy on a PC without Git (an older install, or Git removed): Git first, then the update.
+        if (get_git or (lambda: install_git(windows)))() is None:
+            return 1
+        status = update_status(repo, git, branch=branch) if branch else update_status(repo, git)
+    if status["kind"] == "switch":
+        return switch_branch(repo, branch, git, build, windows)
     if status["kind"] not in ("behind", "current"):
         print(update_note(status) or f"Cannot update ({status['kind']}).", flush=True)
         return 1
@@ -1070,13 +2010,39 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
         print("Already up to date.", flush=True)
         return 0
     print(f"Updating: {status['behind']} new commit(s) ...", flush=True)
+    if not reaches(repo, "HEAD", "@{u}", git):
+        # HEAD is not an ancestor of the upstream: the server's history was rewritten (or this copy has commits of
+        # its own), and a fast-forward cannot get there. Keep HEAD as a backup branch, then follow the server's.
+        local = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        upstream = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+        if not local or local == "HEAD" or not upstream:
+            print("The update stopped: git could not fast-forward (local changes or another branch?). "
+                  "Nothing was changed.", flush=True)
+            return 1
+        code = move_to_server_history(repo, local, upstream, git)
+        if code:
+            return code
+        after = git(repo, "rev-parse", "HEAD").stdout.strip()
+        names = git(repo, "diff", "--name-only", before, after)
+        if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+            print(LAUNCHER_UPDATED, flush=True)
+        changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
+        return rebuild_if_changed(changed, repo, build, windows)
     pulled = git(repo, "pull", "--ff-only", timeout=600)
     print((pulled.stdout + pulled.stderr).strip(), flush=True)
     if pulled.returncode != 0:
-        print("The update stopped: git could not fast-forward (local changes or another branch?). "
-              "Nothing was changed.", flush=True)
+        if source_gone(pulled.stderr + pulled.stdout):
+            print(gone_text() + " Nothing was changed.", flush=True)
+        elif server_busy(pulled.stderr + pulled.stdout):
+            print(busy_text() + " Nothing was changed.", flush=True)
+        else:
+            print("The update stopped: git could not fast-forward (local changes or another branch?). "
+                  "Nothing was changed.", flush=True)
         return pulled.returncode
     after = git(repo, "rev-parse", "HEAD").stdout.strip()
+    names = git(repo, "diff", "--name-only", before, after)
+    if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+        print(LAUNCHER_UPDATED, flush=True)
     changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
     return rebuild_if_changed(changed, repo, build, windows)
 
@@ -1104,7 +2070,16 @@ def screenshot_dirs(repo: str = REPO) -> list[str]:
 
 # ---------------------------------------------------------------- languages
 
-I18N_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "launcher_i18n")
+def resource_path(*parts: str, frozen: bool = FROZEN, bundle: str | None = None, repo: str | None = None) -> str:
+    """One of the launcher's own files (the translations, a helper module): beside this file from source; in the
+    installed app the bundle's copy, else the repository's tools/ when the bundle lacks it."""
+    here = os.path.join(bundle or code_dir(frozen), *parts)
+    if not frozen or os.path.exists(here):
+        return here
+    return os.path.join(repo or REPO, "tools", *parts)
+
+
+I18N_DIR = resource_path("launcher_i18n")
 # The names the language menu shows, each in its own language; English is the text in this file.
 LANGUAGE_NAMES = {"en": "English", "fr": "Français", "es": "Español", "pt": "Português", "de": "Deutsch"}
 # Windows' primary language identifiers (the low 10 bits of a LANGID) of the languages above.
@@ -1720,6 +2695,40 @@ def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python
     return "\n".join(lines) + "\n"
 
 
+def _bug_report_module():
+    """tools/bug_report_info.py, loaded by path (`python -I` leaves this folder off sys.path)."""
+    path = resource_path("bug_report_info.py")
+    spec = importlib.util.spec_from_file_location("bug_report_info", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("bug_report_info", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
+                    git=_git, system: str | None = None, card: dict | None = None) -> str:
+    """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
+    Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
+    the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
+    No game data, no folder names. Reads a log and runs git: not on the window's thread. `card` (card_facts of the
+    chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
+    (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read."""
+    info = _bug_report_module()
+    menu = read_menu_settings(repo) if windows else {}
+    values = launch_values(settings, menu, windows)
+    variables = {k: v for k, v in values.items() if k not in ("console", "from")}
+    variables.update(extra_variables(settings))
+    path = info.newest_play_log(logs if logs is not None else logs_dir())
+    head, tail = info.read_log_ends(path) if path else (None, None)
+    if path and head == "" and tail == "":
+        head = tail = None
+    return info.build_report(
+        leonida_version(repo, git),
+        system or f"{platform.system()} {platform.release()} ({platform.version()})",
+        values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
+        nvidia=(card or {}).get("nvidia", True))
+
+
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
     """Tells Windows the window draws at the screen's own scale, so its text is not a blurred, stretched bitmap.
     System-wide awareness: Tk does not follow a window moved to a monitor of another scale."""
@@ -1739,7 +2748,7 @@ def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
 
 def _mods_module():
     """tools/leonida_mods.py, loaded by path (`python -I` leaves this folder off sys.path)."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leonida_mods.py")
+    path = resource_path("leonida_mods.py")
     spec = importlib.util.spec_from_file_location("leonida_mods", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("leonida_mods", module)
@@ -1765,7 +2774,7 @@ def set_mod_enabled(manifest_path: str, enabled: bool) -> None:
 
 def _saves_module():
     """tools/leonida_saves.py, loaded by path like the mod manager."""
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "leonida_saves.py")
+    path = resource_path("leonida_saves.py")
     spec = importlib.util.spec_from_file_location("leonida_saves", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules.setdefault("leonida_saves", module)
@@ -1858,21 +2867,85 @@ def cache_dir_problem(path: str, settings: dict, windows: bool = WINDOWS, enviro
     return None
 
 
+# What earlier runs recorded in <cache>/pipelines, which Clear shader cache keeps: every pipeline the title created
+# (leonida-gpu pipeline/known.rs, LEONIDA_PIPELINE_BOOK=1 from play-nvidia.ps1) and those it drew with (library.rs,
+# EARLY_FILE). `leonida warm` (play-nvidia.ps1's precompile) reads them to know what to make; deleted, it finds no
+# pipeline to make and every one is compiled in the game again, as the title meets it.
+KEPT_RECORD = ("known-pipelines.bin", "known-shaders.bin", "early-pipelines.txt")
+
+
+def shader_cache_entries(path: str, windows: bool = WINDOWS) -> list[str]:
+    """What Clear shader cache deletes in the cache `path`: everything (translated shaders, the pipeline library, the
+    precompile's notes, the title's prepared images), the record of earlier runs' pipelines (KEPT_RECORD) excepted.
+    A folder that cannot be read raises OSError: nothing is then deleted, since what it holds is not known (a failed
+    listing of pipelines/ taken for "delete it whole" lost the record, review of #3310). Windows: names are matched
+    whatever their case, as the runtime's lowercase paths open `Pipelines/Known-Pipelines.bin` too (review of #3310).
+    """
+    fold = str.casefold if windows else str
+    kept = {fold(n) for n in KEPT_RECORD}
+    found = []
+    for name in sorted(os.listdir(path)):
+        full = os.path.join(path, name)
+        if fold(name) == "pipelines" and os.path.isdir(full) and not os.path.islink(full):
+            found += [os.path.join(full, n) for n in sorted(os.listdir(full)) if fold(n) not in kept]
+        else:
+            found.append(full)
+    return found
+
+
+def entries_size(entries: list[str]) -> int:
+    """The bytes of `entries` (files or folders; links not followed)."""
+    total = 0
+    for entry in entries:
+        if os.path.isdir(entry) and not os.path.islink(entry):
+            total += folder_size(entry)
+        else:
+            try:
+                total += os.lstat(entry).st_size
+            except OSError:
+                pass
+    return total
+
+
 def clear_shader_cache(settings: dict, running=None, windows: bool = WINDOWS) -> tuple[bool, str]:
-    """Tools > Clear shader cache: deletes the data folder's cache-2 (shader_cache_dir), nothing else, the saves in
-    <data>/data included; the next start makes it again. Refused while the game runs. (done, message)."""
+    """Tools > Clear shader cache: deletes what the data folder's cache-2 (shader_cache_dir) holds, nothing else, the
+    saves in <data>/data included, and keeps the record of the pipelines earlier runs created (KEPT_RECORD): without
+    it the next start's precompile has none to make again. Refused while the game runs. (done, message)."""
     if (running or game_running)():
         return False, t("Close the game first: its cache is in use.")
     path = shader_cache_dir(settings, windows=windows)
     problem = cache_dir_problem(path, settings, windows=windows)
     if problem:
         return False, problem
-    if not os.path.isdir(path):
+    try:
+        entries = shader_cache_entries(path, windows) if os.path.isdir(path) else []
+    except OSError as exc:   # not read: nothing deleted
+        return False, t("The shader cache could not be deleted: {error}", error=exc)
+    if not entries:
         return True, t("The shader cache is already empty.")
     try:
-        _remove_tree(path)
+        for entry in entries:
+            if os.path.isdir(entry) and not os.path.islink(entry):
+                _remove_tree(entry)
+            else:
+                try:
+                    os.remove(entry)
+                except PermissionError:   # read-only, as some cache files are
+                    os.chmod(entry, stat.S_IWRITE)
+                    os.remove(entry)
     except OSError as exc:
         return False, t("The shader cache could not be deleted: {error}", error=exc)
+    # Gone when nothing was kept, as before (pipelines/ in whatever case it has on Windows).
+    fold = str.casefold if windows else str
+    try:
+        folders = [os.path.join(path, n) for n in os.listdir(path) if fold(n) == "pipelines"] + [path]
+    except OSError:
+        folders = []
+    for folder in folders:
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
     return True, t("Shader cache deleted. The next start makes it again, which takes a while.")
 
 
@@ -1987,7 +3060,29 @@ def blend(a: str, b: str, f: float) -> str:
     return "#%02x%02x%02x" % tuple(int(p + (q - p) * f) for p, q in zip(x, y))
 
 
-ABOUT = """Mandy (formerly Leonida) is a compatibility runtime that runs your own copy of the Xbox Series build of GTA VI on a PC: a \
+# The launcher's own dialogs (DarkDialog in run_gui) in place of Windows' white message boxes. Each kind: its buttons
+# (label, value) left to right, the value Enter gives (the first) and the one Escape or closing the window gives. The
+# show* kinds answer "ok" like tkinter.messagebox; the ask* kinds True or False.
+DIALOG_KINDS = {
+    "info": ((("OK", "ok"),), "ok", "ok"),
+    "warning": ((("OK", "ok"),), "ok", "ok"),
+    "error": ((("OK", "ok"),), "ok", "ok"),
+    "yesno": ((("Yes", True), ("No", False)), True, False),
+    "okcancel": ((("OK", True), ("Cancel", False)), True, False),
+}
+
+
+def dialog_plan(kind: str):
+    """(buttons, Enter's value, Escape's value) for a dialog kind of DIALOG_KINDS (an unknown kind is "info")."""
+    return DIALOG_KINDS.get(kind, DIALOG_KINDS["info"])
+
+
+def dialog_mark(kind: str) -> str:
+    """The colour of the small mark beside a dialog's title: amber for a warning, red for an error, violet else."""
+    return {"warning": WARN, "error": DANGER}.get(kind, VIOLET)
+
+
+ABOUT = """Mandy (formerly Leonida) is a compatibility runtime that runs your own copy of an Xbox Series game on a PC: a \
 loader that maps the game's executable and a Direct3D 12 layer that draws its frames on your graphics card. It is an \
 unofficial, independent project. It is not made, endorsed or supported by the game's publisher, and it contains none of \
 the game: you build it from a copy you own, and nothing goes online."""
@@ -2008,10 +3103,31 @@ STATE_TEXTS = ("Ready", "Starting", "Running", "Preparing shaders", "Building th
                "Rebuilding the runtime", "Could not start")
 
 
+def help_steps() -> list[tuple[str, str]]:
+    """The Help page's steps (docs/launcher.md, "Troubleshooting"), translated, each with the name of the window's
+    method its button runs ("" for none). The launcher's own labels go in by name, so a step says exactly what the
+    window shows, in every language."""
+    return [
+        (t("Press {update} in the launcher, then update your graphics card's driver.", update=t("Update Mandy")),
+         "update"),
+        (t("The first start is slow and stutters: tick {option} in {page} and let it finish once.",
+           option=t("Precompile every pipeline"), page=t("Settings")), ""),
+        (t("NVIDIA: set Shader Cache Size to Unlimited in the NVIDIA Control Panel (Manage 3D settings)."), ""),
+        (t("A card with 8 GB: use the Series S profile. Series X with ray tracing or frame generation fills 8 GB."),
+         ""),
+        (t("Stutter or broken pictures after an update: {clear} in {page}, then start once to rebuild it.",
+           clear=t("Clear shader cache"), page=t("Tools")), "clear_cache"),
+        (t("A crash or \"device removed\": close overlays and recorders, lower the settings, try again."), ""),
+        (t("Still broken? {copy} and paste it in the help channel.", copy=t("Copy info for a bug report")),
+         "copy_report"),
+    ]
+
+
 def run_gui() -> int:
     try:
         import tkinter as tk
-        from tkinter import filedialog, messagebox, ttk
+        from tkinter import filedialog, ttk
+        from tkinter import messagebox as tk_messagebox
     except ImportError:
         print("Tkinter is not installed; on Windows install Python from python.org with Tcl/Tk, "
               "on Linux the python3-tk package.", file=sys.stderr)
@@ -2184,6 +3300,161 @@ def run_gui() -> int:
                 self.window.destroy()
                 self.window = None
 
+    def window_scale(window) -> float:
+        """The screen's scale for `window` (1.0 at 96 dpi), as the launcher's px() uses."""
+        try:
+            return max(1.0, window.winfo_fpixels("1i") / 96.0)
+        except tk.TclError:
+            return 1.0
+
+    def gradient_pill(canvas, w, h, text, size=14):
+        """The PLAY pill's look on `canvas` (violet to pink, round ends, white bold capitals): one vertical line per
+        column cut to the rounded ends. Returns its lines, to recolour on hover (colour_pill)."""
+        r = h / 2
+        lines = []
+        for i in range(w):
+            cx = i + 0.5
+            if cx < r:
+                dy = r - (r * r - (r - cx) ** 2) ** 0.5
+            elif cx > w - r:
+                dy = r - (r * r - (cx - (w - r)) ** 2) ** 0.5
+            else:
+                dy = 0
+            lines.append(canvas.create_line(i, dy, i, h - dy))
+        canvas.create_text(w // 2, h // 2, text=text.upper(), fill=ON_ACCENT, font=("Segoe UI", size, "bold"))
+        colour_pill(canvas, lines, False)
+        return lines
+
+    def colour_pill(canvas, lines, hover, enabled=True):
+        left, right = (VIOLET, PINK) if enabled else (RAISED, RAISED)
+        if hover and enabled:
+            left, right = blend(left, "#ffffff", 0.15), blend(right, "#ffffff", 0.15)
+        last = max(1, len(lines) - 1)
+        for i, item in enumerate(lines):
+            canvas.itemconfigure(item, fill=blend(left, right, i / last))
+
+    class QuietButton(tk.Label):
+        """A secondary action in the launcher's look: a raised surface, text in TEXT, a lighter face on hover."""
+
+        def __init__(self, parent, text, command, k, bg=RAISED):
+            super().__init__(parent, text=text, bg=bg, fg=TEXT, font=("Segoe UI", 10), cursor="hand2",
+                             padx=int(16 * k), pady=int(8 * k))
+            self.command, self.base, self.enabled = command, bg, True
+            self.bind("<Button-1>", lambda _e: self.enabled and self.command())
+            self.bind("<Enter>", lambda _e: self.enabled and self.configure(bg=blend(self.base, "#ffffff", 0.08)))
+            self.bind("<Leave>", lambda _e: self.configure(bg=self.base))
+
+        def set_enabled(self, on: bool):
+            self.enabled = on
+            self.configure(fg=TEXT if on else DISABLED, cursor="hand2" if on else "arrow", bg=self.base)
+
+    class DarkDialog:
+        """A modal dialog in the launcher's dark look (dialog_plan): a dark title bar, a coloured mark, the message,
+        the buttons; Enter gives the first button's value, Escape or closing the window the cancel value."""
+
+        def __init__(self, parent, kind, title, message):
+            buttons, self.enter_value, self.cancel_value = dialog_plan(kind)
+            self.value = self.cancel_value
+            k = window_scale(parent)
+            px = lambda n: int(n * k)   # noqa: E731
+            win = self.win = tk.Toplevel(parent)
+            win.withdraw()
+            win.title(title or "Mandy")
+            win.configure(bg=BG)
+            win.resizable(False, False)
+            if parent.winfo_viewable():
+                win.transient(parent)   # a withdrawn parent would keep its transient dialog hidden
+            dark_window(win)
+            body = tk.Frame(win, bg=BG, padx=px(24), pady=px(20))
+            body.pack(fill="both", expand=True)
+            head = tk.Frame(body, bg=BG)
+            head.pack(anchor="w", fill="x")
+            mark = tk.Canvas(head, width=px(10), height=px(10), bg=BG, highlightthickness=0)
+            mark.create_oval(0, 0, px(10), px(10), fill=dialog_mark(kind), outline="")
+            mark.pack(side="left", padx=(0, px(10)))
+            tk.Label(head, text=title or "Mandy", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 12)).pack(side="left")
+            tk.Label(body, text=message, bg=BG, fg=MUTED, font=("Segoe UI", 10), justify="left", anchor="w",
+                     wraplength=px(440)).pack(anchor="w", pady=(px(12), px(20)))
+            row = tk.Frame(body, bg=BG)
+            row.pack(anchor="e")
+            labels = {"OK": t("OK"), "Yes": t("Yes"), "No": t("No"), "Cancel": t("Cancel")}
+            for i, (label, value) in enumerate(buttons):
+                command = (lambda v=value: self.close(v))
+                if i == 0:
+                    PrimaryButton(row, labels.get(label, label), command, k).pack(side="left")
+                else:
+                    QuietButton(row, labels.get(label, label), command, k).pack(side="left", padx=(px(8), 0))
+            win.bind("<Return>", lambda _e: self.close(self.enter_value))
+            win.bind("<KP_Enter>", lambda _e: self.close(self.enter_value))
+            win.bind("<Escape>", lambda _e: self.close(self.cancel_value))
+            win.protocol("WM_DELETE_WINDOW", lambda: self.close(self.cancel_value))
+            win.update_idletasks()
+            try:
+                pw, ph = parent.winfo_width(), parent.winfo_height()
+                x = parent.winfo_rootx() + max(0, (pw - win.winfo_reqwidth()) // 2)
+                y = parent.winfo_rooty() + max(0, (ph - win.winfo_reqheight()) // 3)
+                if pw > 1 and parent.winfo_viewable():
+                    win.geometry(f"+{x}+{y}")
+            except tk.TclError:
+                pass
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            self.grab(10)
+
+        def grab(self, tries):
+            """Modal: the dialog takes every click of the app's windows, once it is mapped (Tk refuses before)."""
+            try:
+                if self.win.winfo_exists():
+                    self.win.grab_set()
+            except tk.TclError:
+                if tries > 1:
+                    self.win.after(50, lambda: self.grab(tries - 1))
+
+        def close(self, value):
+            self.value = value
+            try:
+                self.win.grab_release()
+            except tk.TclError:
+                pass
+            self.win.destroy()
+
+        def run(self):
+            self.win.wait_window()
+            return self.value
+
+    class DarkMessages:
+        """tkinter.messagebox's calls the launcher makes, answered by DarkDialog (the native box if Tk cannot make
+        one). parent= is the window the dialog belongs to; without it, the launcher's root."""
+        root = None
+
+        def ask(self, kind, title, message, parent=None, **_kw):
+            parent = parent or self.root or tk._default_root   # noqa: SLF001 (the app's only root)
+            try:
+                return DarkDialog(parent, kind, title, message).run()
+            except tk.TclError:
+                native = {"info": tk_messagebox.showinfo, "warning": tk_messagebox.showwarning,
+                          "error": tk_messagebox.showerror, "yesno": tk_messagebox.askyesno,
+                          "okcancel": tk_messagebox.askokcancel}[kind]
+                return native(title, message, parent=parent) if parent is not None else native(title, message)
+
+        def showinfo(self, title=None, message=None, **kw):
+            return self.ask("info", title, message, **kw)
+
+        def showwarning(self, title=None, message=None, **kw):
+            return self.ask("warning", title, message, **kw)
+
+        def showerror(self, title=None, message=None, **kw):
+            return self.ask("error", title, message, **kw)
+
+        def askyesno(self, title=None, message=None, **kw):
+            return bool(self.ask("yesno", title, message, **kw))
+
+        def askokcancel(self, title=None, message=None, **kw):
+            return bool(self.ask("okcancel", title, message, **kw))
+
+    messagebox = DarkMessages()
+
     class PrimaryButton(tk.Canvas):
         """The page's main button (Save, Update Mandy): off-white with dark text, no gradient (that is PLAY's)."""
 
@@ -2236,6 +3507,7 @@ def run_gui() -> int:
             self.hint_font = tkfont.Font(family="Consolas", size=9)
 
             win = self.win = tk.Toplevel(app.root)
+            dark_window(win)
             win.title(t("Advanced mode") + " · Mandy")
             win.configure(bg=BG)
             width = min(px(1000), int(win.winfo_screenwidth() * 0.9))
@@ -2790,7 +4062,7 @@ def run_gui() -> int:
                 self.tip_window = None
 
     class Launcher:
-        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "About")
+        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "Help", "About")
 
         def __init__(self, root, settings):
             self.root = root
@@ -2823,6 +4095,9 @@ def run_gui() -> int:
             # comes back to the front (and when a run ends, in finished()).
             root.bind("<FocusIn>", lambda _e: self.render_menu_settings(), add="+")
             self.read_rail()
+            self.deps_missing, self.deps_prompted = [], False
+            self.check_deps()   # from source too: Launcher.bat players and old zip copies never ran Mandy Setup
+            self.root.after(1500, self.offer_shortcut)
             self.pump()
             # At every start, whatever an older launcher saved: players with the old "Check for updates at start"
             # unticked never saw an update. The check runs off the window's thread; without git or network the
@@ -2873,6 +4148,7 @@ def run_gui() -> int:
             self.build_mods()
             self.build_saves()
             self.build_tools()
+            self.build_help()
             self.build_about()
             self.render_updates()
             self.show(page)
@@ -2927,7 +4203,7 @@ def run_gui() -> int:
             tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
-                     "Saves": t("Saves"), "Tools": t("Tools"), "About": t("About")}
+                     "Saves": t("Saves"), "Tools": t("Tools"), "Help": t("Help"), "About": t("About")}
             for name in self.PAGES:
                 row = tk.Frame(nav, bg=NAV, cursor="hand2")
                 row.pack(fill="x", pady=(0, px(2)))
@@ -3014,8 +4290,18 @@ def run_gui() -> int:
             page.columnconfigure(1, weight=1, uniform="play")
             page.rowconfigure(2, weight=1)
             tk.Frame(page, bg=BG, height=px(24)).grid(row=0, column=0, columnspan=2)
+            # What Mandy needs on this PC and lacks (check_deps): "Missing: Git, Rust [Install] [Not now]", over the
+            # page's top margin, hidden while nothing is missing.
+            self.deps_banner = tk.Frame(page, bg=PANEL2, highlightthickness=1, highlightbackground=EDGE)
+            self.deps_text = tk.StringVar(value="")
+            # One action: the tools are required, so there is no "Not now" (play_gate, update_gate).
+            ttk.Button(self.deps_banner, text=t("Install"), command=self.install_deps).pack(
+                side="right", padx=(px(4), px(8)), pady=px(4))
+            tk.Label(self.deps_banner, textvariable=self.deps_text, bg=PANEL2, fg=TEXT, font=("Segoe UI Semibold", 10),
+                     anchor="w", justify="left", wraplength=px(640)).pack(side="left", fill="x", expand=True,
+                                                                         padx=px(12), pady=px(6))
 
-            play = self.card(page, 1, 0, t("Play"), t("Runs your own copy of GTA VI \u00b7 Unofficial"))
+            play = self.card(page, 1, 0, t("Play"), t("Starts the game from your own copy \u00b7 Unofficial"))
             self.play_canvas = tk.Canvas(play, bg=PANEL, highlightthickness=0, width=px(260), height=px(64))
             self.play_canvas.grid(row=play.next_row, column=0, columnspan=2, sticky="w", padx=px(16),
                                   pady=(px(8), px(10)))
@@ -3098,6 +4384,8 @@ def run_gui() -> int:
             buttons.grid(row=0, column=1, sticky="e", padx=px(16), pady=(px(12), 0))
             ttk.Button(buttons, text=t("Run in diagnostic mode"), command=self.play_diagnostic).pack(side="left")
             ttk.Button(buttons, text=t("Copy my info"), command=self.copy_info).pack(side="left", padx=(px(8), 0))
+            ttk.Button(buttons, text=t("Copy info for a bug report"), command=self.copy_report).pack(
+                side="left", padx=(px(8), 0))
             box = tk.Frame(out, bg=PANEL)
             box.grid(row=out.next_row, column=0, columnspan=2, sticky="nsew", padx=px(16), pady=(px(8), px(16)))
             out.rowconfigure(out.next_row, weight=1)
@@ -3211,6 +4499,12 @@ def run_gui() -> int:
                 head = t("Up to date")
             elif kind == "noupstream":
                 head = t("No branch to follow")
+            elif kind == "gone":
+                head = t("Update source unavailable")
+            elif kind == "busy":
+                head = t("Update server busy")
+            elif kind == "offline":
+                head = t("No connection")
             elif kind:
                 head = update_note(status) or t("Could not check for updates")
             else:
@@ -3225,7 +4519,7 @@ def run_gui() -> int:
             self.last_check_var = tk.StringVar(value=self.last_check_text())
             tk.Label(line, textvariable=self.last_check_var, bg=PANEL, fg=MUTED, font=("Segoe UI", 8),
                      anchor="w").pack(side="left")
-            check = ttk.Button(line, text=t("Check now"), command=lambda: self.check_updates(fetch=True))
+            check = ttk.Button(line, text=t("Check now"), command=lambda: self.check_updates(fetch=True, manual=True))
             check.pack(side="right")
             if self.checking:
                 check.state(["disabled"])
@@ -3258,6 +4552,16 @@ def run_gui() -> int:
                     tk.Label(body, text=t("+ {n} more", n=more), bg=PANEL, fg=FAINT, font=("Segoe UI", 8),
                              anchor="w").grid(row=row, column=0, sticky="ew", pady=(px(4), 0))
                     row += 1
+            if kind in ("gone", "busy", "offline"):
+                tk.Label(body, text=update_note(status), bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
+                         justify="left", wraplength=px(300)).grid(row=row, column=0, sticky="ew", pady=(0, px(4)))
+                row += 1
+            if kind == "gone":
+                holder = tk.Frame(body, bg=PANEL)
+                holder.grid(row=row, column=0, sticky="w", pady=(px(8), 0))
+                ttk.Button(holder, text=t("Open the repository setting"), command=self.open_repo_setting).pack(
+                    side="left")
+                row += 1
             if kind in ("behind", "zip"):
                 holder = tk.Frame(body, bg=PANEL)
                 holder.grid(row=row, column=0, sticky="w", pady=(px(12), 0))
@@ -3270,7 +4574,8 @@ def run_gui() -> int:
             kind = (self.update_seen or {}).get("kind")
             if self.checking:
                 return FAINT
-            return {"current": OK, "behind": WARN, "zip": WARN, "error": DANGER}.get(kind, FAINT)
+            return {"current": OK, "behind": WARN, "zip": WARN, "error": DANGER, "gone": WARN, "busy": WARN}.get(
+                kind, FAINT)
 
         def status_dot(self, parent, bg):
             return tk.Label(parent, text="\u25cf", bg=bg, fg=self.dot_colour(), font=("Segoe UI", 9), padx=0, pady=0)
@@ -3291,6 +4596,12 @@ def run_gui() -> int:
                 text = t("Git not installed")
             elif kind == "noupstream":
                 text = t("No branch to follow")
+            elif kind == "gone":
+                text = t("Update source unavailable")
+            elif kind == "busy":
+                text = t("Update server busy")
+            elif kind == "offline":
+                text = t("No connection")
             elif kind == "error":
                 text = t("Update check failed")
             else:
@@ -3370,7 +4681,7 @@ def run_gui() -> int:
             canvas, px = self.play_canvas, self.px
             canvas.delete("button")
             running = self.process is not None
-            text = ("\u25a0  " + t("Stop")) if running else ("\u25b6  " + t("PLAY"))
+            text = ("\u25a0  " + t("Stop")) if running else t("PLAY")
             w, h = px(250), px(60)
             x0, y0 = 0, px(2)
             r = h / 2
@@ -3483,8 +4794,11 @@ def run_gui() -> int:
                     "closes or stops, the logs folder opens: send the newest file with your report.")):
                 self.play(diagnostic=True)
 
-        def play(self, diagnostic=False):
+        def play(self, diagnostic=False, checked=False):
             if self.process is not None:
+                return
+            if not checked:   # the build tools first (with_build_tools), then this start
+                self.with_build_tools(lambda: self.play(diagnostic, checked=True))
                 return
             self.collect_settings()
             if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
@@ -3504,13 +4818,169 @@ def run_gui() -> int:
                 messagebox.showwarning(t("Play"), str(exc))
                 return
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
-            fetches = needed_files(card, settings=settings) if self.settings.get("fetch_needed", True) else []
+            # The files the card needs and lacks are always fetched first (no switch: needed_files is empty once
+            # they are there); fetch_chain names the step in the Output panel.
+            fetches = needed_files(card, settings=settings)
             if fetches:
                 # The files the card needs first, one after another in the Output panel, then the game, whatever the
                 # fetches did: without the files the script starts without DLSS or FSR 3 (fetch_chain).
                 self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
                 return
             self.start_game(command, card, diagnostic, snapshot)
+
+        def offer_shortcut(self):
+            """From source, once: "Add a Mandy shortcut to your desktop?" (never made without asking)."""
+            try:
+                exists = os.path.lexists(desktop_shortcut())
+            except OSError:
+                return
+            if not shortcut_offer_due(self.settings, exists):
+                return
+            yes, _remember = self.ask_remember(t("Add a Mandy shortcut to your desktop?"),
+                                               t("It starts this launcher (Launcher.bat) with Mandy's icon. Tools > "
+                                                 "Create desktop shortcut adds it later."),
+                                               t("Add"), t("No thanks"), offer_remember=False)
+            self.remember_answer("shortcut_offered", True)
+            if yes:
+                self.create_shortcut()
+
+        def create_shortcut(self):
+            """Tools > Create desktop shortcut, and the offer's Add."""
+            try:
+                lnk = make_desktop_shortcut()
+            except FileExistsError:
+                messagebox.showinfo("Mandy", t("A Mandy shortcut is already on the desktop: it is left as it is."))
+                return
+            except OSError as exc:
+                messagebox.showwarning("Mandy", t("The shortcut could not be made: {error}", error=exc))
+                return
+            self.status_var.set(t("Shortcut added: {path}", path=lnk))
+
+        def check_deps(self):
+            """Git, Rust and the C++ Build Tools, probed off the window's thread (vswhere takes a moment): the
+            Play page's banner (show_deps) names what is missing. Windows only: the installs are winget's."""
+            if not WINDOWS:
+                return
+
+            def work():
+                try:
+                    found = deps.missing()
+                except Exception:   # a broken probe must not take the launcher down: no banner
+                    found = []
+                self.lines.put(("deps", None, found))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_deps(self, names):
+            self.deps_missing = list(names)
+            text = deps_banner(self.deps_missing)
+            if text is None:
+                self.deps_banner.grid_remove()
+                return
+            self.deps_text.set(text)
+            self.deps_banner.grid(row=0, column=0, columnspan=2, sticky="ew", padx=self.px(20),
+                                  pady=(self.px(8), 0))
+            # The first time this session that something is missing, the install is offered at once (one question
+            # before anything is downloaded or asks Windows for rights), not only when PLAY is pressed.
+            if deps_prompt_due(self.deps_missing, self.deps_prompted, self.process is not None):
+                self.deps_prompted = True
+                self.root.after(300, self.install_deps)
+
+        def install_deps(self):
+            """The banner's Install: winget installs what is missing, in the Output panel; then the probes again."""
+            names = list(self.deps_missing)
+            if not names:
+                return
+            winget = find_winget()
+            if not messagebox.askokcancel(t("Install"), deps_install_note(names, winget) + "\n\n" + t("Continue?")):
+                return
+            self.show("Play")
+            self.run(deps_install_command(names, winget), "deps", t("the install"), "Starting")
+
+        def missing_now(self):
+            """Git, Rust and the C++ Build Tools missing on this PC now (Windows; [] elsewhere or on a broken probe),
+            with cargo's folder on PATH first, as the start scripts get it."""
+            if not WINDOWS:
+                return []
+            add_cargo_to_path()
+            try:
+                return deps.missing()
+            except Exception:
+                return []
+
+        def locked(self, missing):
+            """PLAY or Update Mandy cannot run: the banner names what is missing, the Output panel and the status say
+            why, and the install is offered (one question first)."""
+            self.show_deps(missing)
+            self.append(t(DEPS_REASON) + "\n")
+            self.status_var.set(t(DEPS_REASON))
+            self.install_deps()
+
+        def with_build_tools(self, then):
+            """Git, Rust and the C++ Build Tools are required (play_gate): with them `then`; with only Git missing
+            and a runtime built, `then` too, saying Update Mandy waits for Git; otherwise PLAY is locked and the
+            install offered. A failed install leaves it locked until it succeeds."""
+            missing = self.missing_now()
+            if play_gate(missing, runtime_built(REPO)) == "locked":
+                self.locked(missing)
+                return
+            if missing:
+                self.append(t(GIT_ONLY_NOTE) + "\n")
+            then()
+
+        def install_build_tools(self, winget=None):
+            """Tools > Install build tools: the installer's winget packages, in the Output panel."""
+            winget = winget or find_winget()   # None: the official installers (deps_install_command)
+            self.show("Play")
+            self.run(build_tools_command(winget), "tool", t("the build tools' install"), "Starting")
+
+        def remember_answer(self, key, value):
+            self.settings[key] = value
+            try:
+                save_settings(self.settings)
+            except OSError:
+                pass
+
+        def ask_remember(self, text, detail, yes_label, no_label, offer_remember=True):
+            """A question with Yes/No buttons named `yes_label`/`no_label` and "Remember my choice": (yes, remember)."""
+            px = self.px
+            win = tk.Toplevel(self.root)
+            win.configure(bg=BG)   # the whole body on the launcher's background: no light window behind the labels
+            win.resizable(False, False)
+            dark_window(win)
+            win.title("Mandy")
+            if self.root.winfo_viewable():
+                win.transient(self.root)
+            body = tk.Frame(win, bg=BG, padx=px(24), pady=px(20))
+            body.pack(fill="both", expand=True)
+            tk.Label(body, text=text, bg=BG, fg=TEXT, font=("Segoe UI Semibold", 12), wraplength=px(460),
+                     justify="left").pack(anchor="w")
+            tk.Label(body, text=detail, bg=BG, fg=MUTED, font=("Segoe UI", 10), wraplength=px(460),
+                     justify="left").pack(anchor="w", pady=(px(8), 0))
+            remember = tk.BooleanVar(value=False)
+            if offer_remember:
+                tk.Checkbutton(body, text=t("Remember my choice"), variable=remember, bg=BG, fg=MUTED,
+                               activebackground=BG, activeforeground=TEXT, selectcolor=FIELD,
+                               font=("Segoe UI", 10), highlightthickness=0, bd=0, cursor="hand2").pack(
+                    anchor="w", pady=(px(12), 0))
+            answer = {"yes": False}
+            row = tk.Frame(body, bg=BG)
+            row.pack(anchor="e", pady=(px(20), 0))
+
+            def choose(yes):
+                answer["yes"] = yes
+                win.destroy()
+            PrimaryButton(row, yes_label, lambda: choose(True), self.k).pack(side="left")
+            QuietButton(row, no_label, lambda: choose(False), self.k).pack(side="left", padx=(px(8), 0))
+            win.bind("<Return>", lambda _e: choose(True))
+            win.bind("<Escape>", lambda _e: choose(False))
+            win.protocol("WM_DELETE_WINDOW", lambda: choose(False))
+            win.focus_force()
+            try:
+                win.grab_set()
+            except tk.TclError:
+                pass
+            self.root.wait_window(win)
+            return answer["yes"], remember.get()
 
         def start_game(self, command, card, diagnostic, snapshot, clear=True):
             self.run(command, "game", t("the game"), "Starting", clear=clear)
@@ -3603,6 +5073,12 @@ def run_gui() -> int:
                 if kind == "info":
                     self.show_info(value)
                     continue
+                if kind == "report":
+                    self.show_report(value)
+                    continue
+                if kind == "deps":
+                    self.show_deps(value)
+                    continue
                 if kind == "rail":
                     self.rail_seen = value
                     self.rail_info.set(value)
@@ -3610,6 +5086,11 @@ def run_gui() -> int:
                 if process is not self.process:
                     continue
                 if kind == "lines":
+                    if self.kind == "update":
+                        kept = [line for line in value if line.strip() != LAUNCHER_UPDATED]
+                        if len(kept) != len(value):
+                            self.launcher_updated = True
+                        value = kept
                     self.append("".join(value))
                     if self.kind == "game":
                         state = self.state
@@ -3635,6 +5116,20 @@ def run_gui() -> int:
             self.status_var.set(text)
             if self.kind == "update":
                 self.check_updates(fetch=False)
+                if getattr(self, "launcher_updated", False):
+                    self.launcher_updated = False
+                    need = needed_bootstrap(os.path.join(REPO, "tools", "leonida_launcher.py"))
+                    if FROZEN and need > host_bootstrap():
+                        self.append(t("Mandy Setup {version} or newer is needed for this update: download it from "
+                                      "{url}", version=need, url=releases_url(self.settings)) + "\n")
+                    elif restart_due(True, code, game_running=False):
+                        self.append(t("Launcher updated: restarting…") + "\n")
+                        self.restart_pending = True
+            if self.kind == "deps":
+                # A new git or cargo is found without starting again: PATH as Windows now has it, then the probes.
+                deps.refresh_path()
+                add_cargo_to_path()
+                self.check_deps()
             if self.diagnostic:
                 self.append(t("Diagnostic run over: the logs folder is {folder}", folder=logs_dir()) + "\n")
                 self.open(logs_dir())
@@ -3645,12 +5140,28 @@ def run_gui() -> int:
             self.draw_button()
             self.refresh_hint()
             self.render_menu_settings()
+            if getattr(self, "restart_pending", False):
+                self.root.after(1500, self.restart_launcher)
             chain = getattr(self, "chain", None)
             if kind == "fetch" and chain is not None:
                 if code != 0:
                     chain["failed"].append(getattr(self, "fetching", ""))
                 self.apply_rules()   # the FSR 3 note follows what is there now
                 self.root.after(0, self.next_fetch)
+
+        def restart_launcher(self):
+            """Starts this launcher again (source mode, after an update changed its files) and closes this window;
+            never under a running game: then once it closes (finished)."""
+            if self.process is not None:
+                return
+            self.restart_pending = False
+            try:
+                subprocess.Popen(launcher_command(), cwd=REPO, close_fds=True)
+            except OSError as exc:
+                self.append(t("Could not restart the launcher: {error}. Close it and start it again.",
+                              error=exc) + "\n")
+                return
+            self.root.destroy()
 
         # ---- what to send when asking for help
         def copy_info(self):
@@ -3670,6 +5181,27 @@ def run_gui() -> int:
             self.set_status_note(t("Reading the graphics card ..."))
             threading.Thread(target=work, daemon=True).start()
 
+        def copy_report(self):
+            self.collect_settings()
+            settings = dict(self.settings)
+            card = self.card_now()   # the Graphics card list is read here, on the window's thread
+
+            def work():
+                try:
+                    text = bug_report_text(settings, card=card)
+                except Exception as exc:   # a broken git or an unreadable log must not take the launcher down
+                    text = "Leonida bug report info\n(could not be read: " + info.scrub_line(str(exc)) + ")\n"
+                self.lines.put(("report", None, text))
+            self.set_status_note(t("Reading the newest log ..."))
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_report(self, text):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.status_var.set(t("Copied: paste it in Discord or in a GitHub issue"))
+            messagebox.showinfo(t("Copy info for a bug report"),
+                                t("Copied: paste it in Discord or in a GitHub issue") + "\n\n" + text)
+
         def set_status_note(self, text):
             self.status_var.set(text)
 
@@ -3680,36 +5212,78 @@ def run_gui() -> int:
             messagebox.showinfo(t("Copy my info"), t("Copied. Paste it with your report:") + "\n\n" + text)
 
         # ---- updates
-        def check_updates(self, fetch=True):
+        def check_updates(self, fetch=True, manual=False):
             if self.checking:
                 return
+            if not check_due(self.update_seen, manual):
+                return   # the source is gone: no automatic retry; Check now still asks again
             self.checking = True
             self.render_updates()
 
             def work():
                 try:
-                    status = update_status(REPO, fetch=fetch)
+                    moved = migrate_origin(REPO, self.settings.get("repo_url") or "")
+                    if moved:
+                        self.lines.put(("lines", None, [t("Update source moved to git.leonida.now") + "\n"]))
+                    status = update_status(REPO, fetch=fetch, branch=chosen_branch(self.settings))
                 except Exception as exc:   # a broken git must not take the launcher down
                     status = {"kind": "error", "behind": 0, "detail": str(exc)[:300]}
                 self.lines.put(("update", None, status))
             threading.Thread(target=work, daemon=True).start()
 
+        def open_repo_setting(self):
+            """Settings, scrolled to Mandy repository (update source), its field focused."""
+            self.show("Settings")
+            field = getattr(self, "repo_field", None)
+            canvas = getattr(self, "scroll_canvases", {}).get("Settings")
+            if field is None or canvas is None:
+                return
+
+            def reach():
+                try:
+                    region = canvas.bbox("all")
+                    total = (region[3] - region[1]) if region else 0
+                    y = field.winfo_rooty() - canvas.winfo_rooty() + canvas.canvasy(0)
+                    if total > 0:
+                        canvas.yview_moveto(max(0.0, (y - self.px(80)) / total))
+                    field.focus_set()
+                    field.icursor("end")
+                except tk.TclError:
+                    pass
+            self.root.after_idle(reach)
+
         def show_update(self, status):
+            if status.get("kind") in ("gone", "busy", "offline", "error") and status.get("detail"):
+                self.append("\n[update check] " + status["detail"] + "\n")   # the raw git output, for a bug report
             self.update_seen = status
             self.checking = False
             self.last_check = time.time()
             self.render_updates()
 
         def update(self):
+            missing = self.missing_now()
+            if update_gate(missing) == "locked":   # every tool is required, Git first of all
+                self.locked(missing)
+                return
             if not os.path.exists(os.path.join(REPO, ".git")):
                 self.update_zip()
                 return
-            if not messagebox.askokcancel(t("Update Mandy"), t(
+            missing = find_git() is None
+            if missing:
+                if not WINDOWS or find_winget() is None:
+                    messagebox.showinfo(t("Update Mandy"), no_winget_text([deps.GIT]) if WINDOWS else t(
+                        "Git is not installed: install it with your package manager, then press Update Mandy again."))
+                    return
+                if not messagebox.askokcancel(t("Update Mandy"), t(
+                        "Updating Mandy needs Git, which is not installed. It is installed first with winget, then "
+                        "the update runs (git pull, then a rebuild of the runtime if it changed).\n\nContinue?")):
+                    return
+            elif not messagebox.askokcancel(t("Update Mandy"), t(
                     "This runs git pull in the launcher's folder, then rebuilds the runtime if it changed (a few "
                     "minutes).\n\nContinue?")):
                 return
             self.show("Play")
-            self.run(update_command(), "update", t("the update"), "Updating")
+            self.run(update_command(install_git=missing), "update", t("the update"), "Updating")
 
         def update_zip(self):
             """Update on a zip copy: one question (Git's install included when it is missing), then --update makes
@@ -3750,8 +5324,10 @@ def run_gui() -> int:
             self.root.destroy()
 
         # ---- Settings
-        def scrolled(self, page):
-            """A frame in `page` that scrolls with the wheel when it is taller than the window."""
+        def scrolled(self, page, name="Settings"):
+            """A frame in `page` that scrolls with the wheel when it is taller than the window. `name` is the page's
+            key: one wheel handler serves every scrolled page and scrolls the one shown (a second page binding its own
+            handler for the whole window used to replace the first, so Settings' wheel moved the hidden Controls)."""
             canvas = tk.Canvas(page, bg=BG, highlightthickness=0)
             bar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
             canvas.configure(yscrollcommand=bar.set)
@@ -3764,15 +5340,19 @@ def run_gui() -> int:
 
             # The wheel scrolls the page wherever the pointer is on it (over a card too): bound for the whole
             # window, it acts only while this page is shown.
+            canvases = self.__dict__.setdefault("scroll_canvases", {})
+            canvases[name] = canvas
+
             def wheel(event):
-                if self.current != "Settings" or canvas.yview() == (0.0, 1.0):
+                shown = canvases.get(self.current)
+                if shown is None or shown.yview() == (0.0, 1.0):
                     return
                 if isinstance(event.widget, tk.Misc) and event.widget.winfo_toplevel() is not self.root:
                     return   # another window's (Advanced mode scrolls its own list)
                 if getattr(event, "num", 0) in (4, 5):
-                    canvas.yview_scroll(-1 if event.num == 4 else 1, "units")
+                    shown.yview_scroll(-1 if event.num == 4 else 1, "units")
                 elif event.delta:
-                    canvas.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+                    shown.yview_scroll(int(-event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
             for name in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
                 self.root.bind_all(name, wheel)
                 # Tk's own Combobox binding steps a read-only list's value on the wheel: a player scrolling the page
@@ -3877,6 +5457,50 @@ def run_gui() -> int:
                 self.menu_notes[key] = tk.Label(self.controls[key].text_frame, text="", bg=PANEL, fg=MUTED,
                                                 font=("Segoe UI", 8), anchor="w", justify="left", padx=0)
 
+        def repo_row(self, card):
+            """Mandy repository (update source): where Update Mandy and the update check go. Empty or the default
+            address leave origin alone; Reset to default brings git.leonida.now/leonida/mandy back."""
+            px = self.px
+            line = tk.Frame(card, bg=PANEL)
+            line.grid(row=card.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(12), 0))
+            card.next_row += 1
+            tk.Label(line, text=t("Mandy repository (update source)"), bg=PANEL, fg=TEXT, font=("Segoe UI", 10),
+                     padx=0).pack(side="left")
+            var = self.vars["repo_url"] = tk.StringVar(value=self.settings.get("repo_url") or DEFAULT_REPO)
+            branch = self.vars["repo_branch"] = tk.StringVar(value=self.settings.get("repo_branch") or REPO_BRANCH)
+
+            def reset():
+                var.set(DEFAULT_REPO)
+                branch.set(REPO_BRANCH)
+            ttk.Button(line, text=t("Reset to default"), command=reset).pack(side="right")
+            row = tk.Frame(card, bg=PANEL)
+            row.grid(row=card.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(8), px(4)))
+            row.columnconfigure(0, weight=1)
+            card.next_row += 1
+            field = tk.Entry(row, textvariable=var, bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
+                             font=("Consolas", 9), highlightthickness=1, highlightbackground=LINE,
+                             highlightcolor=EDGE)
+            field.grid(row=0, column=0, sticky="ew", ipady=px(6))
+            self.repo_field = field
+            tk.Label(row, text=t("Branch"), bg=PANEL, fg=MUTED, font=("Segoe UI", 9), padx=0).grid(
+                row=0, column=1, padx=(px(12), px(6)))
+            branch_field = tk.Entry(row, textvariable=branch, width=16, bg=FIELD, fg=TEXT, insertbackground=TEXT,
+                                    relief="flat", font=("Consolas", 9), highlightthickness=1,
+                                    highlightbackground=LINE, highlightcolor=EDGE)
+            branch_field.grid(row=0, column=2, sticky="e", ipady=px(6))
+            Tip([field, branch_field, line], t("Change it only if Mandy moves to a new address: GitHub, GitLab, "
+                                               "Codeberg or any git server, and its branch. Saved with Save."), self.k)
+            check = tk.StringVar()
+            tk.Label(card, textvariable=check, bg=PANEL, fg=DANGER, anchor="w", justify="left", wraplength=px(700),
+                     font=("Segoe UI", 8), padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w",
+                                                        padx=px(16), pady=(0, px(8)))
+            card.next_row += 1
+            def recheck(*_):
+                problem = repo_url_problem(var.get()) or branch_problem(branch.get())
+                check.set(shown_problem(problem) if problem else "")
+            var.trace_add("write", recheck)
+            branch.trace_add("write", recheck)
+
         def folder(self, card, key, label, tip):
             var = tk.StringVar(value=self.settings[key])
             self.vars[key] = var
@@ -3930,11 +5554,6 @@ def run_gui() -> int:
                         t("NVIDIA's upscaler (its files come from Tools). Off: the picture is stretched instead."))
             # Without an NVIDIA card (the one chosen in Graphics card, or none on this PC): DLSS and its mode greyed.
             self.nvidia_note = self.rule_note(picture)
-            self.toggle(picture, "fetch_needed", t("Download the files my card needs"),
-                        t("DLSS or FSR 3, before PLAY, once"),
-                        t("Before the game starts, PLAY fetches what the card needs and is missing: NVIDIA's DLSS "
-                          "files on an RTX card, AMD's FSR 3 frame generation files on other cards (Tools has both "
-                          "buttons too). Off: nothing is downloaded by itself."))
             # The DLSS mode (-Dlss): on the Series X profile DLSS makes the picture only with one; Auto passes none.
             self.select(picture, "dlss_mode", s["dlss_mode"], t("DLSS mode"),
                         [("", t("Auto")), ("quality", t("Quality")), ("balanced", t("Balanced")),
@@ -4087,6 +5706,7 @@ def run_gui() -> int:
             self.folder(game, "data_dir", t("Data folder"),
                         t("Shader caches and saves. Empty: the default (%LOCALAPPDATA%\\Leonida\\d3d12)."))
             self.folder(game, "mods_dir", t("Mods folder"), t("Empty: the mods folder of this repository."))
+            self.repo_row(game)
             self.card_end(game)
 
             if not WINDOWS:
@@ -4182,7 +5802,7 @@ def run_gui() -> int:
             note = getattr(self, "fsr_note", None)
             if note is not None:
                 # The same decision as PLAY's (needed_files): FSR 3 chosen makes PLAY fetch AMD's files first.
-                fetch = bool(v["fetch_needed"].get()) if "fetch_needed" in v else True
+                fetch = True   # PLAY always fetches the files the card needs and lacks
                 if fetch and WINDOWS:
                     plan = needed_files(self.card_now(), settings=for_card(self.settings_now(), self.card_now()))
                     fetch = "get_fidelityfx" in plan
@@ -4279,7 +5899,27 @@ def run_gui() -> int:
             self.settings = self.settings_now()
 
         def save(self):
+            old_url = self.settings.get("repo_url", "")
+            old_branch = self.settings.get("repo_branch", "")
             self.collect_settings()
+            name = self.settings.get("repo_branch", "").strip()
+            if branch_problem(name):
+                self.settings["repo_branch"] = old_branch
+                messagebox.showwarning(t("Branch"), shown_problem(branch_problem(name)))
+            else:
+                self.settings["repo_branch"] = stored_branch(old_branch, name)
+            url = self.settings.get("repo_url", "").strip()
+            problem = repo_url_problem(url)
+            if problem:
+                self.settings["repo_url"] = old_url
+                messagebox.showwarning(t("Mandy repository (update source)"), shown_problem(problem))
+            else:
+                self.settings["repo_url"] = "" if is_default_repo(url) else url
+                if origin_change_due(old_url, self.settings["repo_url"]):
+                    target = self.settings["repo_url"] or REPO_URL
+                    done, message = set_origin(REPO, target)
+                    self.append((t("Update source set to {url}.", url=target) if done else
+                                 t("Could not change the update source: {error}", error=shown_problem(message))) + "\n")
             try:
                 save_settings(self.settings)
                 self.saved_var.set(t("Saved to {path}", path="%APPDATA%\\Leonida\\launcher.json" if WINDOWS
@@ -4353,8 +5993,19 @@ def run_gui() -> int:
             self.refresh_mods()
 
         def open_mod_manager(self):
-            command = [sys.executable, "-I", os.path.join(REPO, "tools", "leonida_mods.py"),
-                       "--dir", mods_dir_of(self.settings), "gui"]
+            python = python_command()
+            if python is None:   # from source and in the installed app there is always one; the last resort
+                winget = find_winget() if WINDOWS else None
+                if winget is None:
+                    messagebox.showerror(t("Mods"), t("The mod manager needs Python: install it from python.org, "
+                                                      "then try again."))
+                elif messagebox.askyesno(t("Mods"), t("The mod manager needs Python, which is not installed. "
+                                                      "Install it now with winget (Windows may ask for permission)?")):
+                    self.show("Play")
+                    self.run([winget, *PYTHON_WINGET], "tool", t("Python's install"), "Starting")
+                return
+            command = python + [os.path.join(REPO, "tools", "leonida_mods.py"),
+                                "--dir", mods_dir_of(self.settings), "gui"]
             try:
                 subprocess.Popen(command, cwd=REPO)
             except OSError as exc:
@@ -4515,6 +6166,7 @@ def run_gui() -> int:
         def save_dialog(self, title):
             """A small modal window over the launcher, in its colours."""
             win = self.import_dialog = tk.Toplevel(self.root)
+            dark_window(win)
             win.title(title)
             win.configure(bg=BG)
             win.transient(self.root)
@@ -4691,6 +6343,7 @@ def run_gui() -> int:
                 messagebox.showerror(t("Saves"), str(exc))
                 return
             window = tk.Toplevel(self.root)
+            dark_window(window)
             window.title(t("{name} / {blob} (read only)", name=got[0].name, blob=got[1].name))
             window.configure(bg=BG)
             window.geometry(f"{self.px(820)}x{self.px(560)}")
@@ -4725,7 +6378,7 @@ def run_gui() -> int:
             page = self.pages["Controls"]
             page.columnconfigure(0, weight=1)
             page.rowconfigure(0, weight=1)
-            inner = self.scrolled(page)
+            inner = self.scrolled(page, "Controls")
             inner.columnconfigure(0, weight=1)
             head = tk.Frame(inner, bg=BG)
             head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(24), px(16)))
@@ -4921,10 +6574,18 @@ def run_gui() -> int:
                      (t("Fetch AMD FidelityFX files"), t("Downloads about 29 MB from AMD's GitHub, once (FSR 3)"),
                       self.fetch_fidelityfx),
                      (t("Rebuild the runtime"), t("d3d12\\scripts\\build-nvidia.ps1 (a few minutes)"), self.rebuild),
+                     (t("Install build tools"),
+                      t("Rust and the C++ Build Tools the runtime is built with, with winget (about 5 GB)"),
+                      self.install_build_tools),
+                     (t("Create desktop shortcut"), t("A \"Mandy\" shortcut that starts this launcher"),
+                      self.create_shortcut),
                      (t("Run in diagnostic mode"), t("PLAY with a log file and crash tracing, then the logs folder"),
                       self.play_diagnostic),
                      (t("Copy my info"), t("Your card, driver, Mandy version and options, to paste in a report"),
                       self.copy_info),
+                     (t("Copy info for a bug report"),
+                      t("Version, card, settings and the last errors of the newest log, to paste in a report"),
+                      self.copy_report),
                      (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
                       self.clear_cache),
                      (t("Open the logs folder"), t("The files -Log and the diagnostic mode write"),
@@ -4965,13 +6626,20 @@ def run_gui() -> int:
             if problem:
                 messagebox.showwarning(t("Clear shader cache"), problem)
                 return
-            if not os.path.isdir(path):
+            try:
+                entries = shader_cache_entries(path) if os.path.isdir(path) else []
+            except OSError as exc:   # not read: nothing asked, nothing deleted
+                messagebox.showwarning(t("Clear shader cache"),
+                                       t("The shader cache could not be deleted: {error}", error=exc))
+                return
+            if not entries:
                 messagebox.showinfo(t("Clear shader cache"), t("The shader cache is already empty."))
                 return
             if not messagebox.askokcancel(t("Clear shader cache"), t(
-                    "This deletes {path} ({size}): the shaders and pipelines made so far. The next start makes them "
-                    "again, which takes a while (longer with Precompile every pipeline).\n\nYour saves are not "
-                    "touched.\n\nContinue?", path=path, size=size_text(folder_size(path))), icon="warning"):
+                    "This deletes the content of {path} ({size}): the shaders and pipelines made so far. The list of "
+                    "pipelines earlier runs created is kept, so the next start makes them again, which takes a while "
+                    "(longer with Precompile every pipeline).\n\nYour saves are not touched.\n\nContinue?",
+                    path=path, size=size_text(entries_size(entries))), icon="warning"):
                 return
             # The game may have been started (here or elsewhere) while the dialog was open: asked again now.
             done, message = clear_shader_cache(self.settings,
@@ -4998,6 +6666,28 @@ def run_gui() -> int:
             self.open(shots[0] if shots else screenshot_dirs()[-1])
 
         # ---- About
+        def build_help(self):
+            """Help: the troubleshooting steps (help_steps), each with its button where the launcher does it."""
+            px = self.px
+            page = self.pages["Help"]
+            inner = ttk.Frame(page, padding=(px(28), px(22)))
+            inner.grid(row=0, column=0, sticky="nsew")
+            ttk.Label(inner, text=t("Help"), font=("Segoe UI Semibold", 20)).pack(anchor="w")
+            ttk.Label(inner, text=t("Most stutters and crashes go away with these steps, in this order."),
+                      style="Muted.TLabel", wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), px(14)))
+            labels = {"update": t("Update Mandy"), "clear_cache": t("Clear shader cache"),
+                      "copy_report": t("Copy info for a bug report")}
+            self.help_buttons = {}
+            for number, (text, action) in enumerate(help_steps(), 1):
+                row = ttk.Frame(inner)
+                row.pack(fill="x", anchor="w", pady=(0, px(10)))
+                ttk.Label(row, text=f"{number}.", font=("Segoe UI Semibold", 11), width=3).pack(side="left", anchor="n")
+                ttk.Label(row, text=text, wraplength=px(560), justify="left").pack(side="left", anchor="n")
+                if action:
+                    button = ttk.Button(row, text=labels[action], command=getattr(self, action))
+                    button.pack(side="right", anchor="n", padx=(px(12), 0))
+                    self.help_buttons[action] = button
+
         def build_about(self):
             px = self.px
             page = self.pages["About"]
@@ -5005,6 +6695,10 @@ def run_gui() -> int:
             inner.grid(row=0, column=0, sticky="nsew")
             ttk.Label(inner, text=t("About"), font=("Segoe UI Semibold", 20)).pack(anchor="w")
             ttk.Label(inner, text=t(ABOUT), wraplength=px(700), justify="left").pack(anchor="w", pady=(px(16), 0))
+            source = origin_url() or source_url(self.settings)
+            ttk.Label(inner, text=t("Update source: {url} (branch {branch})", url=plain_repo(source),
+                                    branch=source_branch(self.settings)), style="Muted.TLabel",
+                      wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), 0))
             # The credits as secondary text; each "  - " line is a list item whose wrapped lines keep its indent.
             credits = ttk.Frame(inner)
             credits.pack(anchor="w", pady=(px(16), 0))
@@ -5024,19 +6718,237 @@ def run_gui() -> int:
                         row=row, column=0, columnspan=2, sticky="w", pady=(top, 0))
                 row, gap = row + 1, False
 
+    def apply_icon(root):
+        """Mandy's icon on the window and the taskbar (icon_files): the .ico where Windows takes one, the PNG too."""
+        png, ico = icon_files()
+        try:
+            if ico and WINDOWS:
+                root.iconbitmap(default=ico)
+            if png:
+                root.icon_image = tk.PhotoImage(file=png)   # kept: Tk drops an image nothing refers to
+                root.iconphoto(True, root.icon_image)
+        except tk.TclError:
+            pass
+
+    def first_run(root, preview: bool = False) -> bool:
+        """The installed app's first start (no repository yet): the player picks a Mandy folder they have, or the
+        launcher downloads it (git clone; without Git, the repository's zip). True once one is saved. Drawn in the
+        launcher's dark look with plain Tk widgets: the Launcher's ttk styles do not exist yet. A preview
+        (--preview-first-run) saves and downloads nothing."""
+        done = {"ok": False}
+        results: queue.Queue = queue.Queue()
+        k = window_scale(root)
+        px = lambda n: int(n * k)   # noqa: E731
+        root.title("Mandy")
+        root.configure(bg=BG)
+        root.resizable(False, False)
+        frame = tk.Frame(root, bg=BG, padx=px(32), pady=px(28))
+        frame.pack(fill="both", expand=True)
+        # The brand, as the launcher's nav shows it: the icon (when the app has one) beside "Mandy" / "Launcher".
+        brand = tk.Frame(frame, bg=BG)
+        brand.pack(anchor="w")
+        png, _ico = icon_files()
+        if png:
+            try:
+                image = tk.PhotoImage(file=png)
+                step = max(1, image.width() // px(40))
+                root.brand_image = image.subsample(step, step)   # kept: Tk drops an image nothing refers to
+                tk.Label(brand, image=root.brand_image, bg=BG).pack(side="left", padx=(0, px(12)))
+            except tk.TclError:
+                pass
+        names = tk.Frame(brand, bg=BG)
+        names.pack(side="left")
+        tk.Label(names, text="Mandy", bg=BG, fg=TEXT, font=("Segoe UI Semibold", 15)).pack(anchor="w")
+        tk.Label(names, text=t("Launcher"), bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Label(frame, text=t("Welcome to Mandy"), bg=BG, fg=TEXT, font=("Segoe UI Semibold", 20)).pack(
+            anchor="w", pady=(px(24), 0))
+        tk.Label(frame, text=t("Mandy needs its folder: the scripts and the runtime's source (no game files). Pick "
+                               "a Mandy folder you already have, or download it."), bg=BG, fg=MUTED,
+                 font=("Segoe UI", 10), wraplength=px(480), justify="left").pack(anchor="w", pady=(px(8), px(24)))
+        status = tk.StringVar(value="")
+        buttons = tk.Frame(frame, bg=BG)
+        buttons.pack(anchor="w")
+        tk.Label(frame, textvariable=status, bg=BG, fg=MUTED, font=("Segoe UI", 9), wraplength=px(480),
+                 justify="left").pack(anchor="w", pady=(px(16), 0))
+
+        def finish(folder):
+            if not preview:
+                remember_repo(folder)
+            done["ok"] = True
+            root.quit()
+
+        def pick():
+            folder = filedialog.askdirectory(parent=root, title=t("Your Mandy folder"))
+            if not folder:
+                return
+            if not is_mandy_repo(folder):
+                messagebox.showwarning("Mandy", t("This is not a Mandy folder: it has no scripts/play-d3d12.ps1 and "
+                                                  "d3d12/scripts/play-nvidia.ps1."), parent=root)
+                return
+            finish(folder)
+
+        state = {"git_failed": False, "busy": False}
+        zip_link = QuietButton(frame, t("Download a zip instead"), lambda: download(use_zip=True), k)
+
+        def download(use_zip=False):
+            if state["busy"]:
+                return
+            folder = default_repo_dir()
+            if is_mandy_repo(folder):
+                finish(folder)
+                return
+            if os.path.isdir(folder) and os.listdir(folder):
+                messagebox.showwarning("Mandy", t("{folder} is not empty: empty it or pick your Mandy folder.",
+                                                  folder=folder), parent=root)
+                return
+            git = find_git()
+            saved = load_settings()
+            url, branch = source_url(saved), source_branch(saved)
+            # Git is required: it is installed first; the zip is the last resort, only once its install failed.
+            failed = state["git_failed"] or use_zip
+            zip_url = archive_url(url, branch, probe=gitea_probe) if not git and failed else None
+            plan = first_download_plan(bool(git), failed, zip_url)
+            if plan == "need_git" or (plan == "install_git" and not WINDOWS):
+                messagebox.showwarning("Mandy", shown_problem(ZIP_NEEDS_GIT), parent=root)
+                return
+            if plan == "install_git":
+                text = t("Mandy's folder is downloaded with Git from {url} into {folder}. Git is not installed: it is "
+                         "installed first (Windows may ask for permission).\n\nContinue?", url=plain_repo(url),
+                         folder=folder)
+            elif plan == "zip":
+                text = t("Mandy's folder is downloaded as a zip from {url} into {folder}. Update Mandy needs Git: "
+                         "the launcher asks for it again at start.\n\nContinue?", url=plain_repo(url), folder=folder)
+            else:
+                text = t("Mandy's folder is downloaded with Git from {url} into {folder}.\n\nContinue?",
+                         url=plain_repo(url), folder=folder)
+            if not messagebox.askokcancel("Mandy", text, parent=root) or preview:
+                return
+            zip_link.pack_forget()
+            set_busy(True)
+            status.set(t("Installing Git first ... (a few minutes)") if plan == "install_git" else
+                       t("Downloading Mandy ... (a few minutes)"))
+
+            def work():
+                try:
+                    git_now = git
+                    if plan == "install_git":
+                        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+                        installed = subprocess.run(deps_install_command([deps.GIT], find_winget()),
+                                                   capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                                   check=False, **kwargs)
+                        deps.refresh_path()
+                        git_now = find_git()
+                        if not git_now:
+                            tail = (installed.stderr or installed.stdout or "").strip()[-300:]
+                            results.put(GitInstallFailed(tail or t("Git is still not found after its install.")))
+                            return
+                    if git_now:
+                        os.makedirs(os.path.dirname(folder), exist_ok=True)
+                        kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
+                        cloned = subprocess.run(clone_command(git_now, folder, url, branch), capture_output=True,
+                                                text=True,
+                                                stdin=subprocess.DEVNULL, check=False, **kwargs)
+                        if cloned.returncode != 0:
+                            raise OSError((cloned.stderr or cloned.stdout or "git clone failed").strip()[-300:])
+                    else:
+                        archive = os.path.join(os.path.dirname(folder), "mandy-source.zip")
+                        os.makedirs(folder, exist_ok=True)
+                        http_download(zip_url, archive)
+                        try:
+                            unpack_source_zip(archive, folder)
+                        finally:
+                            os.remove(archive)
+                    results.put(None if is_mandy_repo(folder) else
+                                OSError(t("the download has no Mandy start scripts")))
+                except Exception as exc:
+                    results.put(exc)
+
+            def wait():
+                try:
+                    error = results.get_nowait()
+                except queue.Empty:
+                    root.after(200, wait)
+                    return
+                if error is None:
+                    finish(folder)
+                    return
+                set_busy(False)
+                if isinstance(error, GitInstallFailed):
+                    # The last resort, offered only now: the zip (Update Mandy waits for Git until it is there).
+                    state["git_failed"] = True
+                    status.set(t("Git could not be installed: {error}", error=error) + " " +
+                               t("Try again, or download a zip instead."))
+                    zip_link.pack(anchor="w", pady=(px(8), 0))
+                    return
+                status.set(download_error_text(error))
+            threading.Thread(target=work, daemon=True).start()
+            root.after(200, wait)
+
+        # The main action is the PLAY pill's look (capitals, no play mark); the other, a quiet raised button under
+        # it. Each as wide as its text, at least the pill's width: a long translation is never cut.
+        import tkinter.font as tkfont
+        label = t("Download Mandy").upper()
+        pill_font = tkfont.Font(family="Segoe UI", size=13, weight="bold")
+        pill_w, pill_h = max(px(260), pill_font.measure(label) + px(64)), px(52)
+        pill = tk.Canvas(buttons, width=pill_w, height=pill_h, bg=BG, highlightthickness=0, cursor="hand2")
+        pill_lines = gradient_pill(pill, pill_w, pill_h, label, size=13)
+        pill.pack(anchor="w")
+        pill.bind("<Button-1>", lambda _e: download())
+        pill.bind("<Enter>", lambda _e: colour_pill(pill, pill_lines, True, not state["busy"]))
+        pill.bind("<Leave>", lambda _e: colour_pill(pill, pill_lines, False, not state["busy"]))
+        have = QuietButton(buttons, t("Use a Mandy folder I have"), lambda: state["busy"] or pick(), k)
+        have.pack(anchor="w", fill="x", pady=(px(12), 0))
+
+        def set_busy(on: bool):
+            state["busy"] = on
+            colour_pill(pill, pill_lines, False, not on)
+            pill.configure(cursor="arrow" if on else "hand2")
+            have.set_enabled(not on)
+
+        root.bind("<Return>", lambda _e: download())
+        root.protocol("WM_DELETE_WINDOW", root.quit)
+        root.update_idletasks()
+        x = max(0, (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2)
+        y = max(0, (root.winfo_screenheight() - root.winfo_reqheight()) // 3)
+        root.geometry(f"+{x}+{y}")
+        root.mainloop()
+        return done["ok"]
+
     enable_dpi_awareness()
+    set_app_id()
+    os.environ.update(tool_python_env())   # the start scripts' Python tools run on the installed app's Python
     settings = load_settings()
     STRINGS.clear()
     STRINGS.update(load_strings(pick_language(settings["language"], system_language())))
     root = tk.Tk()
+    messagebox.root = root
+    apply_icon(root)
+    dark_window(root)   # the first start's window and the launcher's: the same root
+    preview = PREVIEW_FIRST_RUN in sys.argv[1:]
+    if preview or (FROZEN and not is_mandy_repo(REPO)):
+        chosen = first_run(root, preview)
+        root.destroy()
+        if chosen and not preview:
+            # Started again: every default of this module takes the repository from the settings at its start.
+            subprocess.Popen(launcher_command())
+        return 0
+    if not settings["game_dir"].strip():
+        # A repository made with make_game.py names the game in game_path.txt: the installed app starts from it.
+        settings["game_dir"] = game_dir_from_repo(REPO)
     try:
-        Launcher(root, settings)
+        app = Launcher(root, settings)
+        if BOOTSTRAP_NOTE.get("setup"):
+            app.append(t("Mandy Setup {version} or newer is needed for this update: download it from {url}",
+                         version=BOOTSTRAP_NOTE["setup"], url=releases_url(settings)) + "\n")
+        elif BOOTSTRAP_NOTE.get("fallback"):
+            app.append(t("The repository's launcher could not start, so the installed one runs. Copy info for a bug "
+                         "report says why.") + "\n")
     except Exception:
         # The window could not be built: say why in a dialog too, since Launcher.bat's console may be hidden.
         text = traceback.format_exc()
         print(text, file=sys.stderr)
         try:
-            messagebox.showerror("Mandy Launcher", "The launcher could not open its window:\n\n" + text[-1500:])
+            tk_messagebox.showerror("Mandy Launcher", "The launcher could not open its window:\n\n" + text[-1500:])
         except tk.TclError:
             pass
         return 1
@@ -5045,6 +6957,19 @@ def run_gui() -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == RUN_PYTHON:
+        return run_python(sys.argv[2:])
+    launcher = repo_launcher()
+    if launcher:
+        need = needed_bootstrap(launcher)
+        if need > BOOTSTRAP_VERSION:
+            BOOTSTRAP_NOTE["setup"] = need
+        else:
+            code = hand_over(launcher, sys.argv)
+            if code is not None:
+                return code
+            print("Mandy: the repository's launcher could not start; using the installed one.", file=sys.stderr)
+            BOOTSTRAP_NOTE["fallback"] = True
     if len(sys.argv) >= 2 and sys.argv[1] == "--update":
         rest = sys.argv[2:]
         paths = [a for a in rest if a != "--install-git"]
@@ -5058,10 +6983,30 @@ def main() -> int:
             except EOFError:
                 return False
             return answer.strip().lower() in ("y", "yes", "o", "oui")
-        return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask)
+        saved = load_settings()
+        return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask,
+                          url=source_url(saved), branch=chosen_branch(saved))
     return run_gui()
 
 
+def console_streams() -> None:
+    """The installed app is a window without a console, so PyInstaller gives it no sys.stdout; started as --update
+    by the launcher, its output pipe is there all the same: it is opened, so the update's lines reach the window."""
+    for name, fd in (("stdout", 1), ("stderr", 2)):
+        if getattr(sys, name) is None:
+            try:
+                setattr(sys, name, open(fd, "w", encoding="utf-8", errors="replace", newline="\n",
+                                        closefd=False))
+            except OSError:
+                pass
+    if sys.stdout is not None:
+        sys.stdout.reconfigure(errors="replace")
+
+
 if __name__ == "__main__":
-    sys.stdout.reconfigure(errors="replace")
+    console_streams()
+    try:  # a redirected stdout is strict ANSI code page under -I; write '?' for what it cannot encode
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
     raise SystemExit(main())
