@@ -393,7 +393,9 @@ int main() {
         const auto library = testfiles::temp_dir() / "leonida_depth_resolve_test";
         std::filesystem::create_directories(library);
         // The compiled path is the build machine's; an extracted CI artifact has it under generated/ instead.
-        if (!testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_DEPTH_EDGE_VS_SPV), library / "vs.spv")) return 1;
+        if (!testfiles::copy_file(vktest::shader_fixture_path(LEONIDA_DEPTH_EDGE_VS_SPV),
+                                  library / "vs.spv"))
+            return 1;
         std::ofstream index(library / "index.json", std::ios::binary);
         index << "{\"vs\": {\"stage\": \"vs\", \"fssm_sha256\": \"" << leonida::sha256_hex(program)
               << "\", \"bindings\": [], \"push_constant_bytes\": 144, \"input_signature\": []}}";
