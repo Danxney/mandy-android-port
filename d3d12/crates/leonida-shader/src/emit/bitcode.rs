@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use crate::fxhash::FxHashMap;
+
 pub mod census;
 pub mod opt;
 
@@ -14,7 +16,7 @@ pub mod opt;
 pub(crate) struct Ty(u32);
 
 /// What the lowering made an instruction for, where it says so (counted by
-/// [`census`], nothing else reads it).
+/// [`census`] and used by the optimiser).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tag {
     /// The select that keeps a register's old value in lanes a guard masks.
@@ -23,6 +25,8 @@ pub(crate) enum Tag {
     Clamp,
     /// The iteration counter and limit test the translation adds to a loop.
     Counter,
+    /// A buffer size query's heap handle must stay distinct from memory accesses.
+    SizeHandle,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -217,12 +221,12 @@ enum MdDef {
 #[derive(Default)]
 pub(crate) struct Module {
     types: Vec<TypeDef>,
-    type_ids: HashMap<TypeDef, u32>,
+    type_ids: FxHashMap<TypeDef, u32>,
     consts: Vec<(Ty, Const)>,
-    const_ids: HashMap<(Ty, Const), u32>,
+    const_ids: FxHashMap<(Ty, Const), u32>,
     globals: Vec<Global>,
     funcs: Vec<Func>,
-    func_ids: HashMap<String, u32>,
+    func_ids: FxHashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
@@ -390,11 +394,11 @@ impl Module {
         g
     }
 
-    /// Notes what instruction `v` is for (see [`Tag`]); only when modules
-    /// are counted.
+    /// Notes what instruction `v` is for (see [`Tag`]).
+    /// Keep optimisation tags even when instruction counts are disabled.
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (tag == Tag::SizeHandle || census::enabled())
         {
             self.tags.insert(i, tag);
         }

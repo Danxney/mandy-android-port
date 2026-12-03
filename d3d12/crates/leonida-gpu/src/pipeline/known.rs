@@ -61,7 +61,9 @@ fn book() -> Option<&'static Mutex<Book>> {
         let mut keys = HashSet::new();
         let mut shaders = HashSet::new();
         let ends = [
-            walk_shaders(&dir, |_, hash, _, _| drop(shaders.insert(hash))),
+            walk_shaders(&dir, |_, hash, _, _| {
+                let _ = shaders.insert(hash);
+            }),
             walk_pipelines(&dir, |_, bytes| {
                 keys.extend(bytes.first_chunk::<16>().copied());
             }),
@@ -75,13 +77,7 @@ fn book() -> Option<&'static Mutex<Book>> {
             }
         }
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
-        let spawned = std::thread::Builder::new().name("leonida-known".into()).spawn(|| {
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-                flush();
-            }
-        });
-        spawned.ok()?;
+        let _ = WRITER.set(writer::Writer::start(flush).ok()?);
         Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }))
     })
     .as_ref()
@@ -120,6 +116,108 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     book.new[1].extend((entry.len() as u32).to_le_bytes());
     book.new[1].extend(entry);
     book.added += 1;
+}
+
+/// The thread that writes what was noted, every two seconds or when asked
+/// ([`flush_on_gpu_failure`]).
+static WRITER: OnceLock<writer::Writer> = OnceLock::new();
+
+/// A host GPU failure ends the process at once, and what was noted in the
+/// last two seconds (the pipelines the next run needs most: those made just
+/// before the device was lost) was not written yet. Asks the writer thread
+/// to write it and waits a quarter of a second at most: the failing thread
+/// may hold a lock the write needs, so it takes none itself. Best effort:
+/// it returns once the write was tried, and a write that fails drops what
+/// it was writing, as the periodic write does. After Yoshi-233's fix in
+/// TaynanGT/Vice-Tay (33439c8), suggested by sharan104.
+pub fn flush_on_gpu_failure() {
+    if let Some(writer) = WRITER.get() {
+        writer.request_flush(std::time::Duration::from_millis(250));
+    }
+}
+
+/// The run ends as the console ends a title (the process is terminated
+/// right after): as [`flush_on_gpu_failure`], the pipelines noted since the
+/// last write are written first, waiting two seconds at most.
+pub fn flush_on_exit() {
+    if let Some(writer) = WRITER.get() {
+        writer.request_flush(std::time::Duration::from_secs(2));
+    }
+}
+
+mod writer {
+    use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+    use std::time::Duration;
+
+    /// The book's writer thread: writes every two seconds, and at once when
+    /// asked, answering the request once the write is done.
+    pub(super) struct Writer {
+        requests: Sender<Sender<()>>,
+    }
+
+    impl Writer {
+        pub(super) fn start(flush: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+            let (requests, pending) = mpsc::channel::<Sender<()>>();
+            std::thread::Builder::new().name("leonida-known".into()).spawn(move || {
+                loop {
+                    let done = match pending.recv_timeout(Duration::from_secs(2)) {
+                        Ok(done) => Some(done),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    };
+                    flush();
+                    if let Some(done) = done {
+                        let _ = done.send(());
+                    }
+                }
+            })?;
+            Ok(Self { requests })
+        }
+
+        /// Asks for a write and waits for it up to `timeout`. The answer
+        /// means the write was tried, not that it succeeded.
+        pub(super) fn request_flush(&self, timeout: Duration) {
+            let (done, finished) = mpsc::channel();
+            if self.requests.send(done).is_ok() {
+                let _ = finished.recv_timeout(timeout);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_request_returns_after_the_writer_wrote() {
+            let (wrote, seen) = mpsc::channel();
+            let writer = Writer::start(move || {
+                let _ = wrote.send(());
+            })
+            .unwrap();
+            writer.request_flush(Duration::from_secs(1));
+            seen.try_recv().expect("written before the request returned");
+        }
+
+        #[test]
+        fn a_stalled_write_does_not_hold_the_failing_thread() {
+            let (started, entered) = mpsc::channel();
+            let (release, stalled) = mpsc::channel::<()>();
+            let writer = Writer::start(move || {
+                let _ = started.send(());
+                let _ = stalled.recv();
+            })
+            .unwrap();
+            let (returned, finished) = mpsc::channel();
+            std::thread::spawn(move || {
+                writer.request_flush(Duration::from_millis(25));
+                let _ = returned.send(());
+            });
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            finished.recv_timeout(Duration::from_secs(2)).expect("the request gave up waiting");
+            let _ = release.send(());
+        }
+    }
 }
 
 /// Writes what was noted.
@@ -209,9 +307,76 @@ pub fn fingerprint() -> String {
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// not used: what is made here is the driver's to keep). The static
+/// samplers the game has listed beside the library are made at their places
+/// first, as the game makes them, so that the driver keeps what is made here
+/// for the game's pipelines (`super::places::use_list`).
 pub fn use_translations(dir: PathBuf) {
+    super::places::use_list(dir.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// Leonida: the pipeline library in `dir` is used as the game uses it ([`store`]). Before anything
+/// makes the host device: the static samplers' places are then the game's, from the list beside it.
+pub fn use_library(dir: PathBuf) {
+    super::library::use_pipeline_cache(dir);
+}
+
+/// Leonida: writes the pipeline library if anything was stored in it ([`store`]).
+pub fn save_library() {
+    super::library::save(true);
+}
+
+/// Leonida: as [`make`], on `threads` threads (as the game's pipeline workers), with the pipeline
+/// library in use ([`use_library`]), as the game makes pipelines: each is loaded from the library by
+/// the name the game looks it up by, or made (from the driver's cache, which [`make`]'s processes
+/// filled, where it still has it) and stored there. `each` is told the number before, and after it
+/// the milliseconds and whether the pipeline is in the library now.
+///
+/// The driver's own cache on disk does not keep all that the precompile's processes compile: of 400
+/// pipelines a precompile had just made, 116 were compiled again by the next process to ask for them
+/// (138 s; the other 284 in about 2 ms each), and a run of the game compiled some 1,700 in the world
+/// right after a precompile (run d287, 2026-12-01). The library is ours: what is stored stays.
+pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
+    let mut places = HashMap::new();
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
+    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let mut entries = HashMap::new();
+    walk_pipelines(dir, |n, bytes| {
+        if wanted.contains(&n) {
+            entries.insert(n, bytes.to_vec());
+        }
+    });
+    let each = Mutex::new(each);
+    let tell = |n: usize, came: Option<(f64, bool)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads.max(1) {
+            s.spawn(|| {
+                let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+                let mut read = |hash: &[u8; 32]| {
+                    let &(_, at, len) = places.get(hash)?;
+                    let mut bytes = vec![0; len as usize];
+                    file.seek(SeekFrom::Start(at)).ok()?;
+                    file.read_exact(&mut bytes).ok()?;
+                    Some(bytes)
+                };
+                while let Some(&n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let Some(entry) = entries.get(&n) else { continue };
+                    tell(n, None);
+                    let began = std::time::Instant::now();
+                    let _ = super::library::take_last_kept();
+                    let made = parse(entry, &mut read)
+                        .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                        .is_some();
+                    let kept = made && super::library::take_last_kept();
+                    tell(n, Some((began.elapsed().as_secs_f64() * 1e3, kept)));
+                }
+            });
+        }
+    });
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
@@ -220,7 +385,9 @@ pub fn use_translations(dir: PathBuf) {
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
+    walk_shaders(dir, |stage, hash, at, len| {
+        let _ = places.insert(hash, (stage, at, len));
+    });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();

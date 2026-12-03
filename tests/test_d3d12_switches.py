@@ -2,7 +2,7 @@
 
     python -I tests/test_d3d12_switches.py
 
-Sources written by hand here; the last test runs on the repository's own. No build, no GPU, no game files.
+Sources written by hand here; CommandTest runs on the repository's own. No build, no GPU, no game files.
 """
 import contextlib
 import io
@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -149,6 +150,18 @@ class PageTest(unittest.TestCase):
         found = ds.collect({GPU + "a.rs": SOURCE})
         self.assertEqual(ds.difference(found, ds.page(found)), ([], []))
 
+    def test_an_added_name_changes_only_its_own_line(self):
+        # ORG-SWITCHES-NO-CONFLICT: no total, no count per section, so that two pull requests which each add a
+        # switch do not both rewrite the same line of the page.
+        base = {GPU + "a.rs": 'v("LEONIDA_ONE")\nv("LEONIDA_TWO")'}
+        more = dict(base, **{GPU + "b.rs": 'v("LEONIDA_ONE_AND_A_HALF")'})
+        before, after = ds.page(ds.collect(base)).splitlines(), ds.page(ds.collect(more)).splitlines()
+        self.assertEqual([line for line in before if line not in after], [])
+        added = [line for line in after if line not in before]
+        self.assertEqual(len(added), 1, added)
+        self.assertIn("LEONIDA_ONE_AND_A_HALF", added[0])
+        self.assertFalse([line for line in after if re.search(r"\b\d+ names\b", line)])
+
     def test_a_name_added_or_gone_is_told(self):
         text = ds.page(ds.collect({GPU + "a.rs": 'v("LEONIDA_GONE")\nv("LEONIDA_KEPT")'}))
         now = ds.collect({GPU + "a.rs": 'v("LEONIDA_KEPT")\nv("LEONIDA_NEW")'})
@@ -170,6 +183,48 @@ class CommandTest(unittest.TestCase):
             self.assertNotIn(b"\r", data)
             # A moved folder must not turn the list into an empty one.
             self.assertGreater(data.count(b"| `LEONIDA_"), 300)
+
+    def test_check_compares_the_rendered_catalog_with_the_page(self):
+        found = ds.collect({
+            GPU + "a.rs": '// LEONIDA_RUNTIME collects synthetic samples.\nv("LEONIDA_RUNTIME");',
+            "d3d12/crates/leonida-loader/src/b.rs": 'v("LEONIDA_OTHER");',
+        })
+        page = ds.page(found)
+        runtime_row = next(line for line in page.splitlines() if line.startswith("| `LEONIDA_RUNTIME`"))
+        other_row = next(line for line in page.splitlines() if line.startswith("| `LEONIDA_OTHER`"))
+        self.assertIn("collects synthetic samples", runtime_row)
+        swapped = page.replace(runtime_row, "<move>").replace(other_row, runtime_row).replace("<move>", other_row)
+        cases = {
+            "unchanged": (page, 0),
+            "Windows line endings": (page.replace("\n", "\r\n"), 0),
+            "wrong section": (swapped, 1),
+            "stale description": (page.replace("collects synthetic samples", "prints synthetic samples"), 1),
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ds, "gather", return_value=found):
+            catalog = os.path.join(tmp, "switches.md")
+            for label, (contents, expected) in cases.items():
+                with self.subTest(case=label):
+                    with open(catalog, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(contents)
+                    out = io.StringIO()
+                    with contextlib.redirect_stdout(out):
+                        self.assertEqual(ds.main(["--check", catalog]), expected)
+                    if expected:
+                        self.assertIn("Regenerate it with --out", out.getvalue())
+
+    def test_the_tracked_switches_page_matches_the_sources(self):
+        switches = os.path.join(ROOT, "d3d12", "docs", "switches.md")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = ds.main(["--root", ROOT, "--check", switches])
+        self.assertEqual(
+            code,
+            0,
+            "d3d12/docs/switches.md is out of date (regenerate with "
+            "`python -I tools/d3d12_switches.py --out d3d12/docs/switches.md`):\n"
+            + out.getvalue()
+            + err.getvalue(),
+        )
 
 
 if __name__ == "__main__":
