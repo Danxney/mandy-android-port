@@ -265,6 +265,33 @@ class Python(unittest.TestCase):
         self.assertEqual(r["rows"]["red_to_green"], ["tests/test_bar.py::test_bar.T.test_two"])
         self.assertEqual(code, 0)
 
+    def test_failed_python_subtests_count_against_their_parent_methods(self):
+        tests = self.TEST.split("    def test_two(self):", 1)[0] + '''
+    def test_subtest_assertion(self):
+        """The verbose runner prints this description on a separate line."""
+        for case in range(2):
+            with self.subTest("check the value", case=case):
+                self.assertEqual(bar.two(), 2)
+
+    def test_subtest_exception(self):
+        with self.subTest():
+            self.assertEqual(1 // (bar.two() - 1), 1)
+
+    def test_printed_failure_heading_is_not_a_subtest(self):
+        print("FAIL: test_printed_failure_heading_is_not_a_subtest "
+              "(test_bar.T.test_printed_failure_heading_is_not_a_subtest) (example=True)")
+'''
+        repo = Repo(self)
+        repo.commit("base", {"tools/bar.py": "def two():\n    return 1\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {"tools/bar.py": "def two():\n    return 2\n", "tests/test_bar.py": tests})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual(r["rows"]["red_to_green"], ["tests/test_bar.py::test_bar.T.test_subtest_assertion",
+                                                     "tests/test_bar.py::test_bar.T.test_subtest_exception"])
+        self.assertEqual(r["rows"]["pass_on_both"], 1)
+        self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [("tools/bar.py", "caught")])
+
     def test_a_test_of_a_new_tool_does_not_import_on_red(self):
         repo = Repo(self)
         repo.commit("base", {"README.md": "base\n"})

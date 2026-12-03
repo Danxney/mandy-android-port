@@ -470,8 +470,11 @@ def cargo_tests(tree: Path, crates: list[str], cargo: str, target: Path, timeout
     return result
 
 
-PY_TEST = re.compile(r"^(\w+) \(([\w.]+)\)(?:\n[^\n]*?)? \.\.\. (ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
+PY_TEST = re.compile(r"^(\w+) \(([\w.]+)\)(?:\r?\n[^\n]*?)? \.\.\. (ok|FAIL|ERROR|skipped|expected failure|unexpected success)",
                      re.M)
+# A failed subtest leaves its parent's verbose line unfinished. The failure summary names the parent
+# after unittest's separator, regardless of whether the test has a docstring.
+PY_SUBTEST_FAILURE = re.compile(r"^={70}\r?\n(?:FAIL|ERROR): (\w+) \(([\w.]+)\) (?:\[|\()", re.M)
 
 
 def drop_bytecode(tree: Path) -> None:
@@ -512,7 +515,10 @@ def python_tests(tree: Path, files: list[str], timeout: float | None) -> dict:
         if code is None:
             timed_out = "running"
         found = 0
-        for name, where, status in PY_TEST.findall(out):
+        subtest_failures = PY_SUBTEST_FAILURE.findall(out) if code not in (0, None) else []
+        # A complete verbose method result is authoritative if it was also named in the footer.
+        reports = [(name, where, "FAIL") for name, where in subtest_failures] + PY_TEST.findall(out)
+        for name, where, status in reports:
             if "_FailedTest" in where:
                 no_build.append(f"{f}: does not import")
                 continue
