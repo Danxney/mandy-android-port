@@ -21,6 +21,17 @@ if (-not $NoDlss -and (Test-Path (Join-Path $DlssSdk 'lib\Windows_x86_64\x64\nvs
 } else {
     Write-Host 'Building without DLSS (Get-NVIDIA-DLSS.cmd fetches its files; without them the picture is stretched to the screen)'
 }
+# Players hit "The term 'cargo' is not recognized" (issue 3117): Rust missing, or installed from a window opened before
+# rustup changed PATH. Take rustup's own folder when PATH does not have it yet, and say what to install otherwise.
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    if (Test-Path (Join-Path $cargoBin 'cargo.exe')) {
+        $env:PATH = "$cargoBin;$env:PATH"
+    } else {
+        Write-Host 'Rust is not installed: cargo was not found. Install it from https://rustup.rs with the default options, then start again (the README lists what else the build needs).'
+        exit 9009
+    }
+}
 Push-Location $root
 try { cargo build --locked --profile diag -p leonida --features $features } finally { Pop-Location }
 if ($LASTEXITCODE -eq 0) { Set-Content -Path (Join-Path $root 'target\diag\built-with.txt') -Value $features -Encoding ascii }
