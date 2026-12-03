@@ -24,6 +24,93 @@ its text is sharp at 125-200 %; sizes in pixels follow that scale. Nothing slow 
 it first draws (no picture is read at all; git and the card's name are read by workers), so it cannot open white.
 An error in a button's code is written into the output box instead of being lost.
 
+## Installed Mandy (Setup.exe) vs running from the repository
+
+`Mandy-Setup-<tag>.exe` (the release's one asset, LAUNCHER-EXE-PREBUILT with RELEASE-V1-CI-INSTALLER) installs this
+launcher frozen by PyInstaller in `%LOCALAPPDATA%\Programs\Mandy`, with "Mandy" shortcuts and Mandy's icon, then Rust
+and the C++ Build Tools. It installs no repository and no runtime:
+
+- **First start.** The launcher asks for the repository: a Mandy folder you have (it must hold
+  `scripts/play-d3d12.ps1` and `d3d12/scripts/play-nvidia.ps1`), or a download into `%LOCALAPPDATA%\Mandy\repo`
+  (git clone when Git is there, else the repository's zip, which Update Mandy later makes a git copy). It says what
+  it downloads and where before it does. The folder is kept as `repo_dir` in the settings file, and the launcher
+  starts again with it.
+- **The runtime is always built on this PC**, from the code the PC has, by the start scripts as from the
+  repository (`build-nvidia.ps1`, with DLSS on NVIDIA cards once NVIDIA's files are fetched). No release carries a
+  runtime: NVIDIA's DLSS library may not be passed on, and a runtime built here always matches its scripts. PLAY
+  first checks Rust and the C++ build tools (cargo on `PATH`, in `%CARGO_HOME%\bin` or in
+  `%USERPROFILE%\.cargo\bin`; the tools through `vswhere`, previews included). Git, Rust and the C++ Build Tools
+  are **required**:
+  - with them, PLAY starts as always, and the script builds or rebuilds the runtime by itself;
+  - with Rust or the Build Tools missing, PLAY and **Update Mandy** are locked: the launcher says why ("Mandy needs
+    Git, Rust and the C++ Build Tools to build and update. Install them to continue.") and offers the install
+    (winget: `Git.Git`, `Rustlang.Rustup` and `Microsoft.VisualStudio.2022.BuildTools` with the C++ workload). A
+    failed install keeps them locked until it succeeds; there is no "Not now" and no remembered refusal;
+  - with only Git missing and a runtime built earlier, the game still starts (it does not need Git), and Update
+    Mandy waits for Git.
+
+  **Tools > Install build tools** runs the same install at any time. After **Update Mandy** changed `d3d12/`, the
+  runtime is rebuilt when cargo is there; without it, the next PLAY offers the tools.
+- **Python for the repository's tools.** The installed app carries a Python: `Mandy.exe --run-python [-I] <script.py>
+  [args...]` runs a tool with it (`runpy`, as `__main__`, with its `sys.argv`). The mod manager uses it, so no
+  Python is needed on the PC (a winget install is offered only if even that is missing). The start scripts get it
+  as `LEONIDA_PYTHON`, a JSON list (the path of `Mandy.exe`, then `--run-python`), which `play-nvidia.ps1` uses
+  first for the button prompts' tool (`prompt_glyph_movies.py`), before `python` or `py`.
+- **Update Mandy** runs `Mandy.exe --update`, the same update as from the repository.
+- **Installed Mandy updates like the repository.** Once the repository is set, `Mandy.exe` is a thin bootstrapper:
+  it runs the repository's own `tools/leonida_launcher.py` with the Python it carries (`runpy`, as `__main__`, the
+  repository's `tools/` first on `sys.path`, the same arguments, `MANDY_HOST=frozen` in the environment). The
+  launcher's code, translations and helper modules therefore always come from the repository, so *Update Mandy*
+  updates them and the launcher restarts by itself, with no new Mandy Setup. The app's own copy only runs the first
+  start (before a repository is chosen), and takes over again if the repository's launcher cannot start; the output
+  then says so. A new Mandy Setup is needed only when the bootstrapper itself changes: the repository's launcher
+  declares `MIN_BOOTSTRAP`, and when it is above the installed app's `BOOTSTRAP_VERSION` the launcher says
+  "Mandy Setup <version> or newer is needed" with the update source's releases page.
+- **The game folder.** When the settings have none and the chosen repository has a `game_path.txt` (written by
+  `make_game.py`) naming a folder with the game's executable, the launcher starts from it.
+
+From the repository (`Launcher.bat`, `python -I tools/leonida_launcher.py`) everything is as before, with the same
+build tools check at PLAY.
+
+**What Mandy needs on the PC, checked at every start** (installed app and `Launcher.bat` alike, so players who never
+ran Mandy Setup, or who have an old zip copy, are covered). `tools/mandy_deps.py` holds the probes and the winget
+packages, and Mandy Setup uses the same module:
+
+| | Found when | winget |
+|---|---|---|
+| Git | on `PATH`, or in Git for Windows' folders (Program Files, `%LOCALAPPDATA%\Programs`) | `Git.Git` |
+| Rust | cargo on `PATH`, in `%CARGO_HOME%\bin` or in `%USERPROFILE%\.cargo\bin` | `Rustlang.Rustup` |
+| C++ Build Tools | `vswhere -products * -prerelease -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64` | `Microsoft.VisualStudio.2022.BuildTools` with the VCTools workload (administrator rights) |
+
+The probes run off the window's thread. When something is missing, the Play page shows **Missing: Git, Rust ...**
+and the reason, with one action, **Install** (winget, or the official installers without it, one after the other in
+the Output panel; then the launcher reads Windows' `PATH` again, so a new git or cargo is found without starting
+again, and probes once more). At the first start with something missing, the launcher offers the install by itself
+(one question before anything is downloaded or asks Windows for rights). The banner stays until the tools are
+there.
+
+**The installed app's first start** downloads Mandy's folder with Git; without Git, it installs Git first. Only when
+that install fails does it offer **Download a zip instead** (Update Mandy then still waits for Git).
+
+**The desktop shortcut** (from the repository only; Mandy Setup makes the installed app's). Once, when the desktop
+has no `Mandy.lnk`, the launcher asks **Add a Mandy shortcut to your desktop?** (Add, or No thanks: kept as
+`shortcut_offered`). The shortcut starts `Launcher.bat` in the repository, its console minimized, with Mandy's icon
+(`assets/mandy.ico`, else one made once from `assets/mandy.png` in the settings folder) and the AppUserModelID
+`ProjectLeonida.Mandy`, so it groups with the launcher's window. **Tools > Create desktop shortcut** makes it later.
+An existing `Mandy.lnk` is never changed.
+
+## Troubleshooting
+
+The same steps are on the launcher's **Help** page, each with its button where the launcher does it:
+
+1. Press **Update Mandy** in the launcher, then update your graphics card's driver.
+2. The first start is slow and stutters: tick **Precompile every pipeline** in Settings and let it finish once.
+3. NVIDIA: set **Shader Cache Size** to **Unlimited** in the NVIDIA Control Panel (Manage 3D settings).
+4. A card with 8 GB: use the **Series S** profile. Series X with ray tracing or frame generation fills 8 GB.
+5. Stutter or broken pictures after an update: **Clear shader cache** in Tools, then start once to rebuild it.
+6. A crash or "device removed": close overlays and recorders, lower the settings, try again.
+7. Still broken? **Copy info for a bug report** and paste it in the help channel.
+
 ## Languages
 
 English, French, Spanish, Portuguese and German. The launcher follows Windows' display language
@@ -214,7 +301,7 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   ([linux.md](linux.md#the-runtime-under-wine-or-proton)). A missing git, a failed check (with git's reason) or a
   branch that follows no upstream is shown in the Updates card and the rail instead of an update.
 - **A copy downloaded as a zip** has no `.git`. Its Updates card says so, with **Update Mandy**, which makes the
-  folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://github.com/ProjectLeonida/mandy.git`,
+  folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://git.leonida.now/leonida/mandy.git`,
   a fetch of `main`, a local `main` following it, and the index set to it with the files left as they are. Every
   tracked file that differs (the zip's older version or your own edit: they cannot be told apart) is then copied to
   `%LOCALAPPDATA%\Leonida\zip-copy-backup-<date>-<time>`, and `main`'s version is checked out over the tracked files.
@@ -236,7 +323,7 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   `Kits/FidelityFX/signedbin` on AMD's GitHub into `d3d12\amd-sdk\FidelityFX\bin`, the folder `play-nvidia.ps1` reads; each
   kept only with its pinned size and git blob hash and a valid signature of Advanced Micro Devices, otherwise nothing is
   kept), open the logs folder (`%LOCALAPPDATA%\Leonida\logs`) and the screenshots folder. The scripts are Windows only.
-- **The files the card needs, by itself** (Settings > Picture > *Download the files my card needs*, on by default): at
+- **The files the card needs, by itself** (always, no switch since #3348): at
   PLAY, before the game, `needed_files` names the fetches the card the game runs on lacks (`card_facts`, the chosen
   *Graphics card* or every card): NVIDIA's DLSS and Streamline files on an NVIDIA RTX card, and AMD's FidelityFX DLLs on
   a card DLSS frame generation does not run on (not an RTX 40 or 50 by `play-nvidia.ps1`'s own test of the card's name).
@@ -245,6 +332,20 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   again; with the setting off, or no card read, or off Windows, nothing at all. Stop during a fetch ends the game's
   start too. Under Frame generation, FSR 3 chosen without AMD's files gives a note: PLAY downloads them first, or, with
   the setting off, where Tools fetches them.
+- **Mandy repository (update source)** (Settings > Game folders): where *Update Mandy* and the update check go, and
+  its branch. Empty, or the default `https://git.leonida.now/leonida/mandy` on `main`, changes nothing. A clone still following the
+  project's earlier GitHub homes (taken down) is moved to the default by itself at the next check or *Update Mandy*
+  ("Update source moved to git.leonida.now"); an address of your own is never touched. Another
+  address (GitHub, GitLab, Codeberg, Gitea, Forgejo or any git server; never a user name or password in it) is set on
+  the clone's `origin` at *Save*, and only `origin`; another branch is checked out at the next *Update Mandy*
+  (`git fetch`, then `checkout` tracking `origin/<branch>` or `pull --ff-only`), never over local changes. Without
+  Git, the first download takes the host's zip (GitHub, GitLab, Gitea / Forgejo / Codeberg); other hosts need Git.
+  An overloaded or briefly unreachable server (HTTP 429/5xx, a timeout, a cut connection) is told as *The update
+  server is busy*, never as unavailable: the check runs again at the next start or on *Check now*.
+  *Reset to default* brings both back. *About* shows the update source.
+- **The launcher restarts after an update that changes it**: when *Update Mandy* changes one of the launcher's own
+  files, the launcher starts again once the update is over (never under a running game), from the repository and
+  in the installed Mandy app alike (it runs the repository's launcher, see above).
 - **About**: what the port is, that it runs your own copy, the credits (see `d3d12/README.md`) and the licence.
 
 ## The launcher and the F1 menu: which one wins
@@ -320,8 +421,6 @@ tools print the command they would run. `Launcher.bat` still opens the Tkinter w
   header for `/api`, a cookie for pictures and the event stream). Mods, saves and captures are named by folder, name
   or index, never by path.
 - The picture behind PLAY: the one chosen in Settings, else the newest `background.webp`, `.png` or `.jpg` in the
-  launcher's settings folder (`%APPDATA%\Leonida`), else the newest capture, else art the page draws. When there is
-  none, the server fetches the game's key art from rockstargames.com once and keeps it there as `background.jpg` (or
-  `.webp`, by what comes back); `--no-art` leaves it. The request names a plain browser and nothing about you or the
-  project. The picture is never part of the repository. That download is the launcher's only internet access.
+  launcher's settings folder (`%APPDATA%\Leonida`), else the newest capture, else art the page draws. Nothing is
+  downloaded for it, and no third-party art is used. The picture is never part of the repository.
 - `python -I tests/test_launcher_serve.py` covers the above without a browser or the internet.
