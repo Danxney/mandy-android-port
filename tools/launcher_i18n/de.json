@@ -482,5 +482,8 @@
   "Mandy's folder is downloaded as a zip from {url} into {folder}. Update Mandy needs Git: the launcher asks for it again at start.\n\nContinue?": "Mandys Ordner wird als Zip von {url} nach {folder} heruntergeladen. Mandy aktualisieren braucht Git: Der Launcher fragt beim Start erneut danach.\n\nFortfahren?",
   "Mandy's folder is downloaded with Git from {url} into {folder}.\n\nContinue?": "Mandys Ordner wird mit Git von {url} nach {folder} heruntergeladen.\n\nFortfahren?",
   "Mandy's folder is downloaded with Git from {url} into {folder}. Git is not installed: it is installed first (Windows may ask for permission).\n\nContinue?": "Mandys Ordner wird mit Git von {url} nach {folder} heruntergeladen. Git ist nicht installiert: Es wird zuerst installiert (Windows fragt eventuell nach Erlaubnis).\n\nFortfahren?",
-  "Try again, or download a zip instead.": "Versuche es erneut oder lade stattdessen ein Zip herunter."
+  "Try again, or download a zip instead.": "Versuche es erneut oder lade stattdessen ein Zip herunter.",
+  "Yes": "Ja",
+  "No": "Nein",
+  "OK": "OK"
 }
