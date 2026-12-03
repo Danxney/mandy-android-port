@@ -1733,11 +1733,18 @@ mod tests {
             in_cleanup: std::sync::mpsc::Sender<()>,
             waiter_done: std::sync::mpsc::Receiver<()>,
             cleanup_finished: AtomicBool,
+            call_present_during_cleanup: AtomicBool,
         }
         extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
             if op == OP_CLEANUP {
                 // SAFETY: `context` points to `Sync` for the duration of this test.
-                let sync = unsafe { &*(*data).context.cast::<Sync>() };
+                let (block, sync) = unsafe { ((*data).block, &*(*data).context.cast::<Sync>()) };
+                // While status is still `E_PENDING`, the call must stay registered in
+                // `CALLS` so any waiter blocks on `done` instead of reading `E_PENDING`.
+                if status(block) == E_PENDING {
+                    sync.call_present_during_cleanup
+                        .store(call(block).is_some(), Ordering::Release);
+                }
                 let _ = sync.in_cleanup.send(());
                 // Give a concurrent waiter time to call `XAsyncGetStatus(..., true)`.
                 // If `CALLS` was already cleared before publishing status, the waiter
@@ -1754,6 +1761,7 @@ mod tests {
                 in_cleanup: tx_in,
                 waiter_done: rx_done,
                 cleanup_finished: AtomicBool::new(false),
+                call_present_during_cleanup: AtomicBool::new(false),
             };
             let mut block = AsyncBlock {
                 queue: std::ptr::null(),
@@ -1787,6 +1795,14 @@ mod tests {
             });
             XAsyncComplete(block_ptr, result, 0);
             let (observed, cleaned) = waiter.join().expect("waiter finished");
+            assert!(
+                sync.call_present_during_cleanup.load(Ordering::Acquire),
+                "call must stay in CALLS while status is still E_PENDING"
+            );
+            assert!(
+                call(block_ptr).is_none(),
+                "call must be removed from CALLS after completion"
+            );
             assert!(
                 cleaned,
                 "OP_CLEANUP must finish before XAsyncGetStatus(wait=true) returns"
