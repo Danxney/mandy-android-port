@@ -938,6 +938,38 @@ class CliTests(unittest.TestCase):
             with open(out2, encoding="utf-8") as fh:
                 self.assertEqual(json.load(fh)["totals"]["pages"], 3)
 
+    def test_invalid_archive_header_is_refused_before_writing_a_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "invalid.rpf")
+            report = os.path.join(tmp, "report.json")
+            for header, reason in (
+                (b"", "not an RPF9 archive"),
+                (b"9FPR", "not an RPF9 archive"),
+                (b"nope" + struct.pack("<I", 8), "not an RPF9 archive"),
+                (b"9FPR" + struct.pack("<I", 7), "data start is outside the archive"),
+                (b"RPF9" + struct.pack("<I", 9), "data start is outside the archive"),
+            ):
+                with self.subTest(header=header):
+                    with open(source, "wb") as fh:
+                        fh.write(header)
+                    result = self.run_tool(source, "--json", report, "--quiet")
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(source, result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertFalse(os.path.exists(report))
+
+    def test_header_only_archive_can_have_zero_pages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "empty.rpf")
+            report = os.path.join(tmp, "report.json")
+            with open(source, "wb") as fh:
+                fh.write(b"RPF9" + struct.pack("<I", 8))
+            result = self.run_tool(source, "--json", report, "--quiet")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(report, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["totals"]["pages"], 0)
+
     def test_page_report_write_failure_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = os.path.join(tmp, "page.bin")
@@ -1037,6 +1069,49 @@ class CliTests(unittest.TestCase):
             self.assertIn("would overwrite the input", r.stderr)
             self.assertNotIn("Traceback", r.stderr)
             self.assertFalse(os.path.exists(manifest))
+
+    def test_json_cannot_create_the_manifest_under_another_case(self):
+        # normcase keeps case on macOS, so carve/index.json and CARVE/index.json used to pass as two paths.
+        with tempfile.TemporaryDirectory() as tmp:
+            carve = os.path.join(tmp, "carve")
+            os.mkdir(carve)
+            with open(os.path.join(carve, "0000.bin"), "wb") as fh:
+                fh.write(page(block(4)))
+            probe = os.path.join(carve, "Probe.tmp")
+            with open(probe, "wb"):
+                pass
+            insensitive = os.path.exists(os.path.join(carve, "probe.tmp"))
+            os.remove(probe)
+            if not insensitive:
+                self.skipTest("volume keeps case")
+            other = os.path.join(tmp, "CARVE", "index.json")
+            r = self.run_tool(carve, "--json", other, "--quiet")
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("would overwrite the input", r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(carve, "index.json")))
+
+    def test_json_cannot_replace_a_page_under_another_case_of_the_folder(self):
+        # normcase(abspath()) keeps case on macOS, so CARVE/0000.bin was not inside carve.
+        with tempfile.TemporaryDirectory() as tmp:
+            carve = os.path.join(tmp, "carve")
+            os.mkdir(carve)
+            bin_path = os.path.join(carve, "0000.bin")
+            data = page(block(4))
+            with open(bin_path, "wb") as fh:
+                fh.write(data)
+            probe = os.path.join(carve, "Probe.tmp")
+            with open(probe, "wb"):
+                pass
+            insensitive = os.path.exists(os.path.join(carve, "probe.tmp"))
+            os.remove(probe)
+            if not insensitive:
+                self.skipTest("volume keeps case")
+            other = os.path.join(tmp, "CARVE", "0000.bin")
+            r = self.run_tool(carve, "--json", other, "--quiet")
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("would overwrite the input", r.stderr)
+            with open(bin_path, "rb") as fh:
+                self.assertEqual(fh.read(), data)
 
     def test_json_over_carve_dir_manifest_or_payload_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

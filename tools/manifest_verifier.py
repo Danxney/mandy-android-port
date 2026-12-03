@@ -25,15 +25,20 @@ import os
 import re
 import stat
 import sys
+import tempfile
 import time
+import unicodedata
 from typing import Callable, Optional, TextIO
 
+# -I keeps the script directory off sys.path, so add it explicitly before importing the sibling module.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from report_paths import same_report_path  # noqa: E402
+from file_mode import published_mode  # noqa: E402
+from report_paths import case_insensitive_volume, path_key, same_report_path  # noqa: E402
 
 CHUNK = 8 * 1024 * 1024
 DEFAULT_MANIFEST = os.path.join(os.path.dirname(__file__), "..", "reports", "manifest.json")
 CACHE_VERSION = 1
+SHA256_HEX = re.compile(r"[0-9a-fA-F]{64}")
 # don't cache files written this recently, a write in the same timestamp tick wouldn't change the stamp
 # (FAT and some network shares only keep 2s times)
 RACY_WINDOW_NS = 3_000_000_000
@@ -149,17 +154,77 @@ def save_cache(path: str, entries: dict[str, dict]) -> None:
     directory = os.path.dirname(os.path.abspath(path))
     if directory:
         os.makedirs(directory, exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = None
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=directory,
+            prefix=".verify-cache-", suffix=".tmp", delete=False,
+        ) as f:
+            tmp = f.name
             json.dump({"version": CACHE_VERSION, "files": dict(sorted(entries.items()))}, f, indent=1)
+        os.chmod(tmp, published_mode(path))
         os.replace(tmp, path)
     except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if tmp is not None:
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
+
+
+def _stable_stamp(path: str, before: list[int]) -> Optional[list[int]]:
+    """The stamp to cache for a file that just hashed OK, or None. only save it if the stamp didn't move while
+    hashing and it wasn't written super recently, otherwise a sneaky write could hide behind the cache"""
+    try:
+        after = _cache_stamp(path, os.stat(path))
+    except OSError:
+        return None
+    return after if after == before and time.time_ns() - after[1] > RACY_WINDOW_NS else None
+
+
+def check_files(files: list[tuple[str, int, str]], cache_path: Optional[str] = None) -> None:
+    """Checks each (path, size, sha256): the size first, then the streamed SHA-256. the first file that differs
+    raises ManifestError, one line with the file and expected vs actual. cache_path works like --cache: a file whose
+    size, times and id match an entry that passed isn't read again, and a cache that can't be written is skipped."""
+    cache = load_cache(cache_path) if cache_path is not None else {}
+    passed = 0
+    try:
+        for path, size, expected in files:
+            expected = expected.lower()
+            try:
+                st = os.stat(path)
+            except OSError as err:
+                raise ManifestError(f"{path}: cannot read it ({err.strerror or err})") from None
+            if st.st_size != size:
+                raise ManifestError(f"{path}: size is {st.st_size} bytes, expected {size}")
+            if cache_path is not None:
+                stamp = _cache_stamp(path, st)
+                key = _cache_key(path)
+                hit = cache.get(key)
+                if hit is not None and hit["stamp"] == stamp and hit["sha256"] == expected:
+                    continue
+            try:
+                actual = sha256_file(path, expected_size=size)
+            except OSError as err:
+                raise ManifestError(f"{path}: cannot hash it ({err})") from None
+            if actual != expected:
+                raise ManifestError(f"{path}: SHA-256 is {actual}, expected {expected}")
+            if cache_path is not None:
+                after = _stable_stamp(path, stamp)
+                if after is not None:
+                    cache[key] = {"stamp": after, "sha256": expected}
+                    passed += 1
+    finally:
+        if passed:
+            try:
+                save_cache(cache_path, cache)
+            except OSError:
+                pass
 
 
 def walk(target_dir: str, *, exclude: str | tuple[str, ...] | None = None):
@@ -167,20 +232,26 @@ def walk(target_dir: str, *, exclude: str | tuple[str, ...] | None = None):
     def scan_failed(error: OSError) -> None:
         raise error
 
+    def name_key(name: str, folding: bool) -> str:
+        name = os.path.normcase(name)
+        return unicodedata.normalize("NFD", name.casefold()) if folding else name
+
     excluded: dict[str, set[str]] = {}
     for path in (exclude,) if isinstance(exclude, str) else exclude or ():
         if path is None:
             continue
         directory, name = os.path.split(os.path.abspath(path))
-        excluded.setdefault(os.path.normcase(os.path.realpath(directory)), set()).add(os.path.normcase(name))
+        key = path_key(directory)
+        excluded.setdefault(key, set()).add(name_key(name, case_insensitive_volume(directory)))
 
     # os.walk otherwise treats missing or unreadable directories as empty.
     for root, _, files in os.walk(target_dir, onerror=scan_failed):
-        dir_exclusions = excluded.get(os.path.normcase(os.path.realpath(root)))
+        dir_exclusions = excluded.get(path_key(root))
+        folding = case_insensitive_volume(root) if dir_exclusions else False
         for name in sorted(files):
-            if dir_exclusions and os.path.normcase(name) in dir_exclusions:
-                continue
             abs_p = os.path.join(root, name)
+            if dir_exclusions and name_key(name, folding) in dir_exclusions:
+                continue
             rel_p = os.path.relpath(abs_p, target_dir).replace(os.sep, "/")
             yield rel_p, abs_p
 
@@ -194,6 +265,8 @@ def load_manifest(path: str) -> dict[str, dict]:
       {<rel_path>: {"size": <int>, "sha256": <str>}, ...}
     In a flat manifest, `created`, `title`, `version` and `note` are metadata unless
     their value is an explicit file object with a `sha256` field.
+    A flat entry named `files` needs a digest string or an object with an integer
+    `size` and a `sha256` string to distinguish it from the wrapper.
 
     Rejects repeated JSON keys and normalizes relative paths to forward
     slashes and hashes to lowercase hex.
@@ -226,9 +299,18 @@ def load_manifest(path: str) -> dict[str, dict]:
     if not isinstance(doc, dict):
         raise ManifestError(f"{path}: root must be a JSON object")
 
-    nested = "files" in doc
+    files_value = doc.get("files")
+    # A wrapped manifest can itself list files named `sha256` or `size`.
+    flat_files_entry = (
+        isinstance(files_value, str) and SHA256_HEX.fullmatch(files_value) is not None
+    ) or (
+        isinstance(files_value, dict)
+        and type(files_value.get("size")) is int
+        and isinstance(files_value.get("sha256"), str)
+    )
+    nested = "files" in doc and not flat_files_entry
     if nested:
-        raw_files = doc["files"]
+        raw_files = files_value
         if not isinstance(raw_files, dict):
             raise ManifestError(f"{path}: 'files' must be a JSON object")
     else:
@@ -253,7 +335,7 @@ def load_manifest(path: str) -> dict[str, dict]:
             size, digest = None, info
         else:
             raise ManifestError(f"{path}: entry {rel!r} must be an object or digest string")
-        if re.fullmatch(r"[0-9a-fA-F]{64}", digest) is None:
+        if SHA256_HEX.fullmatch(digest) is None:
             raise ManifestError(f"{path}: entry {rel!r} needs a SHA-256 digest of 64 hexadecimal characters")
         entries[rel] = {"size": size, "sha256": digest.lower()}
     return entries
@@ -410,13 +492,8 @@ def verify_manifest(
         except OSError as err:
             return rel, size, "UNREADABLE", str(err)
         if cache_path is not None:
-            # only save it if the stamp didn't move while hashing and it wasn't written super recently,
-            # otherwise a sneaky write could hide behind the cache
-            try:
-                after = _cache_stamp(abs_p, os.stat(abs_p))
-            except OSError:
-                after = None
-            if after == stamps[rel] and time.time_ns() - after[1] > RACY_WINDOW_NS:
+            after = _stable_stamp(abs_p, stamps[rel])
+            if after is not None:
                 kept[_cache_key(abs_p)] = {"stamp": after, "sha256": expected_hash}
         return rel, size, "OK", None
 

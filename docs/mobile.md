@@ -26,13 +26,21 @@ of the x86-64 → arm64 groundwork.
 
 | Piece | Where | State |
 |---|---|---|
-| x86-64 decoder | `tools/x64_recomp.py` `disasm`/`decode_one` | prefixes/REX, ModRM+SIB, RIP-relative and moffs addressing, hi8 regs (`ah`/`ch`/`dh`/`bh`), `Iv`/`Iz`/`J` immediates incl. imm64, groups 1–5/8/15/1A/11, VEX stubs |
+| x86-64 decoder | `tools/x64_recomp.py` `disasm`/`decode_one` | prefixes/REX, ModRM+SIB, RIP-relative and moffs addressing, hi8 regs (`ah`/`ch`/`dh`/`bh`), `Iv`/`Iz`/`J` immediates incl. imm64, groups 1–8/11/15/1A, VEX stubs |
 | arm64 assembler | `tools/x64_recomp.py` `Asm` | integer/logical/bitfield/shift/multiply/load-store/branch/system encoders, label fixups, `li()` with `pad4` for self-referential constant materialization |
 | Translator | `tools/x64_recomp.py` `FunctionTranslator` | linear-sweep over decoded insns; lazy flag analysis picks arm-NZCV when one producer covers a consumer, else materializes canonical x86 EFLAGS in the ctx block; a shift or rotate by `cl` may leave the flags alone (x86 changes none for a count of 0), so a consumer behind one reads the ctx word and the writer before it stores its word too; unsupported insns emit `brk` and land in `stats["unhandled"]` |
 | Dispatch runtime | `tools/x64_recomp.py` `emit_rt` | `rt_dispatch` (guest pc → host pc through a generated table), `rt_mkflags` (NZCV+operands → canonical x86 EFLAGS; preserves NZCV), `rt_print` (semihosting result output) |
 | Verification | `tools/x64_recomp.py` `build_test_kernel`/`run_kernel` | flat kernel image → `qemu-system-aarch64 -M virt -cpu cortex-a53 -kernel -semihosting`; guest `ret` off the sentinel stack exits and prints `R=xxxxxxxx` (guest edi) |
 | PE census | `tools/recomp_census.py` | walks every `.pdata` function, decodes + translates it, reports coverage %, hazard mnemonics, indirect control flow, unwind-info flags |
-| Tests | `tests/test_x64_recomp.py`, `tests/test_recomp_census.py` | hand-built byte fixtures only; exec tests skip when qemu is absent |
+| Tests | `tests/test_x64_recomp.py`, `tests/test_recomp_census.py` | hand-built byte fixtures only; exec tests skip when qemu is absent (`QEMU_AARCH64` names the binary, else `qemu-system-aarch64` on `PATH`) |
+
+The `E4 ib`, `E5 ib`, `E6 ib` and `E7 ib` entries of the primary table (the immediate-port forms
+of `in` and `out`) declared their operands as `sys`, so no immediate byte was consumed and each
+decoded as one byte. A per-instruction differential against `objdump -d` over the retail image's
+`.text` (26,674,180 instructions) finds the form used twice, each one byte short of objdump's two.
+The fix drops both length mismatches (52,638 to 52,636 over `.text`) and adds none; the `EC`-`EF`
+DX-port forms take no immediate and stay one byte. Confirmed with the REA `gnu.objdump`
+section-header evidence `ev_e29cbdffd0dc7c46889b2a1f955011ce9f2795017233c97107ded73f9186dd90`.
 
 ### Translator contract (as implemented)
 
@@ -50,6 +58,18 @@ of the x86-64 → arm64 groundwork.
 
 ## Status and honest limits
 
+- The `0F` SIMD opcode list is generated from opcode ranges, and the ranges skipped eight ModRM
+  forms: `7C`/`7D` (HADDPD/HSUBPD and their `F2` forms), `D0` (ADDSUBPD/PS), `D7` (PMOVMSKB), `E6`
+  (CVTDQ2PD/CVTTPD2DQ/CVTPD2DQ), `E7` (MOVNTDQ), `F0` (LDDQU), `F7` (MASKMOVDQU). Each decoded as
+  the unknown `op0f_XX` of its opcode bytes, so the byte after them was read as the next
+  instruction. Two measurements on the retail image. Walking every `.pdata` function (299,257) with
+  the unfixed decoder, 6 of them stop on one of these opcodes; with the fix they decode 852
+  instructions further and 3 reach the end of the function with no unknown left. A per-instruction
+  differential against objdump over `.text` (objdump's walk and the decoder's walk, lengths
+  compared, 26,674,180 instructions) drops 6 mismatches, 4 `F3 0F E6` and 2 `66 REX.W 0F D7`, and
+  adds none. Confirmed with the REA `gnu.objdump` section-header evidence
+  `ev_e29cbdffd0dc7c46889b2a1f955011ce9f2795017233c97107ded73f9186dd90`, which gives the `.text`
+  and `.pdata` extents both walks read.
 - Hand-written fixtures run end-to-end under qemu: arithmetic, loops, taken/not-taken signed and
   unsigned branches, `setcc`/`cmov`, `adc`/`sbb` carry chains, shifts with CF, `movsx`, high-byte
   regs, `call`/`ret`/`leave`/`pushf`/`popf`, `rep movsb`, `repne scasb`, moffs/LEA memory
@@ -58,10 +78,21 @@ of the x86-64 → arm64 groundwork.
   beyond decode, x87, `rcl`/`rcr`, `std` (DF=1), system/privileged insns, `int`/`syscall`, far
   transfers. Real binaries are x87/SIMD-heavy, so coverage on the engine image will be far below
   the fixture suite until those lands — `recomp_census.py` is the tool that will measure it.
+- Instruction lengths are checked against the retail image: the same walk `objdump -d` makes is
+  run over every `.text` byte alongside the decoder's walk and the two lengths are compared
+  (26,674,180 instructions in the image). That differential found `0F 01 /r` missing from the
+  `0F` table. The group has a ModRM byte in every form, so the walk stopped after the two opcode
+  bytes and took the byte after them for the next instruction. All 16 sites the image uses (10
+  `clzero`, 2 `xgetbv`, 2 `monitorx`, 2 `mwaitx`) decoded one byte short and desynchronized the
+  rest of their function; with the group back, 9 `.pdata` functions decode 638 instructions
+  further and 7 of them have no unknown instruction left. Confirmed by that differential and by
+  the REA `gnu.objdump` section-header evidence
+  `ev_e29cbdffd0dc7c46889b2a1f955011ce9f2795017233c97107ded73f9186dd90`, which gives the `.text`
+  and `.pdata` extents the walk reads.
 - The engine image itself is still not in the repository (the exe obtained so far is a packaging
-  probe — `docs/boot.md`), so nothing here has run against real code. First real milestone is the
-  census over a genuine PE, then a same-behaviour run of a real function under qemu against a
-  native x86-64 run.
+  probe — `docs/boot.md`), so the port has not executed real code yet: the length differential
+  above is static analysis. First real milestone is the census over a genuine PE, then a
+  same-behaviour run of a real function under qemu against a native x86-64 run.
 
 ## Next steps
 

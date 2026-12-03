@@ -35,10 +35,11 @@ At start the runtime prints what it loaded, for example:
 install, list, check, enable, disable, pack and remove mods. A package is a normal ZIP file (the `.leonidamod`
 extension is only a name) with `mod.json` at its top level or inside one top-level folder. The installer refuses
 paths that climb out of the package, links and manifests the runtime would reject; it never goes online and never
-copies game data.
+copies game data. `list` and `check` read each `mod.json` by the runtime's rules, the `camera` section and a
+byte-order mark included, and show the camera a mod sets next to its swaps.
 
 On Windows, double-click **`Mods.bat`** for the Tkinter window (on Linux and macOS, run **`./Mods.sh`**; it needs
-Tkinter, `python3-tk` on Debian and Ubuntu): choose the port folder, install a ZIP or folder,
+Tkinter, `python3-tk` on Debian and Ubuntu, `brew install python-tk@3.N` for Homebrew's Python 3.N): choose the port folder, install a ZIP or folder,
 toggle a mod, create a swap, pack or remove one, and launch `gta6rt` normally or as a dry run. The GUI uses the same
 standard-library code as the CLI below.
 
@@ -54,7 +55,9 @@ python -I tools/leonida_mods.py --port "D:\Games\Leonida" disable mandy_prison_i
 python -I tools/leonida_mods.py --dir "D:\Games\Leonida\mods" check
 ```
 
-`pack` writes an installed folder back to a ZIP for sharing; `uninstall` removes it. `run` is a convenience
+`pack` writes an installed folder back to a ZIP for sharing; `uninstall` removes it. A package carries any file name
+that Windows and Linux both keep as written, whatever its length or the spaces inside it; `pack` stops at one that
+is not (a device name such as `con.txt`, a trailing dot, a `:`), since `install` would refuse it. `run` is a convenience
 launcher for the same options `gta6rt` already takes:
 
 ```powershell
@@ -62,7 +65,11 @@ python -I tools/leonida_mods.py --port "D:\Games\Leonida" run --archetype-lookup
 ```
 
 Without the measured `--archetype-lookup` RVA the runtime still loads and reports the manifests but the swaps are
-not applied, as above. The game executable itself is still needed; the manager does not supply it.
+not applied, as above. The game executable itself is still needed; the manager does not supply it. Before starting
+`gta6rt`, `run` (and the window's launch buttons) check the package DLLs and the executable against the version
+manifest in `game/`, size first, then SHA-256, and refuse a file that differs; mods never change either. Files that
+passed are remembered in `verified_files.json` in the port folder. An executable named with `--image` is taken as a
+stand-in and not checked; the DLLs still are.
 
 The repository's `mods/` folder has four manifest-only examples. `mandy_prison_intro` is enabled; the other three
 are installed disabled so a copied folder cannot surprise anyone or silently fight it:

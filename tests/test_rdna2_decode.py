@@ -40,6 +40,7 @@ import rdna2_decode  # noqa: E402
 import rdna2spirv  # noqa: E402
 import shader_disasm  # noqa: E402
 import shader_ir  # noqa: E402
+import spirv_asm  # noqa: E402
 import spirv_mini_interp as si  # noqa: E402
 
 
@@ -144,6 +145,16 @@ class Rdna2DecodeUnitTests(unittest.TestCase):
                 warnings.simplefilter("ignore", ResourceWarning)
                 with self.assertRaises(rdna2spirv.Unsupported):
                     rdna2spirv.translate(src)
+
+    def test_vop3_0x16b_v_mul_lo_i32(self):
+        # VOP3 opcode 0x16b, vdst=v1, src0=v2 (0x102), src1=v3 (0x103): (0xD4000000 | (0x16b<<16) | 1), ((0x103<<9) | 0x102)
+        code = words(0xD56B0001, 0x00020702)
+        info = rdna2_decode.decode_bytes(code)
+        self.assertEqual(info["invalid"], 0)
+        self.assertEqual(info["insns"][0]["op"], "v_mul_lo_i32")
+        asm, invalid, _ = shader_disasm.disasm(code, "gfx1013", backend="python")
+        self.assertEqual(invalid, 0)
+        self.assertIn("v_mul_lo_i32 v1, v2, v3", asm)
 
     def test_sopp_endpgm_branch_and_waitcnt(self):
         # s_waitcnt vmcnt(0) lgkmcnt(0) = 0xBF8C0070; s_cbranch_scc1 -4 = 0xBF85FFFC;
@@ -338,6 +349,47 @@ class Rdna2DecodeUnitTests(unittest.TestCase):
         self.assertEqual(info["insns"][3]["args"][2], {"k": "attr", "a": 1, "c": 1})
         self.assertEqual(info["insns"][4]["args"][2]["t"], "off")
         self.assertEqual(info["insns"][4]["mods"], ["offset:-4"])
+
+    def test_ds_condxchg32_single_offset_and_swizzle_modes_match_llvm(self):
+        # ds_condxchg32_rtn_b64 uses a single 16-bit offset (not offset0/offset1); "2_" substring in "32_" must not
+        # classify it as a 2-address DS instruction (LLVM gfx10_ds.txt).
+        cases = [
+            (bytes([0x04, 0x00, 0xF8, 0xD9, 0x01, 0x02, 0x00, 0x05]),
+             "ds_condxchg32_rtn_b64", ["offset:4"]),
+            (bytes([0xFF, 0xFF, 0xF8, 0xD9, 0x01, 0x02, 0x00, 0x05]),
+             "ds_condxchg32_rtn_b64", ["offset:65535"]),
+            (bytes([0xFF, 0xFF, 0xFA, 0xD9, 0x01, 0x02, 0x00, 0x05]),
+             "ds_condxchg32_rtn_b64", ["offset:65535", "gds"]),
+            # Control: true 2-address DS instruction keeps offset0 / offset1.
+            (bytes([0x04, 0x08, 0xDC, 0xD8, 0x01, 0x00, 0x00, 0x05]),
+             "ds_read2_b32", ["offset0:4", "offset1:8"]),
+            # ds_swizzle_b32: LLVM AMDGPUInstPrinter::printSwizzle omits offset when 0, prints ROTATE for
+            # 0xC000..0xDFFF, and prints FFT for 0xE000..0xFFFF.
+            (bytes([0x00, 0x00, 0xD4, 0xD8, 0x01, 0x00, 0x00, 0x05]),
+             "ds_swizzle_b32", []),
+            (bytes([0x00, 0xC0, 0xD4, 0xD8, 0x01, 0x00, 0x00, 0x05]),
+             "ds_swizzle_b32", ["offset:swizzle(ROTATE,0,0)"]),
+            (bytes([0x20, 0xC4, 0xD4, 0xD8, 0x01, 0x00, 0x00, 0x05]),
+             "ds_swizzle_b32", ["offset:swizzle(ROTATE,1,1)"]),
+            (bytes([0xE0, 0xC7, 0xD4, 0xD8, 0x01, 0x00, 0x00, 0x05]),
+             "ds_swizzle_b32", ["offset:swizzle(ROTATE,1,31)"]),
+            (bytes([0x00, 0xE0, 0xD4, 0xD8, 0x01, 0x00, 0x00, 0x05]),
+             "ds_swizzle_b32", ["offset:swizzle(FFT,0)"]),
+            (bytes([0x10, 0xE0, 0xD4, 0xD8, 0x01, 0x00, 0x00, 0x05]),
+             "ds_swizzle_b32", ["offset:swizzle(FFT,16)"]),
+            (bytes([0xFF, 0xFF, 0xD6, 0xD8, 0x01, 0x00, 0x00, 0x05]),
+             "ds_swizzle_b32", ["offset:swizzle(FFT,31)", "gds"]),
+        ]
+        for raw, expected_op, expected_mods in cases:
+            with self.subTest(op=expected_op, mods=expected_mods):
+                info = rdna2_decode.decode_bytes(raw)
+                self.assertEqual(info["invalid"], 0)
+                ins = info["insns"][0]
+                self.assertEqual(ins["op"], expected_op)
+                self.assertEqual(ins["mods"], expected_mods)
+                reparsed = shader_ir.parse_line(rdna2_decode.format_insn(ins))
+                self.assertEqual(reparsed["op"], expected_op)
+                self.assertEqual(reparsed["mods"], expected_mods)
 
     def test_sdwa_inline_sources(self):
         values = list(range(65)) + list(range(-1, -17, -1))
@@ -670,6 +722,283 @@ class Rdna2DecodeUnitTests(unittest.TestCase):
         self.assertEqual(rdna2_decode._mimg_addr_count("image_get_lod", 1, True), 1)          # 2D a16
         self.assertEqual(rdna2_decode._mimg_addr_count("image_get_lod", 2, True), 2)          # 3D a16
         self.assertEqual(rdna2_decode._mimg_data_count("image_atomic_fcmpswap", 1, False, True), 3)
+
+    def test_vop16_int_inline_constants_match_llvm_and_translate(self):
+        # Codes 240..248 on scalar 16-bit integer operands carry binary16 bit patterns
+        # (AMD RDNA2 ISA + LLVM AMDGPUDisassembler::getInlineImmValF16 / printImmediateInt16).
+        expected_hex16 = {
+            240: 0x3800, 241: 0xB800, 242: 0x3C00, 243: 0xBC00,
+            244: 0x4000, 245: 0xC000, 246: 0x4400, 247: 0xC400, 248: 0x3118,
+        }
+        # 1. All 9 inline codes on VOP1 (v_cvt_f16_i16_e32 / v_cvt_f16_u16_e32)
+        for opc, name in ((0x50, "v_cvt_f16_u16_e32"), (0x51, "v_cvt_f16_i16_e32")):
+            for code_id, val16 in expected_hex16.items():
+                with self.subTest(op=name, code=code_id):
+                    raw = words((0x3F << 25) | (5 << 17) | (opc << 9) | code_id)
+                    (ins,) = rdna2_decode.decode_bytes(raw)["insns"]
+                    self.assertEqual(ins["op"], name)
+                    self.assertEqual(ins["args"][1], {"k": "imm", "v": val16})
+                    line = rdna2_decode.format_insn(ins).split(";", 1)[0].strip()
+                    self.assertEqual(line, f"{name} v5, 0x{val16:x}")
+                    self.assertEqual(shader_ir.parse_line(line)["args"], ins["args"])
+
+        # 2. VOPC (_e32), VOP3 (_e64 / 2-op / 3-op), mixed-width VOP3, and negative controls
+        cases = (
+            # VOPC _e32 (v_cmp_eq_i16_e32, v_cmp_lt_u16_e32, v_cmpx_ge_i16_e32)
+            ("f004147d", "v_cmp_eq_i16_e32 vcc_lo, 0x3800, v2"),
+            ("f704527d", "v_cmp_lt_u16_e32 vcc_lo, 0xc400, v2"),
+            ("f0043c7d", "v_cmpx_ge_i16_e32 0x3800, v2"),
+            # VOP3 1-op, 2-op, 3-op scalar 16-bit integer ops (including VOPC _e64)
+            ("0500d1d5f0000000", "v_cvt_f16_i16_e64 v5, 0x3800"),
+            ("05008ad4f0ee0100", "v_cmp_eq_i16_e64 s5, 0x3800, 0xc400"),
+            ("05000dd7f0040200", "v_add_nc_i16 v5, 0x3800, v2"),
+            ("050003d701ef0100", "v_add_nc_u16 v5, v1, 0xc400"),
+            ("05000ed7f7040200", "v_sub_nc_i16 v5, 0xc400, v2"),
+            ("050004d701e10100", "v_sub_nc_u16 v5, v1, 0x3800"),
+            ("050005d7f0040200", "v_mul_lo_u16 v5, 0x3800, v2"),
+            ("050014d7f7040200", "v_lshlrev_b16 v5, 0xc400, v2"),
+            ("050007d701e10100", "v_lshrrev_b16 v5, v1, 0x3800"),
+            ("050008d7f0040200", "v_ashrrev_i16 v5, 0x3800, v2"),
+            ("05000ad7f7040200", "v_max_i16 v5, 0xc400, v2"),
+            ("05000bd701e10100", "v_min_u16 v5, v1, 0x3800"),
+            ("050055d7f0040e04", "v_max3_i16 v5, 0x3800, v2, v3"),
+            ("050053d70105de03", "v_min3_u16 v5, v1, v2, 0xc400"),
+            ("050058d701ef0d04", "v_med3_i16 v5, v1, 0xc400, v3"),
+            ("05005ed70105de03", "v_mad_i16 v5, v1, v2, 0xc400"),
+            ("050040d70105c203", "v_mad_u16 v5, v1, v2, 0x3800"),
+            # Mixed-width VOP3: SRC0/SRC1 are 16-bit (hex), SRC2 is 32-bit (float inline)
+            ("050075d7f0040e04", "v_mad_i32_i16 v5, 0x3800, v2, v3"),
+            ("050075d701ef0d04", "v_mad_i32_i16 v5, v1, 0xc400, v3"),
+            ("050075d70105de03", "v_mad_i32_i16 v5, v1, v2, -4.0"),
+            ("050073d7f7040e04", "v_mad_u32_u16 v5, 0xc400, v2, v3"),
+            ("050073d70105c203", "v_mad_u32_u16 v5, v1, v2, 0.5"),
+            # Negative controls: f16, 32-bit-src0, packed V2INT16/VOP3P, SDWA, and scalar ops stay float inline
+            ("f0a60a7e", "v_cvt_i16_f16_e32 v5, 0.5"),
+            ("f0c40a7e", "v_sat_pk_u8_i16_e32 v5, 0.5"),
+            ("05005cd5f0040e04", "v_sad_u16 v5, 0.5, v2, v3"),
+            ("05006bd7f0040200", "v_cvt_pk_i16_i32 v5, 0.5, v2"),
+            ("05003bd501e10100", "v_ldexp_f16_e64 v5, v1, 0.5"),
+            ("050002ccf0040218", "v_pk_add_i16 v5, 0.5, v2"),
+            ("05000accf0040218", "v_pk_add_u16 v5, 0.5, v2"),
+            ("050004ccf0040218", "v_pk_lshlrev_b16 v5, 0.5, v2"),
+            ("054014ccf0040e1c", "v_dot2_i32_i16 v5, 0.5, v2, v3"),
+            ("f01a80be", "s_sext_i32_i16 s0, 0.5"),
+        )
+        for hexcode, exp_asm in cases:
+            with self.subTest(hexcode=hexcode, exp_asm=exp_asm):
+                raw = bytes.fromhex(hexcode)
+                dec = rdna2_decode.decode_bytes(raw, wave32=True)
+                self.assertEqual(dec["invalid"], 0)
+                (ins,) = dec["insns"]
+                got_asm = re.sub(r"\s+", " ", rdna2_decode.format_insn(ins).split(";", 1)[0].strip())
+                self.assertEqual(got_asm, exp_asm)
+                self.assertEqual(shader_ir.parse_line(got_asm)["args"], ins["args"])
+
+        # 3. End-to-end semantic round-trip: raw binary -> rdna2_decode -> rdna2spirv -> spirv_mini_interp.
+        # Verifies 16-bit integer inline constants preserve binary16 bits (not truncated binary32 low-half 0):
+        #   v0 = v_add_nc_u16(0x3800, 1)            -> 0x3801
+        #   v1 = v_cvt_f16_u16_e32(0x3800)          -> f16(14336.0) = 0x7300
+        #   v2 = v_mad_i32_i16(0x3800, 2, 0.5)      -> 14336 * 2 + 0x3f000000 = 0x3f007000
+        prog = words(
+            (0x3F << 25) | (0 << 17) | (1 << 9) | 128,                      # v_mov_b32_e32 v0, 0 (clear hi half)
+            (0x3F << 25) | (1 << 17) | (1 << 9) | 128,                      # v_mov_b32_e32 v1, 0 (clear hi half)
+            (0x35 << 26) | (0x303 << 16) | 0, (129 << 9) | 240,             # v_add_nc_u16 v0, 0x3800, 1
+            (0x3F << 25) | (1 << 17) | (0x50 << 9) | 240,                   # v_cvt_f16_u16_e32 v1, 0x3800
+            (0x35 << 26) | (0x375 << 16) | 2, (240 << 18) | (130 << 9) | 240,  # v_mad_i32_i16 v2, 0x3800, 2, 0.5
+            (0x3E << 26) | (1 << 12) | (1 << 11) | 0xF,                     # exp mrt0 v0, v1, v2, v0 done vm
+            (0 << 24) | (2 << 16) | (1 << 8) | 0,
+            0xBF810000,                                                     # s_endpgm
+        )
+        asm, bad = rdna2_decode.disasm_bytes(prog, wave32=True)
+        self.assertEqual(bad, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            disasm_dir = os.path.join(tmp, "disasm")
+            os.mkdir(disasm_dir)
+            with open(os.path.join(tmp, "ps_vop16_inline.dxbc"), "wb") as f:
+                f.write(b"DXBC" + bytes(28))
+            src = os.path.join(disasm_dir, "ps_vop16_inline.s")
+            with open(src, "w", encoding="utf-8", newline="\n") as f:
+                f.write("; ps_vop16_inline  code 0x0..0x0 (synthetic), gfx1013, 0 invalid words\n" + asm)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                spv = rdna2spirv.translate(src)
+        out = si.run_fragment(spv)["%out_mrt0"]
+        self.assertEqual(list(out), [0x00003801, 0x00007300, 0x3F007000, 0x00003801])
+
+    def test_gfx10_special_source_operands_235_to_239(self):
+        # AMD RDNA2 ISA Table 21 special source codes 235..239.
+        specials = (
+            (235, "src_shared_base"),
+            (236, "src_shared_limit"),
+            (237, "src_private_base"),
+            (238, "src_private_limit"),
+            (239, "src_pops_exiting_wave_id"),
+        )
+        for code_id, name in specials:
+            with self.subTest(code=code_id, name=name):
+                # SOP1 s_mov_b32 s5, <special> (opc=0x03), VOP1 v_mov_b32_e32 v5, <special> (opc=0x01),
+                # and VOP3 v_mov_b32_e64 v5, <special> (opc=0x181).
+                raw = words(
+                    (0x17D << 23) | (5 << 16) | (0x03 << 8) | code_id,
+                    (0x3F << 25) | (5 << 17) | (0x01 << 9) | code_id,
+                    (0x35 << 26) | (0x181 << 16) | 5,
+                    code_id,
+                )
+                dec = rdna2_decode.decode_bytes(raw)
+                self.assertEqual(dec["invalid"], 0)
+                text, bad = rdna2_decode.disasm_bytes(raw)
+                self.assertEqual(bad, 0)
+                reparsed = [shader_ir.parse_line(ln) for ln in text.splitlines() if ln.strip()]
+                expected_asms = (
+                    f"s_mov_b32 s5, {name}",
+                    f"v_mov_b32_e32 v5, {name}",
+                    f"v_mov_b32_e64 v5, {name}",
+                )
+                for ins, rep, asm in zip(dec["insns"], reparsed, expected_asms):
+                    exp = shader_ir.parse_line(asm)
+                    for field in ("op", "args", "mods"):
+                        self.assertEqual(ins[field], exp[field])
+                        self.assertEqual(rep[field], exp[field])
+
+        # End-to-end POPS pixel shader using src_pops_exiting_wave_id (code 239):
+        # s_mov_b32 s0, src_pops_exiting_wave_id; v_mov_b32_e32 v0, s0; exp mrt0 v0..v0 done vm; s_endpgm
+        code = words(
+            (0x17D << 23) | (0 << 16) | (0x03 << 8) | 239,
+            (0x3F << 25) | (0 << 17) | (0x01 << 9) | 0,
+            (0x3E << 26) | (1 << 12) | (1 << 11) | 0xF,
+            0,
+            0xBF810000,
+        )
+        asm, bad, err = shader_disasm.disasm(code, "gfx1013", backend="python")
+        self.assertEqual((bad, err), (0, ""))
+        with tempfile.TemporaryDirectory() as tmp:
+            disasm_dir = os.path.join(tmp, "disasm")
+            os.mkdir(disasm_dir)
+            with open(os.path.join(tmp, "ps_pops.dxbc"), "wb") as f:
+                f.write(b"DXBC" + bytes(28))
+            src = os.path.join(disasm_dir, "ps_pops.s")
+            with open(src, "w", encoding="utf-8", newline="\n") as f:
+                f.write("; ps_pops  code 0x0..0x14 (python), gfx1013, 0 invalid words\n" + asm)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", ResourceWarning)
+                spv_text = rdna2spirv.translate(src)
+                dec = rdna2_decode.decode_bytes(code, name="ps_pops")
+                with patch.object(rdna2spirv, "parse_file", return_value=dec):
+                    spv_direct = rdna2spirv.translate(src)
+        for spv in (spv_text, spv_direct):
+            self.assertIn("PixelInterlockOrderedEXT", spv)
+            self.assertIn("OpBeginInvocationInterlockEXT", spv)
+            self.assertIn("OpEndInvocationInterlockEXT", spv)
+            self.assertEqual(struct.unpack_from("<I", spirv_asm.assemble(spv), 0)[0], spirv_asm.SPIRV_MAGIC)
+
+    def test_f64_literal_sources_decode_format_and_translate(self):
+        # Trailing 32-bit literal on f64 operands across VOP1, VOPC, and VOP3, including values < 100
+        # that must format in hex so shader_ir.parse_line distinguishes literal 0x1 from inline 1.
+        cases = (
+            # VOP1 v_frexp_exp_i32_f64_e32 v0, 0x40180000 / 0x1 / 0x0
+            (words((0x3F << 25) | (0 << 17) | (0x3C << 9) | 255, 0x40180000),
+             "v_frexp_exp_i32_f64_e32 v0, 0x40180000", 1, 8),
+            (words((0x3F << 25) | (0 << 17) | (0x3C << 9) | 255, 0x1),
+             "v_frexp_exp_i32_f64_e32 v0, 0x1", 1, 1),
+            (words((0x3F << 25) | (0 << 17) | (0x3C << 9) | 255, 0x0),
+             "v_frexp_exp_i32_f64_e32 v0, 0x0", 1, 1),
+            # VOP1 v_cvt_f32_f64_e32 v2, 0x3ff80000
+            (words((0x3F << 25) | (2 << 17) | (0x0F << 9) | 255, 0x3FF80000),
+             "v_cvt_f32_f64_e32 v2, 0x3ff80000", 1, 8),
+            # VOP3 v_add_f64 v[0:1], 0x1, 1  (literal 0x1 vs inline integer 1)
+            (words((0x35 << 26) | (0x164 << 16) | 0, 255 | (129 << 9), 0x1),
+             "v_add_f64 v[0:1], 0x1, 1", 1, 1),
+            # VOP3 v_add_f64 v[0:1], neg(0x3ff00000), |0x3ff00000|
+            (words((0x35 << 26) | (0x164 << 16) | (2 << 8) | 0, (1 << 29) | 255 | (255 << 9), 0x3FF00000),
+             "v_add_f64 v[0:1], neg(0x3ff00000), |0x3ff00000|", 1, 8),
+            # VOP3 v_ldexp_f64 v[0:1], 0x3ff00000, 3  (SRC0 is f64, SRC1 is inline int)
+            (words((0x35 << 26) | (0x168 << 16) | 0, 255 | (131 << 9), 0x3FF00000),
+             "v_ldexp_f64 v[0:1], 0x3ff00000, 3", 1, 8),
+        )
+        for raw, asm, arg_idx, digits in cases:
+            with self.subTest(asm=asm):
+                (ins,) = rdna2_decode.decode_bytes(raw)["insns"]
+                expected = shader_ir.parse_line(asm)
+                self.assertTrue(ins["args"][arg_idx].get("f64_literal"))
+                self.assertEqual(ins["args"][arg_idx].get("literal_hex_digits"), digits)
+                for field in ("op", "args", "mods"):
+                    self.assertEqual(ins[field], expected[field])
+                line = rdna2_decode.format_insn(ins).split(";", 1)[0].strip()
+                self.assertEqual(line, asm)
+                reparsed = shader_ir.parse_line(line)
+                for field in ("op", "args", "mods"):
+                    self.assertEqual(reparsed[field], expected[field])
+
+        # A trailing literal in SRC2, on VOP3 (v_fma_f64) and VOP3B (v_div_scale_f64): the cases above only put one
+        # in SRC0/SRC1. The expected text is llvm-mc's (LLVM 18.1, gfx1013) for the same bytes; the value 0x1 is below
+        # 100, so an untagged SRC2 would print as inline `1`.
+        for raw, asm in (
+            (words((0x35 << 26) | (0x14C << 16) | 0, (256 + 2) | ((256 + 4) << 9) | (255 << 18), 0x1),
+             "v_fma_f64 v[0:1], v[2:3], v[4:5], 0x1"),
+            (words((0x35 << 26) | (0x16E << 16) | 0, (256 + 2) | ((256 + 4) << 9) | (255 << 18), 0x1),
+             "v_div_scale_f64 v[0:1], s0, v[2:3], v[4:5], 0x1"),
+        ):
+            with self.subTest(asm=asm):
+                (ins,) = rdna2_decode.decode_bytes(raw)["insns"]
+                self.assertEqual(ins["args"][-1], {"k": "imm", "v": 1, "f64_literal": True, "literal_hex_digits": 1})
+                self.assertEqual(rdna2_decode.format_insn(ins).split(";", 1)[0].strip(), asm)
+
+        # VOPC & VOP3 f64 compares and class: SRC0 ('f64') is tagged, while integer SRC1 on class/ldexp
+        # and integer SRC0 on v_cvt_f64_i32 are not tagged as f64_literal.
+        cmp_e32, = rdna2_decode.decode_bytes(words((0x3E << 25) | (0x21 << 17) | (2 << 9) | 255, 0x1))["insns"]
+        self.assertEqual(cmp_e32["op"], "v_cmp_lt_f64_e32")
+        self.assertTrue(cmp_e32["args"][1].get("f64_literal"))
+        self.assertEqual(cmp_e32["args"][1].get("literal_hex_digits"), 1)
+        self.assertEqual(rdna2_decode.format_insn(cmp_e32).split(";", 1)[0].strip(),
+                         "v_cmp_lt_f64_e32 vcc_lo, 0x1, v[2:3]")
+
+        cls_e64, = rdna2_decode.decode_bytes(
+            words((0x35 << 26) | (0xA8 << 16) | 0, (256 + 2) | (255 << 9), 0x3FF))["insns"]
+        self.assertEqual(cls_e64["op"], "v_cmp_class_f64_e64")
+        self.assertNotIn("f64_literal", cls_e64["args"][2])
+
+        ldexp_int, = rdna2_decode.decode_bytes(
+            words((0x35 << 26) | (0x168 << 16) | 0, (256 + 2) | (255 << 9), 0x100))["insns"]
+        self.assertNotIn("f64_literal", ldexp_int["args"][2])
+
+        cvt_i32, = rdna2_decode.decode_bytes(
+            words((0x3F << 25) | (0 << 17) | (0x04 << 9) | 255, 0x1234))["insns"]
+        self.assertEqual(cvt_i32["op"], "v_cvt_f64_i32_e32")
+        self.assertNotIn("f64_literal", cvt_i32["args"][1])
+
+        # End-to-end execution through both disasm_bytes -> parse_file -> translate AND decode_bytes -> translate:
+        #   v_frexp_exp_i32_f64_e32 v0, 0x40180000  -> 3          (6.0 = 0.75 * 2^3)
+        #   v_frexp_mant_f64_e32    v[1:2], 0x40180000 -> (0, 0x3fe80000)
+        #   v_frexp_exp_i32_f64_e32 v3, 0x1         -> -1041      (0x00000001_00000000, not inline 1 -> -1073)
+        #   exp mrt0 v0, v1, v2, v3 done vm
+        #   s_endpgm
+        prog = words(
+            (0x3F << 25) | (0 << 17) | (0x3C << 9) | 255, 0x40180000,
+            (0x3F << 25) | (1 << 17) | (0x3D << 9) | 255, 0x40180000,
+            (0x3F << 25) | (3 << 17) | (0x3C << 9) | 255, 0x1,
+            (0x3E << 26) | (1 << 12) | (1 << 11) | 0xF,
+            0 | (1 << 8) | (2 << 16) | (3 << 24),
+            0xBF810000,
+        )
+        asm, bad, err = shader_disasm.disasm(prog, "gfx1013", backend="python")
+        self.assertEqual((bad, err), (0, ""))
+        with tempfile.TemporaryDirectory() as tmp:
+            disasm_dir = os.path.join(tmp, "disasm")
+            os.mkdir(disasm_dir)
+            with open(os.path.join(tmp, "ps_f64lit.dxbc"), "wb") as f:
+                f.write(b"DXBC" + bytes(28))
+            src = os.path.join(disasm_dir, "ps_f64lit.s")
+            with open(src, "w", encoding="utf-8", newline="\n") as f:
+                f.write("; ps_f64lit  code 0x0..0x24 (python), gfx1013, 0 invalid words\n" + asm)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", ResourceWarning)
+                spv_text = rdna2spirv.translate(src)
+                dec = rdna2_decode.decode_bytes(prog, name="ps_f64lit")
+                with patch.object(rdna2spirv, "parse_file", return_value=dec):
+                    spv_direct = rdna2spirv.translate(src)
+        want = [3, 0, 0x3FE80000, (-1041) & 0xFFFFFFFF]
+        self.assertEqual(list(si.run_fragment(spv_text)["%out_mrt0"]), want)
+        self.assertEqual(list(si.run_fragment(spv_direct)["%out_mrt0"]), want)
 
 
 if __name__ == "__main__":

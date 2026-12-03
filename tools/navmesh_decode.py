@@ -49,7 +49,6 @@ import re
 import struct
 import sys
 import time
-import unicodedata
 import zlib
 from collections import Counter
 from collections.abc import Iterator
@@ -57,6 +56,7 @@ from collections.abc import Iterator
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
+from report_paths import same_report_path  # noqa: E402
 from zero_span import gap_split  # noqa: E402
 
 BASE = 0x50000000
@@ -94,7 +94,7 @@ COLUMNS = [
     "offset", "class", "streams", "stored", "inflated", "complete", "checks_failed",
     "version", "root_index", "n_structs", "n_enums", "n_blocks", "pages_4k", "root_hash", "cover_nodes",
     "flags", "sector", "vertices", "polygons", "pool", "special_links", "volumes", "data_size",
-    "groups", "entries", "extent",
+    "groups", "entries", "extent", "first_stream_bytes", "runtime_data_end",
 ]
 
 
@@ -311,7 +311,7 @@ def decode_7a(b, len0, nstreams, stats):
     chk["reserved_zero"] = _zero(b, 0x18, 0x20) and _zero(b, 0x24, 0x28) and _zero(b, 0x50, 0x60)
     chk["block_map"] = block_map_ok(b, nstreams, size=24)
     row = {"version": version, "root_index": root_index, "n_structs": n28, "n_enums": n30, "n_blocks": n38,
-           "pages_4k": n4e, "root_hash": None, "cover_nodes": None}
+           "pages_4k": n4e, "root_hash": None, "cover_nodes": None, "first_stream_bytes": len0}
 
     # Instance blocks: {u32 struct hash, u32 byte size, u64 pointer}.
     blocks = []
@@ -385,6 +385,8 @@ def decode_7a(b, len0, nstreams, stats):
     bm = offset_of(_u64(b, 8))
     if chk["blocks_in_bounds"] and blocks and bm is not None and q38 is not None:
         data_end = max([t + size for _, size, t in blocks] + [q38 + 16 * n38, bm + 24])
+        if chk["block_map"]:
+            row["runtime_data_end"] = data_end
         pages = (data_end + 4095) // 4096
         stream_end = len0 if data_end <= len0 else len(b)
         if pages * 4096 < stream_end:
@@ -1044,42 +1046,6 @@ def _offset(text):
     if value < 0:
         raise argparse.ArgumentTypeError("must not be negative")
     return value
-
-
-_PC_CASE_SENSITIVE = 11  # <sys/unistd.h> on macOS; os.pathconf_names doesn't list it
-
-
-def _case_insensitive_volume(path):
-    """True when the volume that will hold `path` ignores letter case, as macOS's default APFS volume does.
-    os.path.normcase folds case only on Windows, so on macOS `R.json` and `r.json` would pass as two reports."""
-    if sys.platform != "darwin":
-        return False
-    while not os.path.exists(path):
-        parent = os.path.dirname(path)
-        if parent == path:
-            break
-        path = parent
-    try:
-        return os.pathconf(path, _PC_CASE_SENSITIVE) == 0
-    except (OSError, ValueError):
-        return True  # the macOS default; folding can only refuse a pair, never overwrite one
-
-
-def _path_key(path):
-    path = os.path.normcase(os.path.realpath(path))
-    if _case_insensitive_volume(path):
-        # APFS and HFS+ also treat composed and decomposed accents as one name.
-        path = unicodedata.normalize("NFD", path.casefold())
-    return path
-
-
-def same_report_path(first, second):
-    if _path_key(first) == _path_key(second):
-        return True
-    try:
-        return os.path.samefile(first, second)
-    except OSError:
-        return False
 
 
 def main(argv=None):

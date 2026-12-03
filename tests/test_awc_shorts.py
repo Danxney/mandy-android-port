@@ -287,6 +287,81 @@ class ShortsTest(unittest.TestCase):
         import awc_shorts
         self.check_truncated_bank_skipped(awc_shorts, 2)
 
+    def test_publish_cleans_up_staged_file_when_replace_fails_even_if_readonly(self):
+        path = os.path.join(self.tmp.name, "shorts.csv")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("a,b\n")
+        os.chmod(path, 0o444)
+
+        real_unlink = os.unlink
+
+        def windows_strict_unlink(p):
+            mode = os.stat(p).st_mode
+            if not (mode & 0o200):
+                raise PermissionError(13, f"Access is denied: {p}")
+            return real_unlink(p)
+
+        with mock.patch.object(shorts, "replace_retry", side_effect=OSError(13, "Permission denied")), \
+             mock.patch("os.unlink", side_effect=windows_strict_unlink):
+            with self.assertRaises(OSError):
+                shorts._write_catalog(path, [])
+
+        leftover = [f for f in os.listdir(self.tmp.name) if f.startswith(".shorts-")]
+        self.assertEqual(leftover, [])
+
+    def test_publish_applies_published_mode_on_windows(self):
+        path = os.path.join(self.tmp.name, "shorts_win.csv")
+        chmod_calls = []
+        real_chmod = os.chmod
+
+        def track_chmod(p, mode):
+            chmod_calls.append((p, mode))
+            real_chmod(p, mode)
+
+        with mock.patch("os.name", "nt"), mock.patch("os.chmod", side_effect=track_chmod):
+            shorts._write_catalog(path, [])
+        self.assertTrue(len(chmod_calls) > 0)
+
+    def test_catalog_collision_with_input_bank_rejected(self):
+        bank = os.path.join(self.tmp.name, "shorts.csv")
+        with open(bank, "wb") as f:
+            f.write(b"original input bank data")
+        out = self.tmp.name
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = shorts.main([bank, out, "--jobs", "1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("catalog would overwrite the input bank", err.getvalue())
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        with open(bank, "rb") as f:
+            self.assertEqual(f.read(), b"original input bank data")
+
+    def test_catalog_collision_with_bank_export_directory_rejected(self):
+        bank = os.path.join(self.tmp.name, "shorts.csv.awc")
+        with open(bank, "wb") as f:
+            f.write(b"bank data")
+        out = self.tmp.name
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = shorts.main([bank, out, "--jobs", "1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("catalog would collide with bank export directory", err.getvalue())
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        with open(bank, "rb") as f:
+            self.assertEqual(f.read(), b"bank data")
+
+    def test_catalog_collision_refusal_creates_no_output_folder(self):
+        src = os.path.join(self.tmp.name, "src")
+        os.makedirs(src)
+        out = os.path.join(self.tmp.name, "out")
+        bank = os.path.join(src, "shorts.csv.awc")
+        with open(bank, "wb") as f:
+            f.write(b"bank data")
+        # The bank exports to out/shorts.csv, the catalog's own path: refused before out/ exists.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = shorts.main([bank, out, "--jobs", "1"])
+        self.assertEqual(rc, 2)
+        self.assertIn("catalog would collide with bank export directory", err.getvalue())
+        self.assertFalse(os.path.exists(out))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

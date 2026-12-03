@@ -39,9 +39,14 @@ from types import SimpleNamespace
 TOOLS = os.path.dirname(os.path.abspath(__file__))
 if TOOLS not in sys.path:
     sys.path.insert(0, TOOLS)
+from manifest_verifier import ManifestError, check_files, sha256_file
 from report_paths import same_report_path
 
 EXPECTED_EXE = "game_scarlett_master.exe"
+# The per-version size + SHA-256 manifests make_game checks the package against.
+VERSIONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "game")
+# In the port folder: files that already passed check_launch_files, by size, times and file id.
+LAUNCH_CACHE = "verified_files.json"
 MANIFEST = "mod.json"
 WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
                     *(f"LPT{i}" for i in range(1, 10))}
@@ -61,6 +66,14 @@ class Swap:
 
 
 @dataclass
+class Camera:
+    """A manifest's "camera" section (docs/modding.md, "First-person view")."""
+    view_mode: str
+    first_person_value: int = 4
+    contexts: list[int] = field(default_factory=list)
+
+
+@dataclass
 class ModInfo:
     folder: str
     path: str
@@ -68,6 +81,7 @@ class ModInfo:
     enabled: bool
     game_version: str
     swaps: list[Swap] = field(default_factory=list)
+    camera: Camera | None = None
     warnings: list[str] = field(default_factory=list)
     raw: dict = field(default_factory=dict)
 
@@ -92,6 +106,9 @@ def joaat(name: str) -> int:
 def parse_model_id(text: str) -> int:
     if not isinstance(text, str) or not text:
         raise ValueError("empty model name")
+    text = text.strip()
+    if not text:
+        raise ValueError("empty model name")
     if text.startswith(("0x", "0X")):
         digits = text[2:]
         if not digits:
@@ -100,6 +117,41 @@ def parse_model_id(text: str) -> int:
             raise ValueError(f"{text} is not a 32-bit hash")
         return int(digits, 16)
     return joaat(text)
+
+
+def whole_number(value: object, maximum: int) -> bool:
+    """A JSON number that is a whole value in [0, maximum], as `whole_number` in runtime/src/mods.h: 4.0 counts,
+    true and "4" do not."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= maximum and \
+        value == int(value)
+
+
+def parse_camera(data: dict, folder: str) -> Camera | None:
+    """The "camera" section, checked as `parse_mod` in runtime/src/mods.h checks it, so `check` refuses what the
+    runtime would skip. None when the manifest has no such section."""
+    if "camera" not in data:
+        return None
+    section = data["camera"]
+    if not isinstance(section, dict):
+        raise ModsError(f'{folder}: "camera" must be an object')
+    view = section.get("view_mode")
+    if not isinstance(view, str) or view not in ("first_person", "default"):
+        raise ModsError(f'{folder}: "camera": "view_mode" must be "first_person" or "default"')
+    camera = Camera(view)
+    if "first_person_value" in section:
+        if not whole_number(section["first_person_value"], 255):
+            raise ModsError(f'{folder}: "camera": "first_person_value" must be a whole number 0-255')
+        camera.first_person_value = int(section["first_person_value"])
+    if "contexts" in section:
+        contexts = section["contexts"]
+        if not isinstance(contexts, list):
+            raise ModsError(f'{folder}: "camera": "contexts" must be a list of numbers')
+        for context in contexts:
+            if not whole_number(context, 0xFFFFFFFF):
+                raise ModsError(f'{folder}: "camera": "contexts" must be a list of whole numbers from 0 to '
+                                "4294967295")
+            camera.contexts.append(int(context))
+    return camera
 
 
 def validate_manifest(data: object, folder: str, path: str = "") -> ModInfo:
@@ -121,13 +173,10 @@ def validate_manifest(data: object, folder: str, path: str = "") -> ModInfo:
         raise ModsError(f'{folder}: "enabled" must be true or false')
     mod.enabled = enabled
     swaps = data.get("archetype_swaps")
-    if swaps is None:
-        mod.warnings.append("no archetype_swaps; this mod currently changes nothing")
-        return mod
-    if not isinstance(swaps, list):
+    if "archetype_swaps" in data and not isinstance(swaps, list):   # null too, as the runtime
         raise ModsError(f'{folder}: "archetype_swaps" must be a list')
     seen = {}
-    for index, item in enumerate(swaps):
+    for index, item in enumerate(swaps or []):
         label = f"archetype_swaps[{index}]"
         if not isinstance(item, dict) or not isinstance(item.get("from"), str) or \
                 not isinstance(item.get("to"), str):
@@ -148,15 +197,32 @@ def validate_manifest(data: object, folder: str, path: str = "") -> ModInfo:
             mod.warnings.append(f'{label} repeats {seen[swap.from_id]}; the later swap wins')
         seen[swap.from_id] = label
         mod.swaps.append(swap)
-    if not mod.swaps:
-        mod.warnings.append("archetype_swaps is empty; this mod currently changes nothing")
+    mod.camera = parse_camera(data, folder)
+    if not mod.swaps and mod.camera is None:
+        # A "camera" section is a change of its own (mods/first_person has nothing else).
+        mod.warnings.append(("no archetype_swaps" if swaps is None else "archetype_swaps is empty") +
+                            "; this mod currently changes nothing")
     return mod
+
+
+def manifest_text(path: str) -> str:
+    """mod.json's text, read the way `parse_mod` in runtime/src/mods.h reads it: a UTF-8 byte-order mark in front
+    (Notepad's "UTF-8 with BOM", Windows PowerShell 5.1's `-Encoding utf8`) is skipped, and UTF-16 (PowerShell
+    5.1's `>`) is named instead of being reported as broken JSON."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    elif len(raw) >= 2 and (raw[:2] in (b"\xff\xfe", b"\xfe\xff") or 0 in raw[:2]):
+        raise ModsError(f"{MANIFEST} is UTF-16; save it as UTF-8")
+    return raw.decode("utf-8")
 
 
 def read_manifest(path: str, folder: str) -> ModInfo:
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        data = json.loads(manifest_text(path))
+    except ModsError as exc:
+        raise ModsError(f"{folder}: {exc}") from None
     except UnicodeDecodeError as exc:
         raise ModsError(f"{folder}: {MANIFEST} is not UTF-8 ({exc})") from exc
     except json.JSONDecodeError as exc:
@@ -241,6 +307,20 @@ def safe_folder_name(text: str) -> str:
     return cleaned or "mod"
 
 
+def portable_name(name: str) -> bool:
+    """True when `name` is a file or folder name Windows and POSIX both keep as written: no separator, control or
+    reserved character, no trailing dot or space, and not a device name (`NUL`, `con.txt`, `COM1 .log`).
+
+    This is the test for a name that already exists, such as a package member. `safe_folder_name` is not: it makes
+    a tidy folder label out of free text, so it also collapses runs of spaces and cuts at 80 characters, and a name
+    it would have written differently is not thereby unsafe."""
+    if not name or name in (".", "..") or name != name.rstrip(" ."):
+        return False
+    if any(ord(c) < 32 or c in '<>:"/\\|?*' for c in name):
+        return False
+    return name.split(".", 1)[0].rstrip(" ").upper() not in WINDOWS_RESERVED
+
+
 def simple_selector(name: str) -> str:
     if not name or name in (".", "..") or os.path.basename(name) != name:
         raise ModsError(f"{name!r} is not an installed mod folder name")
@@ -289,7 +369,7 @@ def zip_parts(name: str) -> tuple[str, ...]:
     if not parts or parts[0] == "/" or ".." in parts or "." in parts:
         raise ModsError(f"unsafe ZIP member name {name!r}")
     for part in parts:
-        if safe_folder_name(part) != part:
+        if not portable_name(part):
             raise ModsError(f"unsafe ZIP member name {name!r}")
     return parts
 
@@ -325,9 +405,8 @@ def write_manifest(path: str, data: dict) -> None:
 
 def set_enabled_in_manifest(manifest_path: str, enabled: bool) -> None:
     try:
-        with open(manifest_path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = json.loads(manifest_text(manifest_path))
+    except (ModsError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ModsError(f"cannot update {manifest_path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ModsError(f"{manifest_path} is not a JSON object")
@@ -488,10 +567,15 @@ def pack_mod(mods_dir: str, selector: str, output: str, force: bool) -> str:
         dirs.sort()
         for name in sorted(files):
             full = os.path.join(base, name)
+            member = PurePosixPath(folder, os.path.relpath(full, path).replace(os.sep, "/")).as_posix()
+            try:
+                zip_parts(member)       # what install checks: a package this writes is one it accepts
+            except ModsError:
+                raise ModsError(f"{full} has a name a package cannot carry (install would refuse it); "
+                                "rename it and pack again") from None
             if same_report_path(output, full):
                 raise ModsError("the package output aliases a file in the mod being packed")
-            member = PurePosixPath(folder, os.path.relpath(full, path).replace(os.sep, "/"))
-            members.append((full, member.as_posix()))
+            members.append((full, member))
     os.makedirs(os.path.dirname(output) or ".", exist_ok=True)
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
         for full, member in members:
@@ -508,8 +592,7 @@ def runtime_executable(port: str) -> str:
     raise ModsError(f"{port} has no gta6rt executable; build the runtime stage first")
 
 
-def runtime_command(args: argparse.Namespace, mods_dir: str) -> list[str]:
-    port = port_for(args)
+def game_for(args: argparse.Namespace, port: str) -> str:
     game = os.path.abspath(args.game) if args.game else None
     if game is None:
         game_path = os.path.join(port, "game_path.txt")
@@ -520,6 +603,63 @@ def runtime_command(args: argparse.Namespace, mods_dir: str) -> list[str]:
             raise ModsError(f"no --game given and {game_path} is unreadable: {exc}") from exc
         if not game:
             raise ModsError(f"{game_path} is empty; pass --game")
+    return game
+
+
+def version_for(game: str) -> dict | None:
+    """The game/xbox-*.json manifest whose MicrosoftGame.Config (a small file) matches the copy's, or None."""
+    config = os.path.join(game, "MicrosoftGame.Config")
+    try:
+        size = os.path.getsize(config)
+    except OSError:
+        return None
+    digest = None
+    for name in sorted(os.listdir(VERSIONS)):
+        if not name.endswith(".json"):
+            continue
+        with open(os.path.join(VERSIONS, name), encoding="utf-8") as f:
+            version = json.load(f)
+        info = version.get("files", {}).get("MicrosoftGame.Config")
+        if not info or info["size"] != size:
+            continue
+        if digest is None:
+            try:
+                digest = sha256_file(config)
+            except OSError:
+                return None
+        if digest == info["sha256"]:
+            return version
+    return None
+
+
+def check_launch_files(args: argparse.Namespace) -> None:
+    """Before gta6rt maps them, the package DLLs it loads from the game folder, and the executable unless --image
+    names a stand-in, must match the version manifest: size first, then SHA-256. Mods don't touch either (they are
+    archetype swaps the runtime reads from mods/), so a mismatch is a damaged or swapped file, not a mod."""
+    port = port_for(args)
+    game = game_for(args, port)
+    version = version_for(game)
+    if version is None:
+        if args.image:
+            return
+        raise ModsError(f"{game}: no version manifest in game/ matches its MicrosoftGame.Config, so "
+                        f"{EXPECTED_EXE} and its DLLs can't be checked; pass --image to run a stand-in executable")
+    files = [(os.path.join(game, rel), info["size"], info["sha256"]) for rel, info in version["files"].items()
+             if rel.lower().endswith(".dll")]  # a declared DLL the package lacks is a mismatch too
+    if not args.image:
+        if "expected_exe_sha256" in version:
+            # the file runtime_command starts, so the check cannot pass on a different one
+            files.append((os.path.join(game, EXPECTED_EXE), version["expected_exe_size"], version["expected_exe_sha256"]))
+    try:
+        check_files(files, os.path.join(port, LAUNCH_CACHE))
+    except ManifestError as exc:
+        raise ModsError(f"not starting gta6rt: {exc} (use an unmodified copy of version "
+                        f"{version['version']})") from exc
+
+
+def runtime_command(args: argparse.Namespace, mods_dir: str) -> list[str]:
+    port = port_for(args)
+    game = game_for(args, port)
     image = os.path.abspath(args.image) if args.image else os.path.join(game, EXPECTED_EXE)
     if not os.path.isfile(image):
         raise ModsError(f"{image} is not present; pass --image for a stand-in executable")
@@ -558,6 +698,13 @@ def port_from_mods_dir(mods_dir: str | None) -> str | None:
     return None
 
 
+def describe_camera(camera: Camera) -> str:
+    if camera.view_mode != "first_person":
+        return "default (the game's own view)"
+    contexts = "contexts " + ", ".join(str(c) for c in camera.contexts) if camera.contexts else "every context"
+    return f"first_person (value {camera.first_person_value}; {contexts})"
+
+
 def swap_conflicts(mods: list[ModInfo]) -> tuple[dict[tuple[str, int], str], list[dict[str, str]]]:
     """Find enabled archetype swaps that override an earlier enabled swap in load order."""
     previous: dict[int, str] = {}
@@ -586,10 +733,13 @@ def print_report(mods_dir: str, mods: list[ModInfo], errors: list[str]) -> None:
         print("no mods installed")
         return
     overrides, _ = swap_conflicts(mods)
+    camera_owner = None
     for mod in mods:
         state = "enabled" if mod.enabled else "disabled"
         version = f", game {mod.game_version}" if mod.game_version else ""
         swaps = f"{len(mod.swaps)} swap" + ("" if len(mod.swaps) == 1 else "s")
+        if mod.camera is not None:
+            swaps += ", camera"
         print(f"{mod.folder}: {mod.name} [{state}; {swaps}{version}]")
         for warning in mod.warnings:
             print(f"  warning: {warning}")
@@ -598,6 +748,12 @@ def print_report(mods_dir: str, mods: list[ModInfo], errors: list[str]) -> None:
             conflict = f"  (overrides {prev})" if prev else ""
             print(f"  archetype {swap.from_name} (0x{swap.from_id:08X}) -> {swap.to_name} "
                   f"(0x{swap.to_id:08X}){conflict}")
+        if mod.camera is not None:
+            # The last enabled folder with a "camera" section decides (camera_of in runtime/src/mods.h).
+            conflict = f"  (overrides {camera_owner})" if mod.enabled and camera_owner else ""
+            print(f"  camera {describe_camera(mod.camera)}{conflict}")
+            if mod.enabled:
+                camera_owner = mod.folder
     for error in errors:
         print(f"skipped {error}")
 
@@ -625,6 +781,11 @@ def report_json(mods_dir: str, mods: list[ModInfo], errors: list[str]) -> str:
             "game_version": m.game_version,
             "warnings": m.warnings,
             "archetype_swaps": [swap_entry(m, idx, s) for idx, s in enumerate(m.swaps)],
+            "camera": None if m.camera is None else {
+                "view_mode": m.camera.view_mode,
+                "first_person_value": m.camera.first_person_value,
+                "contexts": m.camera.contexts,
+            },
         } for m in mods],
         "conflicts": conflicts,
         "errors": errors,
@@ -639,6 +800,9 @@ def run_gui(args: argparse.Namespace, initial_mods_dir: str | None) -> int:
         from tkinter import filedialog, messagebox, ttk
     except ImportError as exc:
         hint = ("on Windows install Python from python.org with Tcl/Tk" if os.name == "nt" else
+                # Homebrew's Python ships without Tkinter: it is a separate formula per Python version.
+                f"brew install python-tk@{sys.version_info[0]}.{sys.version_info[1]} (or use the python.org installer)"
+                if sys.platform == "darwin" else
                 "install your distribution's Tkinter package (Debian and Ubuntu: sudo apt install python3-tk)")
         raise ModsError(f"Tkinter is not installed; {hint}") from exc
 
@@ -962,6 +1126,7 @@ def run_gui(args: argparse.Namespace, initial_mods_dir: str | None) -> int:
             if print_only:
                 self.log(shlex.join(command))
                 return
+            check_launch_files(command_args)
             flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
             process = subprocess.Popen(command, cwd=port, creationflags=flags)
             self.log(f"started {mode} as process {process.pid}: {shlex.join(command)}")
@@ -1035,7 +1200,8 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", help="map the image without running game code")
     mode.add_argument("--init", action="store_true", help="run module initialisation but not the entry point")
     run.add_argument("--game", help="game package folder (default: game_path.txt)")
-    run.add_argument("--image", help=f"image to load (default: <game>/{EXPECTED_EXE})")
+    run.add_argument("--image", help=f"image to load (default: <game>/{EXPECTED_EXE}, checked against the "
+                                     "version manifest first; a stand-in given here is not)")
     run.add_argument("--archetype-lookup", metavar="RVA[,ARG]",
                      help="hook the measured archetype lookup for this executable")
     run.add_argument("--trace-d3d12", action="store_true", help="log D3D12 calls")
@@ -1099,6 +1265,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.print_command:
                 print(shlex.join(command))
             else:
+                check_launch_files(args)
                 return subprocess.call(command)
         else:
             raise ModsError(f"unknown command {args.command}")

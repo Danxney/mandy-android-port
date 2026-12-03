@@ -17,7 +17,8 @@ How it follows the device (x86-64 images only):
    function was given, a tail jump to the creator) is reported as an out-pointer not followed.
 3. Within each function (bounds from .pdata; a byte window for code without an entry) the device is followed through
    loads of a device global, register copies, stores to and loads from the same `[reg+disp]` slot (stack slots
-   survive calls; other memory doesn't), and stores to another global, which becomes a device global too. Every
+   survive calls, except one whose address the call is given, an out-pointer; other memory doesn't; any store
+   over a slot's bytes ends it, SSE/AVX stores included), and stores to another global, which becomes a device global too. Every
    function that references a device global is walked again until no new global turns up.
    The walk is linear, with forward branches followed: a `jmp` or conditional branch to a later address in the
    walked range carries what is known at the branch to its target, where it is met with the fall-through's state
@@ -61,14 +62,23 @@ import os
 import re
 import struct
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# SSE/AVX stores to memory (op as tools/gdk_runtime_calls.py numbers them) and the bytes they write. The decoder keeps
+# neither the prefix, VEX.L nor EVEX.L'L, so each takes its widest legacy form (movups over movss, 16 bytes) and 64 bytes
+# under VEX/EVEX (a ZMM store): a slot is better forgotten than kept after a store that may have replaced it.
+_LEGACY_STORES = {0x11: 16, 0x29: 16, 0x2B: 16, 0x7F: 16, 0xE7: 16, 0x13: 8, 0x17: 8, 0xD6: 8, 0xC3: 8}
+VECTOR_STORES = {**{0x100 | b: n for b, n in _LEGACY_STORES.items()},
+                 **{0x1100 | b: 64 for b in _LEGACY_STORES if b != 0xC3}}
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
+from file_mode import published_mode  # noqa: E402
 from gdk_runtime_calls import (  # noqa: E402
     ARG_INDEX, RAX, RCX, RDX, RIP, RSP, R9, VOLATILE, Code, branches, stack_argument, writes)
 from import_call_sites import import_slots  # noqa: E402
 from pe_inspect import PeFormatError, PeImage  # noqa: E402
+import replace_retry  # noqa: E402
 from report_paths import same_report_path  # noqa: E402
 
 RBP = 5
@@ -228,6 +238,11 @@ class Census:
             for key in [k for k in mem if k[0] == r]:
                 mem.discard(key)
 
+        def overwrite(base: int, disp: int, width: int) -> None:
+            # Any store over a slot's 8 bytes ends what the slot held, not only one at its exact address.
+            for key in [k for k in mem if k[0] == base and disp - 8 < k[1] < disp + width]:
+                mem.discard(key)
+
         def survives_call(base: int) -> bool:
             return base == RSP or (base == RBP and frame_rbp)
 
@@ -332,9 +347,12 @@ class Census:
                 elif (creator is None and not (indirect and mod != 3 and base in vt) and i.rva not in self.unverified
                       and dev & {RCX, RDX, 8, 9}):
                     self.passed.add(i.rva)
+                # A slot whose address the call is given (an out-pointer, `lea r9,[rsp+40h]`) can hold another
+                # object afterwards: the callee may write it. A creator's out slot is added back below.
+                given = {(a[1], a[2]) for r, a in addr.items() if r in (RCX, RDX, 8, R9) and a[0] == "m"}
                 for r in VOLATILE:
                     forget(r)
-                for key in [k for k in mem if not survives_call(k[0])]:
+                for key in [k for k in mem if not survives_call(k[0]) or k in given]:
                     mem.discard(key)
                 if creator is not None and not tail and out and out[0] == "m" and (
                         survives_call(out[1]) or out[1] not in VOLATILE):
@@ -388,7 +406,9 @@ class Census:
                         if base not in (RSP, RBP):
                             self.stored.add(i.rva)
                     else:
-                        mem.discard(key)
+                        overwrite(base, i.disp, 1 if op in (0x88, 0xC6, 0x86) else 8 if wide else 4)
+            elif op in VECTOR_STORES and plain:                        # an SSE/AVX store to [m]
+                overwrite(base, i.disp, VECTOR_STORES[op])
             dests = writes(i)
             if copy_from is not None:
                 carried = (copy_from in dev, vt.get(copy_from), meth.get(copy_from), addr.get(copy_from),
@@ -545,12 +565,77 @@ def to_text(file: str, r: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _check_out_dir_ancestors(out_dir: str) -> None:
+    """Fail before scanning when --out or any existing ancestor is not a directory."""
+    if not out_dir:
+        raise OSError("empty --out path")
+    cur = os.path.abspath(out_dir)
+    while True:
+        if os.path.exists(cur) or os.path.islink(cur):
+            if not os.path.isdir(cur):
+                raise OSError(f"{out_dir} is not a directory")
+            return
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return
+        cur = parent
+
+
+def _write_reports(out_dir: str, reports: tuple[tuple[str, str], ...]) -> None:
+    """Ensure `out_dir` exists, stage all reports as UTF-8 LF temp files, then replace atomically."""
+    os.makedirs(out_dir, exist_ok=True)
+    if not os.path.isdir(out_dir):
+        raise OSError(f"{out_dir} is not a directory")
+    staged: list[tuple[str, str]] = []
+    try:
+        for dest, payload in reports:
+            if os.path.exists(dest) and os.path.isdir(dest):
+                raise OSError(f"{dest} is a directory")
+            with tempfile.NamedTemporaryFile(
+                "w",
+                dir=out_dir,
+                prefix="." + os.path.basename(dest) + ".",
+                suffix=".tmp",
+                encoding="utf-8",
+                newline="\n",
+                delete=False,
+            ) as f:
+                tmp_path = f.name
+                staged.append((tmp_path, dest))
+                f.write(payload)
+                f.flush()
+            os.chmod(tmp_path, published_mode(dest))
+        while staged:
+            tmp_path, dest = staged[0]
+            replace_retry.replace(tmp_path, dest)
+            staged.pop(0)
+    finally:
+        for tmp_path, _ in staged:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     ap.add_argument("image")
     ap.add_argument("--out", required=True,
                     help="folder for <image>.device_calls.txt and .json (created if missing)")
     a = ap.parse_args(argv)
+    name = os.path.basename(a.image)
+    stem = os.path.join(a.out, name + ".device_calls")
+    report_files = (stem + ".json", stem + ".txt")
+    try:
+        _check_out_dir_ancestors(a.out)
+        for path in report_files:
+            if same_report_path(a.image, path):
+                raise OSError(f"{path} would overwrite the input")
+            if os.path.exists(path) and os.path.isdir(path):
+                raise OSError(f"{path} is a directory")
+    except OSError as e:
+        print(f"cannot write the report: {e.strerror or e}", file=sys.stderr)
+        return 1
     try:
         with open(a.image, "rb") as f:
             data = f.read()
@@ -558,21 +643,10 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, PeFormatError) as e:
         print(f"{a.image}: not a readable x86-64 PE image ({e})", file=sys.stderr)
         return 1
-    name = os.path.basename(a.image)
+    json_text = json.dumps({"file": name, **r}, indent=1) + "\n"
     text = to_text(name, r)
-    stem = os.path.join(a.out, name + ".device_calls")
     try:
-        if os.path.isfile(a.out):
-            raise OSError(f"{a.out} is a file, not a folder")
-        os.makedirs(a.out, exist_ok=True)
-        for path in (stem + ".json", stem + ".txt"):
-            if same_report_path(a.image, path):
-                raise OSError(f"{path} would overwrite the input")
-        with open(stem + ".json", "w", encoding="utf-8", newline="\n") as f:
-            json.dump({"file": name, **r}, f, indent=1)
-            f.write("\n")
-        with open(stem + ".txt", "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
+        _write_reports(a.out, ((report_files[0], json_text), (report_files[1], text)))
     except OSError as e:
         print(f"cannot write the report: {e.strerror or e}", file=sys.stderr)
         return 1

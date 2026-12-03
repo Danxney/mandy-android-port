@@ -28,6 +28,7 @@ if _TOOLS_DIR not in sys.path:
 import pool_workers  # noqa: E402
 import world_census as WC  # noqa: E402
 import world_index as WI  # noqa: E402
+from file_mode import published_mode  # noqa: E402
 from report_paths import same_report_path  # noqa: E402
 
 ZHDR = re.compile(rb"\x78[\x01\x5e\x9c\xda]")
@@ -176,10 +177,14 @@ def _scan_rpf_chunk(args: tuple[str, int, int]) -> tuple[list[int], int, int]:
     incomplete_0x7a = 0
     with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
         size = len(m)
+        # A header that starts before `end` is this range's even when its second byte lies past it: the next range
+        # starts at `end`, after the header's first byte, so a search that stopped at `end` lost the resource for
+        # some --jobs values (world_census.scan_shard reads past its end the same way).
+        search_end = min(size, end + 1)
         pos = start
         while pos < end:
-            mt = ZHDR.search(m, pos, end)
-            if not mt:
+            mt = ZHDR.search(m, pos, search_end)
+            if not mt or mt.start() >= end:
                 break
             off = mt.start()
             if ((m[off] << 8) | m[off + 1]) % 31 != 0:
@@ -409,14 +414,21 @@ def _write_json_atomic(path: str, doc: dict) -> None:
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".fog-volumes-", suffix=".tmp", dir=parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+        try:
+            f = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except BaseException:
+            os.close(fd)
+            raise
+        with f:
             json.dump(doc, f, indent=1, sort_keys=True)
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
+        os.chmod(tmp, published_mode(out_abs))
         os.replace(tmp, out_abs)
-    except Exception:
+    except BaseException:
         try:
+            os.chmod(tmp, 0o600)
             os.unlink(tmp)
         except OSError:
             pass

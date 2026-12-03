@@ -337,6 +337,27 @@ class ArgumentTest(unittest.TestCase):
                 with open(path, "rb") as f:
                     self.assertEqual(f.read(), original)
 
+    def test_new_report_with_a_case_variant_of_the_carve_manifest(self):
+        carve = os.path.join(self.root, "carve")
+        os.mkdir(carve)
+        manifest = os.path.join(carve, "index.json")
+        report = os.path.join(carve, "INDEX.JSON")
+        with open(manifest, "xb"):
+            pass
+        folds_case = os.path.exists(report)
+        os.remove(manifest)  # The guard must work before either path exists.
+
+        result = self.run_tool(carve, report)
+        if folds_case:
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("would overwrite a carve input", result.stderr)
+            self.assertFalse(os.path.exists(report))
+        else:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            with open(report, encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["files"], [])
+            self.assertFalse(os.path.exists(manifest))
+
     def test_directory_report_cannot_replace_a_stream_via_a_hard_link(self):
         stream = os.path.join(self.root, "00000001.bin")
         out = os.path.join(self.root, "report.csv")
@@ -470,6 +491,43 @@ class ScanDirCollisionAndTrailingTest(unittest.TestCase):
         self.assertEqual(chunks, 2)
         self.assertEqual(len(blob), 131072)
         self.assertEqual(parsed["status"], "trailing")
+
+    def test_publish_cleans_up_staged_file_when_replace_fails_even_if_readonly(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report = os.path.join(folder, "report.json")
+            with open(report, "w", encoding="utf-8") as f:
+                f.write('{"initial": 1}\n')
+            os.chmod(report, 0o444)
+
+            real_unlink = os.unlink
+
+            def windows_strict_unlink(p):
+                mode = os.stat(p).st_mode
+                if not (mode & 0o200):
+                    raise PermissionError(13, f"Access is denied: {p}")
+                return real_unlink(p)
+
+            with mock.patch.object(rbf0_index, "replace_retry", side_effect=OSError(13, "Permission denied")), \
+                 mock.patch("os.unlink", side_effect=windows_strict_unlink):
+                with self.assertRaises(OSError):
+                    rbf0_index.write_json(report, {"updated": True})
+
+            leftover = [f for f in os.listdir(folder) if f.startswith(".rbf0_index-")]
+            self.assertEqual(leftover, [])
+
+    def test_publish_applies_published_mode_on_windows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            report = os.path.join(folder, "report_win.json")
+            chmod_calls = []
+            real_chmod = os.chmod
+
+            def track_chmod(p, mode):
+                chmod_calls.append((p, mode))
+                real_chmod(p, mode)
+
+            with mock.patch("os.name", "nt"), mock.patch("os.chmod", side_effect=track_chmod):
+                rbf0_index.write_json(report, {"files": []})
+            self.assertTrue(len(chmod_calls) > 0)
 
 
 if __name__ == "__main__":

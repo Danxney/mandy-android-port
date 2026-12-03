@@ -17,6 +17,16 @@ import pytest
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
+sys.path.insert(0, os.path.join(ROOT, "tests", "semantic"))
+# Before rdna2spirv is imported: support.py installs its piecewise finder first
+# where the tokenizer needs it (Python 3.12 to 3.14.7), and the finder can only
+# take the import if it is in sys.meta_path when the module is first asked for.
+# Without this, pytest's conftest imports it through PathFinder and
+# test_support_installs_the_finder_only_where_the_tokenizer_is_slow sees the
+# usual loader; run as `python tests/test_piecewise_parse.py` there is no
+# conftest, which is why the same test passed one way and not the other.
+import support  # noqa: E402, F401
+
 import mc_command  # noqa: E402
 import rdna2spirv  # noqa: E402
 
@@ -142,6 +152,9 @@ MS_CLIP_DXBC = make_dxbc([mesh_psv0_chunk(),
 SAMPLE_DXBC = {"gs_tri": GS_TRI_DXBC, "ms_tri": MS_TRI_DXBC, "ms_clip": MS_CLIP_DXBC, "ms_wave_info_s3": MS_TRI_DXBC,
                "ms_w64x_ballot": MS_TRI_DXBC, "ms_f16_pack": MS_TRI_DXBC,      # scripts/run_gpu_tests.py, ms_tri's PSV0
                "gs_w64_a_ring": GS_TRI_DXBC, "gs_w64_c_lane_id": GS_TRI_DXBC,  # build.py gives every gs_* gs_tri's
+               # vertex 64 comes from the second wave: 128 output vertices (scripts/run_gpu_tests.py)
+               "ms_w64x_wave_votes": make_dxbc([mesh_psv0_chunk(max_vertices=128)]),
+               "ms_w64x_wave_loops": make_dxbc([mesh_psv0_chunk(max_vertices=128)]),
                "ms_v5_workgroup": make_dxbc([mesh_psv0_chunk(threads=(32, 1, 1), max_vertices=3,
                                                            max_primitives=1, group_shared=128)])}
 
