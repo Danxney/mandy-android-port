@@ -393,6 +393,24 @@ class Uninstall(unittest.TestCase):
         self.assertFalse(setup.same_path("", "x"))
 
 
+class ReadOnlyFiles(unittest.TestCase):
+    """A Git clone's .git/objects/pack files are read-only on Windows: uninstalling with "also delete my Mandy
+    folder" must remove them instead of leaving the folder behind."""
+
+    def test_remove_paths_deletes_read_only_files(self):
+        import stat
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "Mandy", "repo", ".git", "objects", "pack")
+            os.makedirs(folder)
+            pack = os.path.join(folder, "pack-x.pack")
+            with open(pack, "wb") as f:
+                f.write(b"x")
+            os.chmod(pack, stat.S_IREAD)
+            left = setup.remove_paths([os.path.join(tmp, "Mandy")])
+            self.assertEqual(left, [])
+            self.assertFalse(os.path.exists(os.path.join(tmp, "Mandy")))
+
+
 class TempUninstaller(unittest.TestCase):
     def test_it_deletes_itself_after_it_exits(self):
         path = os.path.join("C:" + os.sep, "T", "Mandy-Uninstall.exe")
