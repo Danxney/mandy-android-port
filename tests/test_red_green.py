@@ -509,6 +509,25 @@ class Mutation(unittest.TestCase):
         self.assertEqual(r["verdict"], "red then green", r)
         self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [("tools/bar.py", "caught")])
 
+    def test_a_powershell_fix_undone_with_crlf_checkout_is_caught(self):
+        script = "scripts/launch.ps1"
+        fixture = r'''
+from pathlib import Path
+import unittest
+
+class Launch(unittest.TestCase):
+    def test_status(self):
+        script = Path(__file__).resolve().parents[1] / "scripts" / "launch.ps1"
+        self.assertEqual(script.read_bytes(), b"param()\r\nexit 1\r\n")
+'''
+        repo = Repo(self)
+        repo.commit("base", {".gitattributes": "*.ps1 text eol=crlf\n", script: "param()\nexit 0\n"})
+        repo.git("switch", "-q", "-c", "pr")
+        repo.commit("fix", {script: "param()\nexit 1\n", "tests/test_launch.py": fixture})
+        code, r, _ = repo.run("--no-cargo", "--mutate")
+        self.assertEqual((code, r["verdict"]), (0, "red then green"), r)
+        self.assertEqual([(m["file"], m["result"]) for m in r["mutations"]], [(script, "caught")])
+
     # tools/bar.py with two hunks far apart, two() at line 2 (the fix) and settled() at line 15; a test of two().
     BAR = ("def two():\n    return 1\n" + "".join(f"# padding line {i}\n" for i in range(10))
            + "\ndef settled():\n    return False\n")
@@ -596,9 +615,9 @@ class Mutation(unittest.TestCase):
         # The verdict and exit code are those of any test that passes on both.
         self.assertEqual((code, r["verdict"]), (1, "no red"), r)
         self.assertEqual(r["mutations"], [])
-        self.assertEqual(r["mutations_not_run"], "nothing to undo: the diff changes no Rust or Python code outside its "
-                                                 "tests")
-        self.assertIn("mutations: nothing to undo: the diff changes no Rust or Python code outside its tests",
+        self.assertEqual(r["mutations_not_run"], "nothing to undo: the diff changes no Rust, Python or PowerShell code "
+                                                                  "outside its tests")
+        self.assertIn("mutations: nothing to undo: the diff changes no Rust, Python or PowerShell code outside its tests",
                       rg.report(r))
 
     def test_code_only_in_added_files_has_nothing_to_undo_in_the_files_it_modifies(self):
