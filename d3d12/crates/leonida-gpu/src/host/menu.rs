@@ -654,4 +654,42 @@ mod tests {
             Some(OsStr::new("Start-Sleep 3; & $env:LEONIDA_MENU_PLAY -MenuRestart -NoDlss")),
         );
     }
+
+    #[test]
+    fn restart_runs_the_launcher_script_from_a_quoted_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().join("Mandy’s checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let script = checkout.join("play nvidia.ps1");
+        let result = directory.path().join("restart-result.txt");
+        std::fs::write(
+            &script,
+            r#"param([switch]$MenuRestart, [switch]$NoDlss)
+if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
+[IO.File]::WriteAllText($env:RESTART_TEST_RESULT, $PSCommandPath)
+"#,
+        )
+        .unwrap();
+
+        let output = match restart_process(script.as_os_str(), "-MenuRestart -NoDlss")
+            .env("RESTART_TEST_RESULT", &result)
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Windows PowerShell is unavailable; restart execution was skipped");
+                return;
+            }
+            Err(error) => panic!("could not start PowerShell: {error}"),
+        };
+        assert!(
+            output.status.success(),
+            "PowerShell: {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let ran = std::fs::read_to_string(result).expect("the launcher recorded its own path");
+        assert_eq!(std::fs::canonicalize(ran).unwrap(), std::fs::canonicalize(script).unwrap());
+    }
 }
