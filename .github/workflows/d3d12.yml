@@ -59,7 +59,8 @@ jobs:
             git fetch --no-tags --depth=1 origin "${GROUP_BASE}" || base=""
           fi
           if [ -n "$base" ] && files=$(git diff --name-only --no-renames "$base" "$GITHUB_SHA" --); then
-            if ! printf '%s\n' "$files" | grep -qE '^(d3d12/|mods/|\.github/workflows/d3d12\.yml$)'; then
+            # A here-string, not a pipe: under pipefail an early match could kill the writer and skip the build.
+            if ! grep -qE '^(d3d12/|mods/|\.github/workflows/d3d12\.yml$)' <<<"$files"; then
               touched=false
             fi
           fi
