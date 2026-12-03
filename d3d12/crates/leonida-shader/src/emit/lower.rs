@@ -89,6 +89,9 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    /// Dedicated size-query handles counted before dead-code removal.
+    #[cfg(test)]
+    pub size_query_handles: u32,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -1912,7 +1915,6 @@ pub(crate) fn host_inline_rt() -> bool {
     HOST_INLINE_RT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-
 static HOST_MESH_COMPUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host runs mesh shaders. Without them a
@@ -1943,6 +1945,14 @@ pub(super) fn host_mesh_compute() -> bool {
         return on;
     }
     HOST_MESH_COMPUTE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether buffer size queries use dedicated, conservatively non-uniform handles.
+pub(super) fn separate_size_handles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("LEONIDA_SEPARATE_SIZE_HANDLES").is_some_and(|v| v == "1")
+    })
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4019,6 +4029,8 @@ impl<'a> Lower<'a> {
             half_views,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
+            #[cfg(test)]
+            size_query_handles: self.s.size_query_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
@@ -9207,7 +9219,19 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
-        let h = self.handle(site, &src, false, props)?;
+        // On the affected AMD driver, sharing a buffer handle between
+        // getDimensions and a memory access can crash the DXIL compiler.
+        let h = if image.is_none() && separate_size_handles() {
+            let index = self.heap_index(site, first, false)?;
+            let (index, bias) = self.raw_twin(&src, index, false, props);
+            let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), false, true, props, true);
+            if let Some(bias) = bias {
+                self.twin_bias.insert(h, bias);
+            }
+            h
+        } else {
+            self.handle(site, &src, false, props)?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
@@ -10115,7 +10139,7 @@ impl<'a> Lower<'a> {
     /// for [`Lower::buffer_op`].
     fn twin_handle(&mut self, src: &Source, index: V, sampler: bool, nonuniform: bool, props: (u32, u32)) -> V {
         let (index, bias) = self.raw_twin(src, index, sampler, props);
-        let h = self.s.heap_handle_at(self.cur, index, sampler, nonuniform, props, bias.is_some());
+        let h = self.s.heap_handle_at(self.cur, (index, bias.is_some()), sampler, nonuniform, props, false);
         if let Some(bias) = bias {
             self.twin_bias.insert(h, bias);
         }
@@ -16635,8 +16659,9 @@ mod tests {
         for words in [WATERFALL_JOINED_WAVE32, WATERFALL_JOINED_MIXED_WAVE32] {
             let (layout, used) = texture_and_uav_tables();
             let l = lower_wave(words, layout, used, false).unwrap();
-            // One image handle, from the join's per-lane heap index.
-            assert_eq!(l.nonuniform_handles, 1);
+            // One per-lane image handle, plus the optional size-query handle.
+            // This counter is collected before unused queries are removed.
+            assert_eq!(l.nonuniform_handles - l.size_query_handles, 1);
             assert!(!l.wave_ops);
         }
     }
