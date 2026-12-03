@@ -88,7 +88,8 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = package_dir(exe);
+    let title_dir = title_dir.as_path();
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -262,7 +263,11 @@ pub fn run(
         return Ok(());
     }
     leonida_loader::report_crashes();
-    leonida_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    let crash_log = crash_log_file(&temp);
+    // Named in the session's own output: a report that keeps only its last lines (a crash reporter's upload refused,
+    // an exit code) still says where the crash and the title's last debug output were written (#3008, #3147, #2909).
+    println!("crash log      {}", crash_log.display());
+    leonida_loader::log_crashes_to(crash_log);
     leonida_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -372,6 +377,22 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// Where crashes and host GPU failures are appended, with the title's last debug output: beside the title's
+/// `temp` folder, `<data>\<title id>\crashes.log`.
+#[cfg(any(windows, test))]
+fn crash_log_file(temp: &Path) -> std::path::PathBuf {
+    temp.with_file_name("crashes.log")
+}
+
+/// The folder the title's files are looked for in: the executable's own, whole. `Path::parent` of a bare
+/// `game.exe` is `Some("")`, not `None`, which stayed empty here and made the report of a missing DLL read
+/// "not in ," (#2971: no folder named, nothing to check).
+#[cfg(any(windows, test))]
+fn package_dir(exe: &Path) -> std::path::PathBuf {
+    let dir = exe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -528,7 +549,26 @@ impl LoaderLock {
 
 #[cfg(test)]
 mod absent_tests {
-    use super::absent_title_dlls;
+    use super::{absent_title_dlls, crash_log_file, package_dir};
+    use std::path::Path;
+
+    #[test]
+    fn the_crash_log_sits_beside_the_title_temp_folder() {
+        let temp = Path::new("data").join("0000ABCD").join("temp");
+        assert_eq!(crash_log_file(&temp), Path::new("data").join("0000ABCD").join("crashes.log"));
+    }
+
+    #[test]
+    fn the_package_folder_of_a_bare_file_name_is_the_current_folder_whole() {
+        // The premise: the parent of a bare name is an empty path, not None, so `unwrap_or(".")` never applied.
+        assert_eq!(Path::new("game.exe").parent(), Some(Path::new("")));
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(package_dir(Path::new("game.exe")), here);
+        assert_eq!(package_dir(Path::new("./game.exe")), here);
+        assert!(package_dir(Path::new("game.exe")).is_absolute());
+        let elsewhere = here.join("pkg").join("game.exe");
+        assert_eq!(package_dir(&elsewhere), here.join("pkg"));
+    }
 
     #[test]
     fn title_dlls_missing_from_the_folder_are_named_once() {
