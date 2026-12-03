@@ -258,8 +258,8 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
-            // An address range that is refused (ERROR_NOT_ENOUGH_MEMORY) holds no free run of
-            // `size`: say how large the largest one is, to tell a fragmented range from a full one.
+            // An address range that is refused (ERROR_NOT_ENOUGH_MEMORY) holds no aligned free run
+            // of `size`: say how large the largest one is, to tell a fragmented range from a full one.
             let largest = constrained.then(|| largest_free_in(lowest, highest));
             tracing::warn!(
                 size,
@@ -268,7 +268,7 @@ pub extern "system" fn XMemVirtualAlloc(
                 flags = format_args!("{flags:#x}"),
                 lowest = format_args!("{lowest:#x}"),
                 highest = format_args!("{highest:#x}"),
-                largest_free = ?largest,
+                largest_free = format_args!("{largest:x?}"),
                 %error,
                 "XMemVirtualAlloc refused"
             );
@@ -2600,7 +2600,13 @@ mod tests {
 
     #[test]
     fn largest_free_run_clamps_and_joins() {
-        let r = [(0, 10, true), (10, 5, false), (15, 20, true), (35, 10, true), (45, 100, false)];
+        let r = [
+            (0, 10, true),
+            (10, 5, false),
+            (15, 20, true),
+            (35, 10, true),
+            (45, 100, false),
+        ];
         assert_eq!(largest_free_run(r.into_iter(), 0, 200), Some((15, 30)));
         // Bounds cut the regions; the run starting before them counts from the bound.
         assert_eq!(largest_free_run(r.into_iter(), 5, 19), Some((5, 5)));
