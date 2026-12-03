@@ -263,8 +263,11 @@ fn parse_texture_frame_ms(text: Option<&str>) -> Option<u64> {
 /// against the frame it reserved from when it ends (what it did not use goes
 /// back, what it took past its slice, at most one slot, is charged), and a
 /// settle for a frame that has ended is dropped, so a late pass of frame N
-/// takes nothing from frame N+1. Lock-free: a compare-and-swap loop on the
-/// word. (Review of #3291.)
+/// takes nothing from frame N+1. The frame in the word only moves forward: a
+/// reservation that reaches it with an older frame (its worker paused between
+/// reading the frame and reserving) gets nothing and leaves the newer frame's
+/// reservations alone. Lock-free: a compare-and-swap loop on the word. (Review
+/// of #3291.)
 struct FrameTime {
     word: AtomicU64,
 }
@@ -289,6 +292,13 @@ impl FrameTime {
         u64::from(frame) | (u64::from(spent_us) << 32)
     }
 
+    /// Whether frame `tag` comes before frame `seen` (32-bit frame numbers,
+    /// compared across their wrap). The empty word's `u32::MAX` is one before
+    /// frame 0, so every first frame is newer.
+    fn older(tag: u32, seen: u32) -> bool {
+        (tag.wrapping_sub(seen) as i32) < 0
+    }
+
     /// Takes up to `want_us` of frame `frame`'s `cap_us`; None when the
     /// frame has nothing left (its passes stop before any work).
     fn reserve(&self, frame: u64, cap_us: u32, want_us: u32) -> Option<TimeSlice> {
@@ -296,6 +306,9 @@ impl FrameTime {
         let mut now = self.word.load(Ordering::Relaxed);
         loop {
             let (seen, spent) = Self::unpack(now);
+            if Self::older(tag, seen) {
+                return None; // a frame that has ended: it neither resets nor takes the newer frame's time
+            }
             let spent = if seen == tag { spent } else { 0 };
             let granted = want_us.min(cap_us.saturating_sub(spent));
             if granted == 0 {
@@ -425,6 +438,21 @@ mod texture_frame_tests {
         assert_eq!(t.reserve(3, 24_000, 250_000).unwrap().granted_us, 14_500);
         // The next frame starts afresh.
         assert_eq!(t.reserve(4, 8_000, 250_000).unwrap().granted_us, 8_000);
+    }
+
+    #[test]
+    fn a_late_reservation_of_an_ended_frame_gets_nothing() {
+        // Frame 11 holds 3 ms; a worker that read frame 10 before pausing
+        // reserves now: it gets nothing, and frame 11 keeps its 5 ms.
+        let t = FrameTime::new();
+        assert_eq!(t.reserve(11, 8_000, 3_000).unwrap().granted_us, 3_000);
+        assert_eq!(t.reserve(10, 8_000, 250_000), None);
+        assert_eq!(t.reserve(11, 8_000, 250_000).unwrap().granted_us, 5_000);
+        // Across the 32-bit wrap the order holds: u32::MAX comes before 0.
+        let t = FrameTime::new();
+        assert_eq!(t.reserve(u64::from(u32::MAX) + 1, 8_000, 2_000).unwrap().granted_us, 2_000); // frame 0 of the next lap
+        assert_eq!(t.reserve(u64::from(u32::MAX), 8_000, 250_000), None);
+        assert!(FrameTime::older(u32::MAX, 0) && !FrameTime::older(0, u32::MAX) && !FrameTime::older(7, 7));
     }
 }
 
