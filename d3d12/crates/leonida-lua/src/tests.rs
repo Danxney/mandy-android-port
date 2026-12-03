@@ -978,7 +978,7 @@ fn write_file_replaces_hard_link_without_changing_outside_file() {
     std::fs::create_dir_all(at.join("occupied")).unwrap();
 
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
 
     let log = fake.of("a");

@@ -526,7 +526,9 @@ fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), S
 /// Write `data` to a fresh temporary file beside `path` and rename it over
 /// `path`. Replacing the directory entry breaks any pre-existing hard link so
 /// a write cannot mutate a file outside the mod's folder, and avoids leaving a
-/// half-written file on error.
+/// half-written file on error. On Windows, replacing an existing file fails
+/// cleanly (leaving the previous contents intact and removing the temporary
+/// file) if another handle holds `path` open without `FILE_SHARE_DELETE`.
 fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
     static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().ok_or_else(|| {
