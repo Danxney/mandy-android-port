@@ -1877,10 +1877,59 @@ def set_app_id(windows: bool = WINDOWS) -> None:
         pass
 
 
+def reaches(repo: str, ref: str, target: str, git=_git) -> bool:
+    """Whether `ref` is an ancestor of `target` (a fast-forward gets there). Only git's clear "no" (exit 1) is a no:
+    any other failure is left to the fast-forward, which then says what went wrong."""
+    return git(repo, "merge-base", "--is-ancestor", ref, target).returncode != 1
+
+
+def safe_ref_part(name: str) -> str:
+    """A branch name made one path part of a backup branch's name (feature/x -> feature-x)."""
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "branch"
+
+
+def backup_branch_name(now: float | None = None) -> str:
+    return "backup/before-update-" + time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+
+
+def move_to_server_history(repo: str, branch: str, upstream: str, git=_git, extra=(), now: float | None = None) -> int:
+    """Moves the copy onto `upstream` (origin/<branch>) when a fast-forward cannot: the server's history was rewritten
+    or this copy diverged. Never over local changes to tracked files. HEAD is first kept as the branch
+    backup/before-update-<date>-<time>; each (commit, suffix) of `extra` (a local branch's own tip) as that name plus
+    the suffix. Then `branch` is reset to `upstream` and follows it (checkout -B --track). Prints what it did and how
+    to go back; returns git's exit code (0 when moved)."""
+    dirty = git(repo, "status", "--porcelain", "--untracked-files=no")
+    if dirty.returncode != 0 or dirty.stdout.strip():
+        print("The update stopped: this copy has local changes, and the server's history changed, so it cannot be "
+              "fast-forwarded. Nothing was changed: keep or undo them first (git stash, or git checkout -- <file>).",
+              flush=True)
+        return 1
+    name = backup_branch_name(now)
+    saved = []
+    for commit, suffix in [("HEAD", "")] + list(extra):
+        done = git(repo, "branch", name + suffix, commit)
+        if done.returncode != 0:
+            print("The update stopped: git could not save this copy's state as a backup branch. Nothing else was "
+                  "changed. " + (done.stderr or done.stdout).strip()[:300], flush=True)
+            return done.returncode
+        saved.append(name + suffix)
+    done = git(repo, "checkout", "-B", branch, "--track", upstream, timeout=600)
+    if done.returncode != 0:
+        print(f"The update stopped: git checkout failed. This copy's state is saved as the branch {saved[0]}. "
+              + (done.stderr or done.stdout).strip()[:300], flush=True)
+        return done.returncode
+    kept = saved[0] if len(saved) == 1 else ", ".join(saved[:-1]) + " and " + saved[-1]
+    print(f"The server's history changed, so this copy could not simply be fast-forwarded. Its old state was saved as "
+          f"the branch{'es' if len(saved) > 1 else ''} {kept}, and {branch} now follows {upstream}. "
+          f"To go back: git checkout {saved[0]}", flush=True)
+    return 0
+
+
 def switch_branch(repo: str, branch: str, git=_git, build=None, windows: bool = WINDOWS) -> int:
     """Moves the clone to origin's `branch` (the Repository settings' branch): never over local changes; a branch new
-    here is checked out tracking origin's, an existing one is fast-forwarded (pull --ff-only). Then the runtime is
-    rebuilt when d3d12/ differs and the launcher marked when its own files do."""
+    here is checked out tracking origin's, an existing one is fast-forwarded (pull --ff-only), or, when origin's
+    history no longer contains it, kept as a backup branch and reset to origin's (move_to_server_history). Then the
+    runtime is rebuilt when d3d12/ differs and the launcher marked when its own files do."""
     dirty = git(repo, "status", "--porcelain", "--untracked-files=no")
     if dirty.returncode != 0 or dirty.stdout.strip():
         print(f"The update stopped: this copy has local changes, so it was not moved to the branch {branch}. "
@@ -1894,7 +1943,17 @@ def switch_branch(repo: str, branch: str, git=_git, build=None, windows: bool = 
               + (fetched.stderr or fetched.stdout).strip()[:300], flush=True)
         return fetched.returncode
     if git(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
-        steps = (("checkout", branch), ("pull", "--ff-only", "origin", branch))
+        if not reaches(repo, f"refs/heads/{branch}", f"origin/{branch}", git):
+            # The local branch is not an ancestor of origin's (the server's history was rewritten): checking it out
+            # first would leave the copy on the stale branch if the pull then failed. Keep it, move to origin's.
+            tip = git(repo, "rev-parse", f"refs/heads/{branch}").stdout.strip()
+            code = move_to_server_history(repo, branch, f"origin/{branch}", git,
+                                          [] if tip == before else [(tip, f"-{safe_ref_part(branch)}")])
+            if code:
+                return code
+            steps = ()
+        else:
+            steps = (("checkout", branch), ("pull", "--ff-only", "origin", branch))
     else:
         steps = (("checkout", "-b", branch, "--track", f"origin/{branch}"),)
     for step in steps:
@@ -1951,6 +2010,24 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
         print("Already up to date.", flush=True)
         return 0
     print(f"Updating: {status['behind']} new commit(s) ...", flush=True)
+    if not reaches(repo, "HEAD", "@{u}", git):
+        # HEAD is not an ancestor of the upstream: the server's history was rewritten (or this copy has commits of
+        # its own), and a fast-forward cannot get there. Keep HEAD as a backup branch, then follow the server's.
+        local = git(repo, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        upstream = git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
+        if not local or local == "HEAD" or not upstream:
+            print("The update stopped: git could not fast-forward (local changes or another branch?). "
+                  "Nothing was changed.", flush=True)
+            return 1
+        code = move_to_server_history(repo, local, upstream, git)
+        if code:
+            return code
+        after = git(repo, "rev-parse", "HEAD").stdout.strip()
+        names = git(repo, "diff", "--name-only", before, after)
+        if names.returncode == 0 and launcher_files_changed(names.stdout.splitlines()):
+            print(LAUNCHER_UPDATED, flush=True)
+        changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
+        return rebuild_if_changed(changed, repo, build, windows)
     pulled = git(repo, "pull", "--ff-only", timeout=600)
     print((pulled.stdout + pulled.stderr).strip(), flush=True)
     if pulled.returncode != 0:
