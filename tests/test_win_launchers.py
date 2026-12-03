@@ -445,6 +445,52 @@ $lines = & $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoPrecom
             wrapper = (ROOT / "scripts" / "play-d3d12.ps1").read_text(encoding="utf-8")
             self.assertIn("$launch.CardMask", wrapper)
 
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_menu_restart_preserves_pc_glyphs_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            glyphs = root / "Bob's prompts"
+
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+$options = @{
+    Exe = $env:TEST_NVIDIA_EXE
+    DryRun = $true
+    NoDlss = $true
+    NoPrecompile = $true
+    WindowsBarMB = 0
+}
+& $env:TEST_NVIDIA_LAUNCHER @options -PcGlyphs $env:TEST_GLYPHS
+& $env:TEST_NVIDIA_LAUNCHER @options
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_GLYPHS=str(glyphs))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env,
+                check=True,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            restart_args = [line for line in result.stdout.splitlines() if line.startswith("LEONIDA_MENU_ARGS=")]
+            self.assertEqual(len(restart_args), 2, result.stdout)
+            quoted = str(glyphs).replace("'", "''")
+            self.assertIn(f" -PcGlyphs '{quoted}' ", restart_args[0])
+            self.assertNotIn("-PcGlyphs", restart_args[1])
+
     def test_static_quoting_and_no_pause_guards(self) -> None:
         build_txt = BUILD_BAT.read_text(encoding="utf-8")
         mods_txt = MODS_BAT.read_text(encoding="utf-8")
