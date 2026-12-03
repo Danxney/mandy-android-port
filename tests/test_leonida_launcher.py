@@ -691,6 +691,157 @@ class ZipToCloneTests(unittest.TestCase):
                                                            "missing/new.txt"]), ["dir", "file"])
 
 
+class RewrittenHistoryTests(unittest.TestCase):
+    """Update Mandy on a copy whose branch is not an ancestor of the server's any more (the history was rewritten):
+    the old state is kept as a backup branch and the copy follows the server's, never left on the stale branch."""
+
+    @staticmethod
+    def rev_parse(args):
+        if "@{u}" in args:
+            return "origin/main"
+        if args[-2:] == ("--abbrev-ref", "HEAD"):
+            return "main"
+        if args[-1] == "refs/heads/dev":
+            return "0ld0dev"
+        return "0ld0head"
+
+    def call_with(self, call, answers):
+        git = FakeGit(dict({"rev-parse": (0, self.rev_parse), "diff": (0, "")}, **answers))
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
+            os.mkdir(os.path.join(tmp, ".git"))
+            code = call(tmp, git)
+        return code, git.calls, out.getvalue()
+
+    def switch(self, answers):
+        return self.call_with(
+            lambda tmp, git: launcher.switch_branch(tmp, "dev", git, build=lambda *a: 0, windows=False), answers)
+
+    def update(self, answers):
+        return self.call_with(lambda tmp, git: launcher.run_update(tmp, git, build=lambda *a: 0, windows=False),
+                              dict({"rev-list": (0, "3")}, **answers))
+
+    def backups(self, calls):
+        return [call for call in calls if call[0] == "branch"]
+
+    def test_a_stale_local_branch_is_kept_and_never_checked_out(self):
+        code, calls, out = self.switch({"status": (0, ""), "merge-base": (1, "")})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(("checkout", "dev"), calls)
+        self.assertFalse(any(call[0] == "pull" for call in calls))
+        saved = self.backups(calls)
+        self.assertEqual(len(saved), 2, saved)
+        self.assertRegex(saved[0][1], r"^backup/before-update-\d{8}-\d{6}$")
+        self.assertEqual(saved[0][2], "HEAD")
+        self.assertEqual(saved[1], ("branch", saved[0][1] + "-dev", "0ld0dev"))
+        self.assertIn(("checkout", "-B", "dev", "--track", "origin/dev"), calls)
+        self.assertLess(calls.index(saved[1]), calls.index(("checkout", "-B", "dev", "--track", "origin/dev")))
+        self.assertIn("The server's history changed", out)
+        self.assertIn(f"To go back: git checkout {saved[0][1]}", out)
+
+    def test_a_diverged_pull_is_kept_as_a_backup_and_moved(self):
+        code, calls, out = self.update({"merge-base": (1, "")})
+        self.assertEqual(code, 0, out)
+        self.assertFalse(any(call[0] == "pull" for call in calls))
+        self.assertIn(("merge-base", "--is-ancestor", "HEAD", "@{u}"), calls)
+        saved = self.backups(calls)
+        self.assertEqual(len(saved), 1, saved)
+        self.assertEqual(saved[0][2], "HEAD")
+        self.assertIn(("checkout", "-B", "main", "--track", "origin/main"), calls)
+        self.assertIn(f"saved as the branch {saved[0][1]}, and main now follows origin/main", out)
+        self.assertIn("Updated.", out)
+
+    def test_a_fast_forward_is_unchanged(self):
+        code, calls, out = self.update({"merge-base": (0, ""), "pull": (0, "")})
+        self.assertEqual(code, 0, out)
+        self.assertIn(("pull", "--ff-only"), calls)
+        self.assertEqual(self.backups(calls), [])
+        self.assertFalse(any(call[0] == "checkout" for call in calls))
+        code, calls, out = self.switch({"status": (0, ""), "merge-base": (0, "")})
+        self.assertEqual(code, 0, out)
+        self.assertIn(("checkout", "dev"), calls)
+        self.assertIn(("pull", "--ff-only", "origin", "dev"), calls)
+        self.assertEqual(self.backups(calls), [])
+
+    def test_local_changes_still_stop_it(self):
+        code, calls, out = self.update({"merge-base": (1, ""), "status": (0, " M tools/x.py\n")})
+        self.assertEqual(code, 1)
+        self.assertIn("local changes", out)
+        self.assertIn("Nothing was changed", out)
+        self.assertFalse(any(call[0] in ("branch", "checkout", "pull") for call in calls))
+        code, calls, out = self.switch({"status": (0, " M tools/x.py\n"), "merge-base": (1, "")})
+        self.assertEqual(code, 1)
+        self.assertFalse(any(call[0] in ("branch", "checkout", "pull", "fetch") for call in calls))
+
+
+@unittest.skipIf(shutil.which("git") is None, "git is not installed")
+class RewrittenHistoryGitTests(unittest.TestCase):
+    """The same with the real git: a bare origin whose main is force-pushed onto a rewritten history that shares
+    only the first commit with an old clone (as git.leonida.now's after 2026-11-23)."""
+
+    run_git = staticmethod(ZipToCloneTests.run_git)
+    write = staticmethod(ZipToCloneTests.write)
+    read = staticmethod(ZipToCloneTests.read)
+
+    def setup_origin(self, tmp):
+        work, bare = os.path.join(tmp, "work"), os.path.join(tmp, "origin.git")
+        os.mkdir(work)
+        self.run_git(work, "init", "-q")
+        self.run_git(work, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.write(work, {"a.txt": "one\n", "d3d12/x.rs": "v1\n"})
+        self.run_git(work, "add", "-A")
+        self.run_git(work, "commit", "-q", "-m", "root")
+        self.write(work, {"a.txt": "old two\n"})
+        self.run_git(work, "commit", "-q", "-am", "old second")
+        self.run_git(work, "branch", "dev")
+        subprocess.run(["git", "clone", "-q", "--bare", work, bare], capture_output=True, check=True)
+        copy = os.path.join(tmp, "copy")
+        subprocess.run(["git", "clone", "-q", bare, copy], capture_output=True, check=True)
+        old = self.run_git(copy, "rev-parse", "HEAD")
+        # The server's history is rewritten from the root on: main and dev no longer contain the copy's commits.
+        self.run_git(work, "reset", "-q", "--hard", "HEAD~1")
+        self.write(work, {"a.txt": "new two\n", "d3d12/x.rs": "v2\n"})
+        self.run_git(work, "commit", "-q", "-am", "new second")
+        self.run_git(work, "branch", "-f", "dev")
+        self.run_git(work, "push", "-q", "--force", bare, "main", "dev")
+        return work, copy, old
+
+    def test_an_old_clone_follows_the_rewritten_main(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, copy, old = self.setup_origin(tmp)
+            self.write(copy, {"game_path.txt": "D:/Games\n"})   # untracked: left alone
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(launcher.run_update(copy, windows=False), 0, out.getvalue())
+            self.assertEqual(self.run_git(copy, "rev-parse", "HEAD"), self.run_git(work, "rev-parse", "main"))
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "HEAD"), "main")
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "@{u}"), "origin/main")
+            self.assertEqual(self.read(copy, "a.txt"), "new two\n")
+            self.assertEqual(self.read(copy, "game_path.txt"), "D:/Games\n")
+            backup = self.run_git(copy, "branch", "--list", "backup/before-update-*", "--format=%(refname:short)")
+            self.assertEqual(self.run_git(copy, "rev-parse", backup), old)
+            self.assertIn(f"To go back: git checkout {backup}", out.getvalue())
+            self.assertIn("d3d12/ changed", out.getvalue())
+            self.assertEqual(launcher.update_status(copy)["kind"], "current")
+
+    def test_a_stale_local_branch_is_not_left_checked_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, copy, old = self.setup_origin(tmp)
+            # The copy had followed dev before (its old tip), then went back to main.
+            self.run_git(copy, "branch", "dev", old)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = launcher.switch_branch(copy, "dev", build=lambda *a: 0, windows=False)
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "HEAD"), "dev")
+            self.assertEqual(self.run_git(copy, "rev-parse", "HEAD"), self.run_git(work, "rev-parse", "dev"))
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "@{u}"), "origin/dev")
+            backups = self.run_git(copy, "branch", "--list", "backup/before-update-*",
+                                   "--format=%(refname:short)").split()
+            self.assertEqual(len(backups), 1, backups)   # HEAD and the old dev were the same commit: one backup
+            self.assertEqual(self.run_git(copy, "rev-parse", backups[0]), old)
+
+
 class ClearShaderCacheTests(unittest.TestCase):
     """Tools > Clear shader cache: the data folder's cache-2 goes, the saves in data/ and anything else stay; refused
     while the game runs."""

@@ -296,9 +296,12 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
 - **Updates**: at every start the launcher runs `git fetch` in
   its own folder and, when the clone is behind the branch it follows, lists the new commits in the Play page's
   Updates card (`git log --first-parent HEAD..@{u}`) with an **Update Mandy** button. Update runs `git pull --ff-only`
-  (it stops, changing nothing, if local changes or another branch are in the way), then, on Windows, rebuilds the
-  runtime when `d3d12/` changed; on Linux it only says that `d3d12/` changed, and the rebuild is yours to run
-  ([linux.md](linux.md#the-runtime-under-wine-or-proton)). A missing git, a failed check (with git's reason) or a
+  (it stops, changing nothing, if local changes or another branch are in the way). When the clone's branch is no
+  longer an ancestor of the server's (its history was rewritten, as `git.leonida.now`'s after 2026-11-23), it first
+  keeps the old state as a branch `backup/before-update-<date>-<time>`, then resets the branch to `origin`'s and
+  follows it (`git checkout -B <branch> --track origin/<branch>`) and says how to go back. Then, on Windows, it
+  rebuilds the runtime when `d3d12/` changed; on Linux it only says that `d3d12/` changed, and the rebuild is yours
+  to run ([linux.md](linux.md#the-runtime-under-wine-or-proton)). A missing git, a failed check (with git's reason) or a
   branch that follows no upstream is shown in the Updates card and the rail instead of an update.
 - **A copy downloaded as a zip** has no `.git`. Its Updates card says so, with **Update Mandy**, which makes the
   folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://git.leonida.now/leonida/mandy.git`,
