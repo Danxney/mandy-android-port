@@ -853,7 +853,7 @@ def mutate(tree: Path, green: str, hunks: list[tuple[str, int, str]], targets: l
             entry["result"] = "timed out building"
         elif s["timed_out"]:
             entry["result"] = "caught by timeout"
-        elif not any(t in s["tests"] for t in targets):
+        elif s["no_build"] or not all(t in s["tests"] for t in targets):
             entry["result"] = "does not build"
         else:
             entry["result"] = "not caught"
