@@ -583,6 +583,51 @@ $options = @{
             self.assertIn("Python 3.12 or newer is needed", r_missing.stdout + r_missing.stderr)
 
     @unittest.skipUnless(POWERSHELL, "requires PowerShell")
+    def test_nvidia_relative_folders_are_made_whole_from_the_callers_folder(self) -> None:
+        # The runtime and the F1 menu's restart run from the launcher's root, not from where the start was typed.
+        with tempfile.TemporaryDirectory() as td:
+            # The long name: a TEMP given in 8.3 form (RUNNER~1 on the CI) is what PowerShell's location spells out.
+            root = Path(os.path.realpath(td))
+            scripts = root / "scripts"
+            scripts.mkdir()
+            launcher = scripts / NVIDIA_LAUNCHER.name
+            shutil.copyfile(NVIDIA_LAUNCHER, launcher)
+            executable = root / "synthetic title.exe"
+            executable.touch()
+            caller = root / "caller's folder"
+            caller.mkdir()
+
+            command = r"""
+$ErrorActionPreference = 'Stop'
+function Get-CimInstance {
+    param([string]$ClassName)
+    if ($ClassName -ne 'Win32_OperatingSystem') { throw "Unexpected CIM query: $ClassName" }
+    [pscustomobject]@{ BuildNumber = '26100' }
+}
+Set-Location -LiteralPath $env:TEST_CALLER
+& $env:TEST_NVIDIA_LAUNCHER -Exe $env:TEST_NVIDIA_EXE -DryRun -NoDlss -NoPrecompile -WindowsBarMB 0 `
+    -DlssDir 'sdk\dlss' -StreamlineDir 'sdk\streamline' -FidelityFxDir 'sdk\fidelityfx'
+"""
+            env = {name: value for name, value in os.environ.items() if not name.upper().startswith("LEONIDA_")}
+            env.update(TEST_NVIDIA_LAUNCHER=str(launcher), TEST_NVIDIA_EXE=str(executable), TEST_CALLER=str(caller))
+            result = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
+                env=env,
+                check=True,
+                capture_output=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            said = dict(line.split("=", 1) for line in result.stdout.splitlines() if line.startswith("LEONIDA_"))
+            dlss, streamline, fidelityfx = (str(caller / "sdk" / name) for name in ("dlss", "streamline", "fidelityfx"))
+            self.assertEqual(said.get("LEONIDA_DLSS_DIR"), dlss, result.stdout)
+            self.assertEqual(said.get("LEONIDA_STREAMLINE_DIR"), streamline, result.stdout)
+            restart = said["LEONIDA_MENU_ARGS"]
+            for switch, path in (("DlssDir", dlss), ("StreamlineDir", streamline), ("FidelityFxDir", fidelityfx)):
+                self.assertIn(f" -{switch} '{path.replace(chr(39), chr(39) * 2)}' ", restart)
+
+    @unittest.skipUnless(POWERSHELL, "requires PowerShell")
     def test_dynamic_resolution_preset_forwards_explicit_motion_blur_values(self) -> None:
         preset_source = NVIDIA_LAUNCHER.with_name("play-X-1080-1440p.ps1")
         stub = r"""

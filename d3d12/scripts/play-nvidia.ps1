@@ -114,6 +114,17 @@ if ($Dlss -and ($Resolution -or $Lowest)) { Write-Host '-Dlss sets the render he
 if ($Resolution -and $Lowest) { Write-Host '-Resolution holds one height, -Lowest lets the title pick from a lowest one: one or the other.'; return }
 if ($Dlss -and $NoDlss) { Write-Host '-Dlss and -NoDlss: one or the other.'; return }
 $Exe = (Resolve-Path $Exe).Path
+# The folders typed are read from where this start was made. The runtime runs from $root, and so does the F1 menu's
+# SAVE AND RESTART (LEONIDA_MENU_ARGS), so a relative one would point under it there: each is made whole here, both
+# the value and the switch replayed. A folder that is not there yet stays named as typed, made whole.
+foreach ($name in 'DlssDir', 'StreamlineDir', 'FidelityFxDir', 'PcGlyphs') {
+    if (-not $PSBoundParameters[$name]) { continue }
+    # A drive that is not there cannot be made whole: the folder stays as typed, for the checks below to name.
+    try { $whole = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PSBoundParameters[$name]) }
+    catch { continue }
+    Set-Variable -Name $name -Value $whole
+    $PSBoundParameters[$name] = $whole
+}
 
 # NVIDIA's own files: where they are (Get-NVIDIA-DLSS.cmd puts them in nvidia-sdk\). Nothing is downloaded here.
 if (-not $DlssDir) { $DlssDir = $env:LEONIDA_DLSS_DIR }
