@@ -164,8 +164,8 @@ HEADER = "| Claimed | ID | By | Age (days) | Open PRs naming the ID |\n|---|---|
 def counts_line(rows, ever, now):
     unmatched = sum(1 for r in rows if not r[4])
     return ("%d IDs claimed in the threads read, %d with no `done:`/`released:` line, %d of those with no open pull "
-            "request naming them. Updated %s UTC."
-            % (ever, len(rows), unmatched, now.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M")))
+            "request naming them. Updated %s (UTC)."
+            % (ever, len(rows), unmatched, now.astimezone(datetime.timezone.utc).strftime("%Y-%m-%d")))
 
 
 def render_table(rows, ever, now, budget=None):
