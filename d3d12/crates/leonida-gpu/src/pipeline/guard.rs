@@ -33,6 +33,7 @@ use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, HANDLE};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
 };
+use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, Sleep, WaitForSingleObject};
 
 use super::make::Pending;
@@ -60,6 +61,26 @@ static CRASH_EVENT: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_JOBS: Mutex<Vec<Option<(Arc<Pending>, bool)>>> = Mutex::new(Vec::new());
 /// What the watcher does with the worker's pipeline (`make::worker_lost`).
 static LOST: OnceLock<fn(usize, Arc<Pending>, bool)> = OnceLock::new();
+
+/// Where our own image is mapped (0 until [`start`] fills it). A fault whose
+/// instruction is inside it is ours, not the driver compiler's, and stays
+/// fatal: the guard must never name a pipeline for a fault in our own code.
+static OWN_IMAGE: AtomicUsize = AtomicUsize::new(0);
+
+/// The allocation our instruction at `pc` belongs to, or 0 when the kernel
+/// cannot say (`VirtualQuery` takes no loader lock, so a handler may ask).
+fn allocation_base(pc: usize) -> usize {
+    // SAFETY: a plain query about this process's own address space.
+    unsafe {
+        let mut info = std::mem::zeroed::<MEMORY_BASIC_INFORMATION>();
+        let asked = VirtualQuery(
+            pc as *const std::ffi::c_void,
+            &mut info,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        if asked == 0 { 0 } else { info.AllocationBase as usize }
+    }
+}
 
 thread_local! {
     /// This worker's slot (`usize::MAX`: none).
@@ -96,9 +117,15 @@ pub(super) fn start(lost: fn(usize, Arc<Pending>, bool)) {
             return;
         }
         // SAFETY: a handler that lives as long as the process.
-        unsafe {
-            AddVectoredExceptionHandler(1, Some(crashed));
+        let registered = unsafe { AddVectoredExceptionHandler(1, Some(crashed)) };
+        if registered.is_null() {
+            tracing::warn!(
+                "the driver's compiler crashes are not caught: no vectored exception handler was registered"
+            );
+            return;
         }
+        // Where our own instructions are: a fault there is never the compiler's.
+        OWN_IMAGE.store(allocation_base(crashed as *const () as usize), Ordering::Release);
         tracing::info!("the driver's compiler crashing on a worker is caught (LEONIDA_COMPILER_GUARD=0: not)");
     });
 }
@@ -187,6 +214,17 @@ unsafe extern "system" fn crashed(info: *mut EXCEPTION_POINTERS) -> i32 {
         compiling,
     ) {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // A fault whose instruction is in our own image is not the driver's
+    // compiler: it stays fatal, and no pipeline is named for it.
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: the system passes a live context.
+        let rip = unsafe { (*(*info).ContextRecord).Rip } as usize;
+        let own = OWN_IMAGE.load(Ordering::Acquire);
+        if own != 0 && allocation_base(rip) == own {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
     }
     let slot = SLOT.try_with(Cell::get).unwrap_or(usize::MAX);
     if slot >= MAX_SLOTS {
