@@ -1,0 +1,22 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[target.aarch64-pc-windows-msvc]
+linker = "lld-link"
+ar = "llvm-lib"
+# The Windows SDK and MSVC toolchain are provided by xwin (https://github.com/Jake-Shadle/xwin)
+# Set up the environment before building:
+#   xwin --accept-license --sdk-version 10.0.26100 --arch arm64 splat --use-winsysroot-style --preserve-ms-arch-notation --output ~/.local/share/xwin-sdk-arm64
+#   export XWIN_DIR=~/.local/share/xwin-sdk-arm64
+#   export CC=aarch64-pc-windows-msvc-clang-cl
+#   export CXX=aarch64-pc-windows-msvc-clang-cl
+#   export AR=llvm-lib
+#   export LINK=lld-link
+#   cargo build --target aarch64-pc-windows-msvc --manifest-path d3d12/Cargo.toml
+#
+# The linker flags are passed via the CMake toolchain (clang-cl-xwin-arm64.cmake) which sets
+# --target=aarch64-pc-windows-msvc and /winsysroot. For direct cargo builds, you can set:
+# rustflags = ["-C", "link-arg=/winsysroot:${XWIN_DIR}", "-C", "linker=lld-link"]
+
+# For windows-sys and windows crates, the target is aarch64-pc-windows-msvc
+# No additional config needed as they support this target.
