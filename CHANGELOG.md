@@ -43,6 +43,8 @@ on the day they were made.
   for the driver's compiler threads (#2588).
 - How the beta branch is filled and kept in step with `main`: `docs/beta.md` (#3428).
 - `cargo clippy -D warnings` is clean again on `leonida-gpu` (#3453).
+- The game gate keeps its run's numbers in a checked `run.zip` (#3483), and a new tool lines up the
+  ExecuteIndirect census with the CPU A/B phases (#3500).
 
 ### Known issues
 - 8 GB cards run at the edge of their video memory; 6 GB cards are not enough.
