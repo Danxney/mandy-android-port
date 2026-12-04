@@ -34,7 +34,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "leonida",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Run an Xbox Series title natively on Windows",
+    after_help = "To play, start Launcher.bat (or scripts\\play-d3d12.ps1, d3d12\\scripts\\play-nvidia.ps1): they \
+                  pass `run <title exe> --execute` with the settings. Started with no command, this help ends \
+                  the run with exit code 2."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -245,6 +248,10 @@ fn main() -> Result<()> {
             console,
             title_args,
         } => {
+            // The addresses translated shaders reach, held for the title's memory before a
+            // library in the process takes them (`LEONIDA_TITLE_RANGE`).
+            #[cfg(windows)]
+            leonida_gpu::title_range::keep();
             leonida_hle::runtime::set_title_args(title_args);
             // What this run was started with, in its log.
             leonida_hle::runtime::log_settings(&leonida::settings_line(std::env::vars(), &renamed));
@@ -300,4 +307,25 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see leonida.example.toml)"
     );
     Ok(all)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_help_says_how_to_play_since_a_wrapper_that_passes_no_command_ends_on_it() {
+        // Two players' launcher reports ended on this help and exit code 2 (#3223, #2838): nothing in it said
+        // what starts the game.
+        let help = super::Cli::command().render_help().to_string();
+        assert!(help.contains("Launcher.bat"), "{help}");
+        assert!(help.contains("run <title exe> --execute"), "{help}");
+    }
+
+    #[test]
+    fn no_command_is_a_usage_error_with_exit_code_2() {
+        use clap::Parser;
+        let err = super::Cli::try_parse_from(["leonida"]).err().expect("a command is required");
+        assert_eq!(err.exit_code(), 2);
+    }
 }
