@@ -295,8 +295,8 @@ pub(crate) fn plan_parts(start: u64, end: u64, step: u64, mirrored_count: u32, r
         // one across its end. One across either end is a part of its own.
         let first = (from - start) / step;
         let last = ((to - start).div_ceil(step)).min(mirrored);
-        each_page_run(start, step, first, last, page_size, |index, end| {
-            parts.push((index, end, true));
+        each_page_run(start, step, first, last, page_size, |index, run_end| {
+            parts.push((index, run_end, true));
         });
     }
     parts.sort_unstable_by_key(|&(first, last, _)| (first, last));
