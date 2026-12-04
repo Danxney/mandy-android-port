@@ -1068,10 +1068,10 @@ fn plane_twin_barrier(b: &Barrier) -> Option<Barrier> {
 
 /// Leonida: the flags of an unordered access or aliasing barrier as the host's D3D12 takes them. The public API
 /// has no flag for these two kinds (a split barrier is for transitions; the flags value must be none), while
-/// the console's header gives them bit 0 (begin only), bit 1 (end only) and bit 16 (do not flush the pipeline).
+/// the console's flags are bit 0 (begin only), bit 1 (end only) and bit 16 (do not flush the pipeline).
 /// Passed on as they were, they made the host's debug layer fail the call. The split is dropped, not
-/// translated: the host has no split form for these kinds, and the whole barrier at the first half is the safe
-/// order (the title leaves the resource alone between the halves, so waiting early costs only time).
+/// translated: the host has no split form for these kinds, so bits 0 and 1 both become 0 and the begin half and
+/// the end half each go as a whole barrier, at least as strong as the split form (one more barrier for each pair).
 /// `LEONIDA_BARRIER_CONSOLE_FLAGS=0` passes the flags on again (the earlier behaviour).
 #[cfg(windows)]
 fn host_flags(b: &Barrier) -> u32 {
@@ -1094,14 +1094,21 @@ const FLAGS_NOTED: usize = 8;
 
 /// Barriers whose flags were dropped, and the pairs already noted.
 static DROPPED_FLAGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NOTED_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NOTED_FLAGS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
 
 fn note_dropped_flags(kind: u32, flags: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     let total = DROPPED_FLAGS.fetch_add(1, Relaxed) + 1;
+    if NOTED_FULL.load(Relaxed) {
+        return;
+    }
     let Ok(mut noted) = NOTED_FLAGS.lock() else { return };
     if noted.len() < FLAGS_NOTED && !noted.contains(&(kind, flags)) {
         noted.push((kind, flags));
+        if noted.len() == FLAGS_NOTED {
+            NOTED_FULL.store(true, Relaxed);
+        }
         tracing::info!(
             kind,
             flags = format_args!("{flags:#x}"),
