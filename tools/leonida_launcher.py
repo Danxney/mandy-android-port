@@ -793,6 +793,18 @@ class KbmEditor:
 MOUSE_SPEED_RANGE = (0.25, 3.0)
 MOUSE_SPEED = re.compile(r"^\d{1,2}(\.\d{1,2})?$")
 
+# The Controls page fits one screen without scrolling (the launcher's default window, and the one a 1366x768 screen
+# gets): the drawn keyboard is at most this tall (pixels at 96 dpi; px() scales it) and narrower when that limits it.
+KBM_BOARD_MAX_H = 176
+
+
+def kbm_key_unit(width: float, max_height: float, board_w: float, board_h: float) -> float:
+    """The drawn keyboard's key size in pixels: as wide as the canvas allows, unless that would make the drawing
+    taller than `max_height` (then it is scaled down and centred)."""
+    if width <= 0 or board_w <= 0 or board_h <= 0:
+        return 0.0
+    return min(width / board_w, max(0.0, max_height - 4) / board_h)
+
 
 def mouse_speed_value(text: str) -> float:
     """The slider's value of the saved speed: 1 for "" or one that does not read, kept in the runtime's 0.1..10."""
@@ -6428,13 +6440,22 @@ def run_gui() -> int:
             self.root.destroy()
 
         # ---- Settings
-        def scrolled(self, page, name="Settings"):
+        def scrolled(self, page, name="Settings", hide_bar=False):
             """A frame in `page` that scrolls with the wheel when it is taller than the window. `name` is the page's
             key: one wheel handler serves every scrolled page and scrolls the one shown (a second page binding its own
-            handler for the whole window used to replace the first, so Settings' wheel moved the hidden Controls)."""
+            handler for the whole window used to replace the first, so Settings' wheel moved the hidden Controls).
+            With `hide_bar`, the scroll bar shows only while the page is taller than the window (Controls fits)."""
             canvas = tk.Canvas(page, bg=BG, highlightthickness=0)
             bar = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
-            canvas.configure(yscrollcommand=bar.set)
+
+            def moved(first, last):
+                bar.set(first, last)
+                if hide_bar:
+                    if float(first) <= 0.0 and float(last) >= 1.0:
+                        bar.grid_remove()
+                    else:
+                        bar.grid()
+            canvas.configure(yscrollcommand=moved)
             canvas.grid(row=0, column=0, sticky="nsew")
             bar.grid(row=0, column=1, sticky="ns")
             inner = tk.Frame(canvas, bg=BG)
@@ -7586,10 +7607,10 @@ def run_gui() -> int:
             page = self.pages["Controls"]
             page.columnconfigure(0, weight=1)
             page.rowconfigure(0, weight=1)
-            inner = self.scrolled(page, "Controls")
+            inner = self.scrolled(page, "Controls", hide_bar=True)
             inner.columnconfigure(0, weight=1)
             head = tk.Frame(inner, bg=BG)
-            head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(24), px(12)))
+            head.grid(row=0, column=0, sticky="ew", padx=px(24), pady=(px(14), px(8)))
             tk.Label(head, text=t("Controls"), bg=BG, fg=TEXT, font=("Segoe UI Semibold", 16), anchor="w",
                      padx=0).pack(fill="x")
             tk.Label(head, text=t("Keyboard and mouse keys of the DX12 runtime, on foot and in a vehicle. Saved at "
@@ -7606,13 +7627,13 @@ def run_gui() -> int:
             self.kbm_saved_tab = None
 
             board = tk.Frame(inner, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
-            board.grid(row=1, column=0, sticky="ew", padx=px(24), pady=(0, px(16)))
+            board.grid(row=1, column=0, sticky="ew", padx=px(24), pady=(0, px(8)))
             board.columnconfigure(0, weight=1)
             strip = tk.Frame(board, bg=PANEL2)
             strip.grid(row=0, column=0, sticky="ew")
             strip.columnconfigure(1, weight=1)
             Segmented(strip, self.kbm_table, [("foot", t("On foot")), ("vehicle", t("In a vehicle"))],
-                      self.k).grid(row=0, column=0, sticky="w", padx=px(12), pady=px(10))
+                      self.k).grid(row=0, column=0, sticky="w", padx=px(12), pady=px(6))
             self.kbm_hint = tk.Label(strip, text="", bg=PANEL2, fg=MUTED, font=("Segoe UI", 9), anchor="w",
                                      padx=px(12))
             self.kbm_hint.grid(row=0, column=1, sticky="ew")
@@ -7622,8 +7643,8 @@ def run_gui() -> int:
             self.kbm_reset_button.grid(row=0, column=3, sticky="e", padx=(0, px(12)))
             Tip([self.kbm_reset_button], t("Back to the runtime's own layout (GTA V's PC keys). Undo brings yours "
                                            "back."), self.k)
-            self.kbm_canvas = tk.Canvas(board, bg=PANEL, highlightthickness=0, height=px(240))
-            self.kbm_canvas.grid(row=1, column=0, sticky="ew", padx=px(16), pady=(px(14), px(4)))
+            self.kbm_canvas = tk.Canvas(board, bg=PANEL, highlightthickness=0, height=px(KBM_BOARD_MAX_H))
+            self.kbm_canvas.grid(row=1, column=0, sticky="ew", padx=px(16), pady=(px(8), px(2)))
             self.kbm_canvas.bind("<Configure>", lambda _e: self.kbm_draw())
             self.kbm_canvas.tag_bind("key", "<Enter>", self.kbm_key_enter)
             self.kbm_canvas.tag_bind("key", "<Leave>", self.kbm_key_leave)
@@ -7633,22 +7654,34 @@ def run_gui() -> int:
                 text=t("The wheel and the middle button cannot be bound: the runtime reads the left and right "
                        "buttons only."), fg=MUTED))
             self.kbm_canvas.tag_bind("wheel", "<Leave>", lambda _e: self.kbm_status.configure(text=""))
+            # Under the drawing, on one line: what the pointer is on (or the last change) and the mouse's look
+            # speed and inversion. The groups' colours are the lists' own titles: no legend.
             foot = tk.Frame(board, bg=PANEL)
-            foot.grid(row=2, column=0, sticky="ew", padx=px(16), pady=(0, px(12)))
+            foot.grid(row=2, column=0, sticky="ew", padx=px(16), pady=(0, px(6)))
             foot.columnconfigure(0, weight=1)
             self.kbm_status = tk.Label(foot, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 9), anchor="w",
-                                       justify="left", padx=0)
+                                       justify="left", padx=0, wraplength=px(420))
             self.kbm_status.grid(row=0, column=0, sticky="ew")
-            legend = tk.Frame(foot, bg=PANEL)
-            legend.grid(row=0, column=1, sticky="e")
-            for group in KBM_GROUPS:
-                tk.Label(legend, text="\u25cf", bg=PANEL, fg=self.KBM_COLOURS[group], font=("Segoe UI", 9),
-                         padx=0).pack(side="left", padx=(px(10), px(3)))
-                tk.Label(legend, text=t(KBM_GROUP_NAMES[group]), bg=PANEL, fg=MUTED, font=("Segoe UI", 8),
-                         padx=0).pack(side="left")
+            tk.Label(foot, text=t("Mouse look speed"), bg=PANEL, fg=TEXT, font=("Segoe UI", 9), anchor="e",
+                     padx=0).grid(row=0, column=1, sticky="e", padx=(px(12), px(8)))
+            self.vars["mouse_speed"] = tk.StringVar(value=self.settings.get("mouse_speed", ""))
+            self.kbm_speed = Slider(foot, mouse_speed_value(self.vars["mouse_speed"].get()), MOUSE_SPEED_RANGE,
+                                    self.kbm_speed_changed, self.k, length=150)
+            self.kbm_speed.grid(row=0, column=2, sticky="e")
+            self.kbm_speed_label = tk.Label(foot, text="", bg=PANEL, fg=TEXT, font=("Consolas", 9), width=6,
+                                            anchor="w", padx=px(6))
+            self.kbm_speed_label.grid(row=0, column=3, sticky="e")
+            Tip([self.kbm_speed], t("How fast the mouse turns the camera (LEONIDA_MOUSE_SENSITIVITY; 1 is the "
+                                    "runtime's own). Double-click: back to 1."), self.k)
+            tk.Label(foot, text=t("Invert up and down"), bg=PANEL, fg=TEXT, font=("Segoe UI", 9), anchor="e",
+                     padx=0).grid(row=0, column=4, sticky="e", padx=(px(12), px(8)))
+            self.vars["mouse_invert_y"] = tk.BooleanVar(value=bool(self.settings.get("mouse_invert_y")))
+            Toggle(foot, self.vars["mouse_invert_y"], self.k).grid(row=0, column=5, sticky="e")
+            self.vars["mouse_invert_y"].trace_add("write", lambda *_: self.kbm_store())
+            self.kbm_speed_shown()
 
             lists = tk.Frame(inner, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
-            lists.grid(row=2, column=0, sticky="ew", padx=px(24), pady=(0, px(16)))
+            lists.grid(row=2, column=0, sticky="ew", padx=px(24), pady=(0, px(6)))
             self.kbm_columns = []
             for _group in KBM_GROUPS:
                 column = tk.Frame(lists, bg=PANEL)
@@ -7658,29 +7691,8 @@ def run_gui() -> int:
             self.kbm_arrange(lists, 0)
             lists.bind("<Configure>", lambda e: self.kbm_arrange(lists, e.width))
 
-            mouse = tk.Frame(inner, bg=PANEL, highlightthickness=1, highlightbackground=LINE)
-            mouse.grid(row=3, column=0, sticky="ew", padx=px(24), pady=(0, px(12)))
-            mouse.columnconfigure(2, weight=1)
-            tk.Label(mouse, text=t("Mouse look speed"), bg=PANEL, fg=TEXT, font=("Segoe UI", 10), anchor="w",
-                     padx=0).grid(row=0, column=0, sticky="w", padx=(px(16), px(12)), pady=px(14))
-            self.vars["mouse_speed"] = tk.StringVar(value=self.settings.get("mouse_speed", ""))
-            self.kbm_speed = Slider(mouse, mouse_speed_value(self.vars["mouse_speed"].get()), MOUSE_SPEED_RANGE,
-                                    self.kbm_speed_changed, self.k)
-            self.kbm_speed.grid(row=0, column=1, sticky="w")
-            self.kbm_speed_label = tk.Label(mouse, text="", bg=PANEL, fg=TEXT, font=("Consolas", 9), width=6,
-                                            anchor="w", padx=px(8))
-            self.kbm_speed_label.grid(row=0, column=2, sticky="w")
-            Tip([self.kbm_speed], t("How fast the mouse turns the camera (LEONIDA_MOUSE_SENSITIVITY; 1 is the "
-                                    "runtime's own). Double-click: back to 1."), self.k)
-            tk.Label(mouse, text=t("Invert up and down"), bg=PANEL, fg=TEXT, font=("Segoe UI", 10), anchor="e",
-                     padx=0).grid(row=0, column=3, sticky="e", padx=(0, px(10)))
-            self.vars["mouse_invert_y"] = tk.BooleanVar(value=bool(self.settings.get("mouse_invert_y")))
-            Toggle(mouse, self.vars["mouse_invert_y"], self.k).grid(row=0, column=4, sticky="e", padx=(0, px(16)))
-            self.vars["mouse_invert_y"].trace_add("write", lambda *_: self.kbm_store())
-            self.kbm_speed_shown()
-
             notes = tk.Frame(inner, bg=BG)
-            notes.grid(row=4, column=0, sticky="ew", padx=px(24), pady=(0, px(20)))
+            notes.grid(row=3, column=0, sticky="ew", padx=px(24), pady=(0, px(8)))
             self.kbm_note = tk.Label(notes, text="", bg=BG, fg=WARN, anchor="w", justify="left",
                                      font=("Segoe UI", 9), padx=0)
             self.kbm_kept = tk.Label(notes, text="", bg=BG, fg=WARN, anchor="w", justify="left",
@@ -7691,7 +7703,7 @@ def run_gui() -> int:
                                              "key to free it."),
                                bg=BG, fg=FAINT, anchor="w", justify="left", font=("Segoe UI", 8), padx=0,
                                wraplength=px(820))
-            caption.pack(fill="x", pady=(px(2), 0))
+            caption.pack(fill="x")
             self.kbm_caption_line = caption
             caption.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(200), e.width - 4)))
             self.kbm_table.trace_add("write", lambda *_: self.kbm_changed_table())
@@ -7779,10 +7791,12 @@ def run_gui() -> int:
             width = canvas.winfo_width()
             if width < 50:
                 return
-            u = width / self.KBM_BOARD_W
+            u = kbm_key_unit(width, self.px(KBM_BOARD_MAX_H), self.KBM_BOARD_W, self.KBM_BOARD_H)
             height = int(u * self.KBM_BOARD_H) + 4
             if abs(int(canvas.cget("height")) - height) > 2:
                 canvas.configure(height=height)
+            # Narrower than the canvas when the height limits it: centred.
+            left = max(0.0, (width - u * self.KBM_BOARD_W) / 2)
             table = self.kbm_table.get()
             layout = self.kbm.layout
             marked = (self.kbm_listening[1] if self.kbm_listening else None) or self.kbm_pick
@@ -7795,8 +7809,8 @@ def run_gui() -> int:
             measure = tkfont.Font(root=canvas, font=label_font).measure
             seen = set()
             for key, caption, x, y, w, h in self.KBM_BOARD:
-                x0, y0 = x * u + gap / 2, y * u + gap / 2 + 2
-                x1, y1 = (x + w) * u - gap / 2, (y + h) * u - gap / 2
+                x0, y0 = left + x * u + gap / 2, y * u + gap / 2 + 2
+                x1, y1 = left + (x + w) * u - gap / 2, (y + h) * u - gap / 2
                 tags = ("key", f"id={key}") if key else ()
                 actions = kbm_actions(layout, table, key) if key else []
                 meaning = kbm_meaning(table, actions[0]) if actions else None
@@ -7828,11 +7842,11 @@ def run_gui() -> int:
                                            fill=accent, font=icon_font, tags=tags)
                 if key:
                     seen.add(key)
-            self.kbm_draw_mouse(canvas, u, table, layout, marked, small, label_font, icon_font)
+            self.kbm_draw_mouse(canvas, u, left, table, layout, marked, small, label_font, icon_font)
 
-        def kbm_draw_mouse(self, canvas, u, table, layout, marked, small, label_font, icon_font):
+        def kbm_draw_mouse(self, canvas, u, left, table, layout, marked, small, label_font, icon_font):
             mx, my, mw, mh = self.KBM_MOUSE
-            x0, y0, x1, y1 = mx * u, my * u + 2, (mx + mw) * u, (my + mh) * u
+            x0, y0, x1, y1 = left + mx * u, my * u + 2, left + (mx + mw) * u, (my + mh) * u
             split = y0 + (y1 - y0) * 0.44
             middle = (x0 + x1) / 2
             r = int(mw * u * 0.47)
@@ -7883,7 +7897,7 @@ def run_gui() -> int:
                 spot = index % across
                 column.grid(row=index // across, column=spot, sticky="nsew",
                             padx=(px(14) if spot == 0 else px(10), px(14) if spot == across - 1 else px(10)),
-                            pady=(px(14), px(10)))
+                            pady=(px(8), px(6)))
             if width:
                 self.root.after(1, self.kbm_lists)
 
@@ -7909,7 +7923,7 @@ def run_gui() -> int:
                 colour = self.KBM_COLOURS[group]
                 tk.Label(column, text=t(KBM_GROUP_NAMES[group]), bg=PANEL, fg=blend(colour, "#ffffff", 0.25),
                          font=("Segoe UI Semibold", 10), anchor="w", padx=px(4)).grid(row=0, column=0, sticky="ew",
-                                                                                      pady=(0, px(6)))
+                                                                                      pady=(0, px(2)))
                 rows = [m for m in KBM_MEANINGS[table] if m[2] == group]
                 for index, (action, short, _group, icon) in enumerate(rows):
                     self.kbm_row(column, index + 1, table, action, t(short), icon, colour)
@@ -7920,11 +7934,11 @@ def run_gui() -> int:
             adding = chosen and not self.kbm_listening[1]
             base = blend(VIOLET, PANEL, 0.82) if chosen else PANEL
             line = tk.Frame(column, bg=base, cursor="hand2")
-            line.grid(row=row, column=0, sticky="ew", pady=(0, px(2)))
+            line.grid(row=row, column=0, sticky="ew", pady=(0, px(1)))
             line.columnconfigure(2, weight=1)
             mark = tk.Label(line, text=icon, bg=base, fg=blend(colour, "#ffffff", 0.2), font=("Segoe UI Symbol", 10),
                             width=2, padx=0)
-            mark.grid(row=0, column=0, sticky="w", padx=(px(4), px(2)), pady=px(3))
+            mark.grid(row=0, column=0, sticky="w", padx=(px(4), px(2)), pady=px(1))
             label = tk.Label(line, text=name, bg=base, fg=TEXT, font=("Segoe UI", 9), anchor="w", padx=0)
             label.grid(row=0, column=1, sticky="w")
             pad = tk.Frame(line, bg=base, width=px(4))
@@ -7936,7 +7950,7 @@ def run_gui() -> int:
             keys = kbm_keys(self.kbm.layout, table, action)
             for key in keys:
                 chip = self.kbm_chip(chips, key, base, colour, chosen and self.kbm_listening[1] == key)
-                chip.pack(side="left", padx=(px(3), 0))
+                chip.pack(side="left", padx=(px(2), 0))
                 chip.bind("<Button-1>", lambda _e, k=key: self.kbm_on_row(action, 1, lambda: self.kbm_start(action, k)))
                 chip.bind("<Button-3>", lambda _e, k=key: self.kbm_on_row(action, 3, lambda: self.kbm_free(action, k)))
                 parts.append(chip)
@@ -7951,7 +7965,7 @@ def run_gui() -> int:
                 return
             room = column.winfo_width() if column.winfo_width() > 1 else px(220)
             if line.winfo_reqwidth() > room:
-                chips.grid_configure(row=1, column=1, columnspan=3, sticky="w", padx=0, pady=(0, px(4)))
+                chips.grid_configure(row=1, column=1, columnspan=3, sticky="w", padx=0, pady=(0, px(2)))
 
             def hover(inside):
                 if chosen:
@@ -7971,12 +7985,12 @@ def run_gui() -> int:
             import tkinter.font as tkfont
             font = tkfont.Font(family="Segoe UI Semibold", size=8)
             text = self.kbm_chip_caption(key)
-            w = max(int(22 * self.k), font.measure(text) + int(12 * self.k))
-            h = int(20 * self.k)
+            w = max(int(19 * self.k), font.measure(text) + int(9 * self.k))
+            h = int(17 * self.k)
             chip = tk.Canvas(parent, width=w + 2, height=h + 3, bg=bg, highlightthickness=0, cursor="hand2")
             face = blend(colour, PANEL2, 0.72)
-            round_rect(chip, 1, 3, w, h + 2, int(5 * self.k), fill=blend(face, "#000000", 0.35), outline="")
-            round_rect(chip, 1, 1, w, h, int(5 * self.k), fill=face,
+            round_rect(chip, 1, 3, w, h + 2, int(4 * self.k), fill=blend(face, "#000000", 0.35), outline="")
+            round_rect(chip, 1, 1, w, h, int(4 * self.k), fill=face,
                        outline=(PINK if self.kbm_pulse else VIOLET) if listening else blend(colour, PANEL2, 0.4),
                        width=2 if listening else 1, tags=("pulse",) if listening else ())
             chip.create_text(w // 2 + 1, h // 2 + 1, text=text, fill=TEXT, font=font)

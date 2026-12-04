@@ -1118,6 +1118,50 @@ class KeyBindingPageTests(unittest.TestCase):
     """The Controls page's layout: kbm.rs's default tables, LEONIDA_KBM_BINDS read and written back, conflicts, Undo
     and the default layout."""
 
+    def test_the_drawn_keyboard_fits_its_height(self):
+        board_w, board_h = 26.6, 6.3
+        u = launcher.kbm_key_unit(900, launcher.KBM_BOARD_MAX_H, board_w, board_h)
+        self.assertLessEqual(u * board_h + 4, launcher.KBM_BOARD_MAX_H)
+        self.assertLessEqual(u * board_w, 900)
+        narrow = launcher.kbm_key_unit(300, launcher.KBM_BOARD_MAX_H, board_w, board_h)
+        self.assertAlmostEqual(narrow, 300 / board_w)   # a narrow window: the width limits it
+        self.assertEqual(launcher.kbm_key_unit(0, 100, board_w, board_h), 0.0)
+
+    def test_the_page_fits_one_screen(self):
+        """No vertical scrolling on Controls at the launcher's default window (1120x740 at 96 dpi; a 1600x900
+        screen gets it too) and at the one a 1366x768 screen gets (1120x675)."""
+        try:
+            import tkinter as tk
+        except ImportError:
+            self.skipTest("Tkinter is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        seen = {}
+
+        def measure():
+            app = root.report_callback_exception.__self__
+            app.show("Controls")
+            for width, height in ((1120, 740), (1120, 675)):
+                root.geometry(f"{app.px(width)}x{app.px(height)}+0+0")
+                for _ in range(3):
+                    root.update()
+                canvas = app.scroll_canvases["Controls"]
+                seen[(width, height)] = (canvas.yview(), canvas.winfo_height(), canvas.bbox("all"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (patch.object(tk, "Tk", return_value=root), patch.object(root, "mainloop", measure),
+                  patch.object(launcher, "load_settings", return_value=settings(data_dir=tmp, game_dir="")),
+                  patch.object(launcher, "update_status", return_value={"kind": "current", "behind": 0}),
+                  patch.object(launcher, "rail_version", return_value=""),
+                  patch.object(launcher, "graphics_cards", return_value=[]),
+                  patch("tkinter.messagebox.showerror") as showerror):
+                self.assertEqual(launcher.run_gui(), 0, showerror.call_args)
+        for size, (view, shown, box) in seen.items():
+            self.assertEqual(tuple(view), (0.0, 1.0), f"{size}: the page is {box[3]} px tall for {shown} px")
+
     KBM_RS = ROOT / "d3d12" / "crates" / "leonida-hle" / "src" / "modules" / "gameinput" / "kbm.rs"
     # The default layout written as LEONIDA_KBM_BINDS entries (kbm.rs's SHARED, FOOT_ONLY and VEHICLE_ONLY).
     DEFAULTS = ("both:A=LeftX-;both:D=LeftX+;both:Space=A;both:F=Y;both:R=X;both:Tab=LB;both:C=RS;both:Esc=Menu;"

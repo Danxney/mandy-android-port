@@ -301,7 +301,8 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   (`d3d12/crates/leonida-hle/src/modules/gameinput/kbm.rs`, written as `LEONIDA_KBM_BINDS`;
   [gameinput.md](gameinput.md), "Your own binds").
   - **The keyboard and mouse, drawn**: the main block, the arrows and the block above them, the numeric keypad
-    and a mouse, on a canvas that follows the window's width. Each bound key is tinted by its action's group
+    and a mouse, on a canvas that follows the window's width up to a height that keeps the whole page on one
+    screen (`KBM_BOARD_MAX_H`; narrower and centred when that limits it). Each bound key is tinted by its action's group
     (Moving violet, Fighting pink, Around you green, Phone and menus amber), with the action's icon (and its
     short name on a wide key); a free key is plain, and the keys the runtime keeps (F1, F3, F4, F8, F9, Alt, Caps
     Lock: kbm.rs `RESERVED`) or cannot read (`` ` ``, `-`, `[`, Win, ...) are dark. The pointer on a key says what
@@ -320,11 +321,14 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
     keyboard says which happened (and when an action is left with no key).
   - **Undo** steps back one change at a time; **Default layout** is the runtime's own layout (GTA V's PC keys:
     the page writes nothing then), and Undo brings the player's back.
-  - **Mouse look speed**: a slider for `LEONIDA_MOUSE_SENSITIVITY` (the runtime takes 0.1 to 10, 1 by default;
+  - **Mouse look speed**, on the line under the drawing: a slider for `LEONIDA_MOUSE_SENSITIVITY` (the runtime takes 0.1 to 10, 1 by default;
     the slider 0.25 to 3, a double-click sets 1), and **Invert up and down** (`LEONIDA_MOUSE_INVERT_Y=1`), both
     read by `gameinput.rs` (`LookTune`). Neither is passed at its default.
   - **Key captions**: kbm.rs reads Windows virtual keys, so a letter is the key that types it on the player's
     layout; the keyboard is drawn as QWERTY and a note says so (on AZERTY, A is QWERTY's Q key).
+
+  The page fits the launcher's default window and the one a 1366x768 screen gets (1120x675) without scrolling:
+  the scroll bar shows only when a smaller window needs it.
 
   Every change is saved at once as `kbm_binds`, only the keys that differ from kbm.rs's defaults, in kbm.rs's
   syntax (`scope:key=action;...`, an action by its first name in `action_named`; PlayStation's names saved by an
