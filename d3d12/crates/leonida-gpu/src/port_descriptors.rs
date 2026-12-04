@@ -290,7 +290,9 @@ pub(crate) fn plan_parts(start: u64, end: u64, step: u64, mirrored_count: u32, r
     let mut merged: Vec<(u64, u64, bool)> = Vec::with_capacity(parts.len());
     for (first, last, check) in parts {
         match merged.last_mut() {
-            // The same slots read once; the runs' small gaps read along.
+            // The same slots read once, and the runs' small gaps read along;
+            // a page's part takes only what it overlaps, so a read does not
+            // cross a page's boundary again by mere adjacency.
             Some((_, to, was)) if first < *to || (!*was && !check && first <= *to + COALESCE_SLOTS) => {
                 *to = (*to).max(last);
                 *was |= check;
@@ -695,6 +697,17 @@ mod tests {
         // Each part starts on a record and is a whole number of them, and apart.
         assert!(parts.iter().all(|&(from, to, _)| (from as u64 - start).is_multiple_of(step) && ((to - from) as u64).is_multiple_of(step) && from < to));
         assert!(parts.windows(2).all(|w| w[0].1 <= w[1].0));
+        // Both pages watched: the record across their boundary is one part.
+        let parts = plan_parts(start, end, step, count, &[], &[page as usize, (page + size as u64) as usize], size);
+        assert_eq!(
+            parts,
+            [
+                ((page - 16) as usize, (page + 16) as usize, true),
+                ((page + 16) as usize, (page + size as u64 - 16) as usize, true),
+                ((page + size as u64 - 16) as usize, (page + size as u64 + 16) as usize, true),
+                ((page + size as u64 + 16) as usize, (page + 2 * size as u64 - 16) as usize, true),
+            ]
+        );
     }
 
     #[test]
