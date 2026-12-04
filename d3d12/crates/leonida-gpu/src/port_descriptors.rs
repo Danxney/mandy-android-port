@@ -246,19 +246,25 @@ pub(crate) const COALESCE_SLOTS: u64 = 64;
 
 /// The parts of the heap `sync_heaps` looks at, `(from, to, fallback)` in
 /// bytes, in order and apart from one another (parts that read the same slots
-/// at once would race on the records last seen): the slot runs `runs`
-/// (`(first, count)`, in order) with gaps of up to [`COALESCE_SLOTS`] closed,
-/// and the fallback's `pages` (each `page_size` bytes from its address),
-/// whole. A part that holds a fallback page is one of the fallback's.
-/// Slots past `mirrored_count` and bytes outside `[start, end)` are left out.
+/// at once would race on the records last seen).
+///
+/// The slot runs `runs` (`(first, count)`, in order) are read with gaps of up
+/// to [`COALESCE_SLOTS`] closed: the compare with the records last seen leaves
+/// the slots between as they are. The fallback's `pages` (each `page_size`
+/// bytes from its address) are read as the records they hold, whole: a heap
+/// whose start is not a multiple of `step` has a record across a page's start,
+/// and such a record, like one across a page's end, is a part of its own, so a
+/// page that cannot be read does not take its neighbour's records with it. A
+/// record two pages both hold is one part. Slots past `mirrored_count` and
+/// bytes outside `[start, end)` are left out.
 pub(crate) fn plan_parts(start: u64, end: u64, step: u64, mirrored_count: u32, runs: &[(u32, u32)], pages: &[usize], page_size: usize) -> Vec<(usize, usize, bool)> {
     let mirrored = u64::from(mirrored_count);
     // (first slot, past the last slot, a fallback page)
-    let mut slots: Vec<(u64, u64, bool)> = Vec::with_capacity(runs.len() + pages.len());
+    let mut parts: Vec<(u64, u64, bool)> = Vec::with_capacity(runs.len() + 3 * pages.len());
     for &(first, n) in runs {
         let (first, last) = (u64::from(first), (u64::from(first) + u64::from(n)).min(mirrored));
         if first < last {
-            slots.push((first, last, false));
+            parts.push((first, last, false));
         }
     }
     for &page in pages {
@@ -266,17 +272,26 @@ pub(crate) fn plan_parts(start: u64, end: u64, step: u64, mirrored_count: u32, r
         if from >= to {
             continue;
         }
-        // The slots that begin in the page: one that straddles its end is the next page's.
-        let (first, last) = ((from - start).div_ceil(step), ((to - start).div_ceil(step)).min(mirrored));
-        if first < last {
-            slots.push((first, last, true));
+        // The records whose bytes the page holds: from the one across its
+        // start (a heap not a multiple of `step` from the page has one) to the
+        // one across its end. One across either end is a part of its own.
+        let first = (from - start) / step;
+        let last = ((to - start).div_ceil(step)).min(mirrored);
+        let mut index = first;
+        while index < last {
+            let at = start + index * step;
+            let within = page_size as u64 - at % page_size as u64;
+            let n = (within / step).max(1).min(last - index);
+            parts.push((index, index + n, true));
+            index += n;
         }
     }
-    slots.sort_unstable_by_key(|&(first, last, _)| (first, last));
-    let mut merged: Vec<(u64, u64, bool)> = Vec::with_capacity(slots.len());
-    for (first, last, check) in slots {
+    parts.sort_unstable_by_key(|&(first, last, _)| (first, last));
+    let mut merged: Vec<(u64, u64, bool)> = Vec::with_capacity(parts.len());
+    for (first, last, check) in parts {
         match merged.last_mut() {
-            Some((_, to, was)) if first <= *to + if *was || check { 0 } else { COALESCE_SLOTS } => {
+            // The same slots read once; the runs' small gaps read along.
+            Some((_, to, was)) if first < *to || (!*was && !check && first <= *to + COALESCE_SLOTS) => {
                 *to = (*to).max(last);
                 *was |= check;
             }
@@ -654,6 +669,32 @@ mod tests {
         let parts = plan_parts(start, end, step, 1000, &[], &[start as usize - 4096, end as usize - 64], 4096);
         assert_eq!(parts, [(at(998), at(1000), true)]);
         assert!(plan_parts(start, end, step, 0, &runs, &[at(0)], 4096).is_empty());
+    }
+
+    /// A heap that starts 16 bytes into a page (its records are not aligned on
+    /// the page), and only the page whose first bytes are the second half of
+    /// the record across the boundary looked at: that record is read whole, as
+    /// a part of its own, before the page's records. The old first slot, the
+    /// page's first record to begin in it (`div_ceil`), left that record out.
+    #[test]
+    fn a_record_across_a_page_is_its_own_part() {
+        let page = 0x20_0000u64;
+        let size = 0x1_0000usize;
+        let (step, count) = (32u64, 4096u32);
+        let start = page - 16;
+        let end = start + u64::from(count) * step;
+        let parts = plan_parts(start, end, step, count, &[], &[page as usize], size);
+        assert_eq!(
+            parts,
+            [
+                ((page - 16) as usize, (page + 16) as usize, true),
+                ((page + 16) as usize, (page + size as u64 - 16) as usize, true),
+                ((page + size as u64 - 16) as usize, (page + size as u64 + 16) as usize, true),
+            ]
+        );
+        // Each part starts on a record and is a whole number of them, and apart.
+        assert!(parts.iter().all(|&(from, to, _)| (from as u64 - start).is_multiple_of(step) && ((to - from) as u64).is_multiple_of(step) && from < to));
+        assert!(parts.windows(2).all(|w| w[0].1 <= w[1].0));
     }
 
     #[test]
