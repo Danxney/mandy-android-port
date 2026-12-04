@@ -20,6 +20,7 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 pub(crate) mod thin;
+pub(crate) mod values;
 
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
@@ -2831,6 +2832,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    values::wrote(values::Producer::BottomOfPipe32, address, u64::from(value));
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
@@ -2844,8 +2846,33 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
     };
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
+        values::wrote(values::Producer::BottomOfPipe64, address, value);
         value_written(this, address, value);
     }
+}
+
+/// Writes of the methods the project does not model yet are only seen (by [`values`]: what a wait passed
+/// unmet could have been waiting for); nothing reaches memory.
+extern "system" fn write32_top_seen(_: This, address: u64, value: u32, _flags: u32) {
+    values::wrote(values::Producer::TopOfPipe32, address, u64::from(value));
+}
+extern "system" fn write64_top_seen(_: This, address: u64, value: u64, _flags: u32) {
+    values::wrote(values::Producer::TopOfPipe64, address, value);
+}
+extern "system" fn write32_shader_seen(_: This, address: u64, value: u32, _stage: u32) {
+    values::wrote(values::Producer::BottomOfShader32, address, u64::from(value));
+}
+extern "system" fn write32_2x_seen(_: This, address: u64, value: u32, _sync: u32, _control: u32, _flags: u32) {
+    values::wrote(values::Producer::BottomOfPipe2X32, address, u64::from(value));
+}
+extern "system" fn write64_2x_seen(_: This, address: u64, value: u64, _sync: u32, _control: u32, _flags: u32) {
+    values::wrote(values::Producer::BottomOfPipe2X64, address, value);
+}
+
+/// A queue passed `wait` at a present without its value being there.
+#[cfg(windows)]
+pub(crate) fn wait_passed(wait: &ValueWait) {
+    values::passed(wait);
 }
 
 /// The title wrote a value at the bottom of the pipe (not a timestamp, not
@@ -3006,7 +3033,12 @@ const fn newer_slot(slot: usize) -> usize {
 /// and 40-byte buffer barriers (title+0x95e0 builds them). 0x470:
 /// `OMSetSampleMaskX(u64)`, called from the title's state flush
 /// ([`sample_mask_x`]). 0x4a0: [`allocate_upload`].
-const NEWER_METHODS: [(usize, *const ()); 3] = [
+const NEWER_METHODS: [(usize, *const ()); 8] = [
+    (90, write32_top_seen as *const ()),
+    (91, write64_top_seen as *const ()),
+    (92, write32_shader_seen as *const ()),
+    (137, write32_2x_seen as *const ()),
+    (138, write64_2x_seen as *const ()),
     (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
