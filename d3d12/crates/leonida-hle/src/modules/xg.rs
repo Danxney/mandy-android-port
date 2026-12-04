@@ -271,9 +271,10 @@ enum Request {
     Pick,
     /// 1.
     Linear,
-    /// 2 ("64 KiB undefined", a reserved resource) or 3 ("64 KiB
-    /// standard"): a 64 KiB layout in 64 KiB tiles.
+    /// 2: "64 KiB undefined", a reserved resource, in 64 KiB tiles.
     Tiles64K,
+    /// 3: "64 KiB standard", always the standard 64 KiB mode.
+    Standard64K,
     /// `0x100 | mode`.
     Mode(u32),
 }
@@ -285,7 +286,8 @@ fn request(layout: u32) -> Option<(Request, u32)> {
     let request = match layout & 0xfff {
         0 => Request::Pick,
         ROW_MAJOR => Request::Linear,
-        2 | 3 => Request::Tiles64K,
+        2 => Request::Tiles64K,
+        3 => Request::Standard64K,
         l if l & !0xff == SWIZZLED => Request::Mode(l & 0xff),
         _ => return None,
     };
@@ -315,6 +317,7 @@ fn texture(desc: &ResourceDesc) -> Option<(Texture, u32)> {
         Request::Pick => suggested(desc),
         Request::Linear => Swizzle::LINEAR,
         Request::Tiles64K => tiles_64k(desc),
+        Request::Standard64K => Swizzle::SW_64KB_S,
         Request::Mode(m) => Swizzle(m),
     };
     let texture = Texture::new(&TextureDesc {
@@ -958,6 +961,16 @@ mod tests {
     /// rotation, kept and not an error.
     #[test]
     fn reserved_layouts_and_rotation_are_accepted() {
+        let mut target = desc(256, 256, 1, 28, 3);
+        target.flags = ALLOW_RENDER_TARGET;
+        let c = create(&target);
+        assert_eq!(computer(c).texture.planes[0].layout.desc.swizzle, Swizzle::SW_64KB_S);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
+        target.flags = ALLOW_DEPTH_STENCIL;
+        target.layout = 0x3003;
+        let c = create(&target);
+        assert_eq!(computer(c).texture.planes[0].layout.desc.swizzle, Swizzle::SW_64KB_S);
+        slot::<extern "system" fn(This) -> u32>(c, 1)(c);
         for layout in [2, 3, 0x2002, 0x3003] {
             let c = create(&desc(256, 256, 1, 28, layout));
             let l = &computer(c).texture.planes[0].layout;
