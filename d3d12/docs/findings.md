@@ -400,6 +400,11 @@ card. It does not take the two programs of 256 threads (`CS_AlphTransmissionPref
 `...DepthTileGenerationMip1`: its host waves would have to meet), which keep their form.
 For the water: `...GenerateTiles` named, with `LEONIDA_WATER_TRANSMISSION=1` in the window's
 environment so that the family runs.
+Done (RTX 5070, 2026-11-29 and 30): in its own form the tile list left 8 x 8 groups of the volumetrics' output
+unwritten at random, black blocks that moved over the water from frame to frame; named, none. With the loop
+convergence on 32-lane hosts on by default (`LEONIDA_LOOPS_WAVE`, #2662) its own form has none either, unnamed
+(Series X, 1440 lines, under the water and seen from above), so it is not named. The launcher runs the family by
+default (`LEONIDA_WATER_TRANSMISSION=0` drops it).
 
 **Every compute program of that run by form, and the approximate ones by name
 (2026-11-27).** `translate_cdxil --census` with `LEONIDA_WAVE_WHY=1` (the host settings of
@@ -643,7 +648,7 @@ and 82.1 ms). "A/B" means the switch turned every 20 s inside one run (`LEONIDA_
 | What | How measured | Result |
 |---|---|---|
 | `LEONIDA_PLACED_UNDECLARED` (a copy at its place whose destination no flight declares is the title's own) | A/B, 8 phases | 73.9 ms median with it, 88.5 without; the submitting thread's wait for flights 2 to 4 ms a frame against 6 to 21. On by default. |
-| `LEONIDA_PORT_GUARD`, `LEONIDA_PORT_JOURNAL` | A/B, 22 phases | 83.7 ms with neither, 87.4 with the guard, 91.4 with the journal, 88.9 with both. No gain here; off. (The guard measured again on 2026-11-29 in 147 phases: -0.47 +-0.18 ms; on in the launcher since.) |
+| `LEONIDA_PORT_GUARD`, `LEONIDA_PORT_JOURNAL` | A/B, 22 phases | 83.7 ms with neither, 87.4 with the guard, 91.4 with the journal, 88.9 with both. No gain here; off. (The guard measured again on 2026-11-29 in 147 phases: -0.47 +-0.18 ms; on in the launcher since. The journal measured again on 2026-12-02, RTX 4070 Laptop, Series S, walking, two runs of 38 pairs in turns of 8 s: the frame's median -1.43 +-1.96 and -1.38 +-1.29 ms; on in the launcher since.) |
 | `LEONIDA_JOIN_PARTS` (8 against 1), with thin lists off | A/B, 11 phases | 112.3 against 114.0 ms: none. |
 | `LEONIDA_THIN=0` | one run | 117.1 ms at 9,500 draws, against 95 to 104 at 9,000 to 11,000 with thin lists. Worse; the launcher keeps them on. |
 | `LEONIDA_D3D12_BACKGROUND=0` (the driver's background shader work off) | one run | 118.6 ms at 7,200 draws against about 80. Worse: the card keeps the shaders' first versions. |
@@ -1803,3 +1808,71 @@ container 19).
   818, 820 and 821 s.
 - Left: the `ite` itself (`masks_in_order`, `paths`, `finish`: 232 s), lowering of the compute programs (167 s) and
   `spill::build` (98 s).
+
+## Table constant buffers filled once per list (2026-12-01)
+
+RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in the world (from #2850).
+
+- **A table that holds a constant buffer view is made afresh on every draw, and each such view got a scratch piece and a
+  fill of its own at submission.** A diagnostics count (`constants_line`, the frame meter's lines): 11,578 fills a frame
+  (5.8 MB), of which 3,327 (28.7 % of fills; 1.6 MB) were the first of their bytes in their list; the others copied bytes
+  the same list had already filled, with no write of title memory between.
+- **`LEONIDA_CONSTANTS_ONCE`** (`HostList::constants`, on by default): the same (source, bytes) asked again before the list
+  next writes title memory gets the first fill's memory, and its slot joins that fill (`FillTo::Slots`: with
+  `LEONIDA_CARD_STEPS=2` the card re-points every slot of a fill it takes). Switched every 20 s in one run (on minus off,
+  13 pairs of phases): the lists' steps on the submitting thread -0.99 ms a frame (+-0.07), its copies and fills -0.85 ms
+  (+-0.02), steps done on the card -0.16 ms, the frame's median -0.39 ms (+-0.14). Per-arm means (14 phases each): card
+  idle 7.21 ms off to 6.44 ms on (-0.77 ms), card busy unchanged (30.49 ms off vs 30.48 ms on).
+- Independent check on RTX 5070 12 GB, driver 621.40, Windows 10 22H2, Series S settings, `-NoFrameGen`, switched every
+  20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
+  `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
+  median -0.175 +- 0.411 ms (no clear difference).
+
+## The title's low 4 GiB when a 32-bit reservation is refused (2026-12-04, #3337)
+
+- **Nothing holds the low 4 GiB for the title.** `title_range::keep` (`apps/leonida/src/main.rs`, before Streamline and
+  DLSS load) holds only [4 GiB, 2^37 - 64 KiB) for the whole run, so the CUDA reservations DLSS's start makes there
+  (36 GB at 0xf00000000 and 16 GB at 0x1800000000, measured by SandBar-developer/VIctory-SandBar, their
+  `docs/memory.md`; `cuInit`'s 68 and 28 GiB from 8 GiB in `title_range.rs`) should land above it here (hypothesis,
+  not measured in Leonida), and SandBar's fence around DLSS's start is not ported. A 32-bit request (`XMemVirtualAlloc` flags bit 0x4) goes to the
+  host in [0, 4 GiB): on an RX 7800 XT (no CUDA) the title's 185 MB `flags 0x7` reservation was refused with a 27.8 MiB
+  free run left, then the title stopped with `0x80000003` (#3337, reported, no log here).
+- **The refusal now says what fills that window, once** (`xmem::log_low_window_once`): the 32 largest free runs and the
+  32 largest allocations (committed bytes, type, and the owning module's file name or the title's own 32-bit
+  reservation); only for a reservation refused without commit. Which
+  library takes the room is not measured yet: it needs a log of an affected run.
+
+## The driver's background shader work off by default on NVIDIA (2026-12-04)
+
+`LEONIDA_D3D12_BACKGROUND` (`host.rs`, `background_work`): unset, the host switches the runtime's background shader work
+off (`ID3D12Device6::SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK, KEEP_ALL)`) on an NVIDIA adapter (vendor
+0x10DE) when Windows Developer Mode is already on (`AllowDevelopmentWithoutDevLicense` = 1 under
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`, read only). `0` switches it off on any card, `1` keeps
+it. Without Developer Mode the runtime does not accept the call; the log then says the work stays on and how to turn
+Developer Mode on. Mandy never changes that setting.
+
+- **Device losses (#2821, `DXGI_ERROR_DEVICE_REMOVED` 0x887A0005), MEASURED, about 14 runs with `=0` on 5 NVIDIA PCs,
+  0 losses:**
+  - RTX 4060 Laptop 8 GB, 621.47 ([comment 7868](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7868)):
+    without either switch 5 losses in 6 runs (3.7 to 8.5 min in the world); with `=0` 3 runs of 30 to 45 min (one with
+    the allocator trim switches too), no loss.
+  - RTX 4080 SUPER 16 GB, 621.40 ([7870](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7870)): 3
+    losses in 3 runs without it, 1 run of 35 min with it, no loss (n=1).
+  - RTX 4070 12 GB, 621.40 ([7871](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7871)): no loss in
+    2 runs with it (33 min and 1 h 36 min); the allocator trim switches without it lost the device after about 6.5 min.
+  - RTX 3070 8 GB, 621.47 ([25224](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25224)): with DLSS,
+    5 losses in 6 runs without it, 0 in 2 runs of 600 s with it (n=2, standing).
+  - RTX 4080, 617.42 ([25163](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25163)): runs with it
+    and DLSS, FG 2x, no loss (run count not given).
+  - The one loss report with Developer Mode off (RTX 4090 D, [7869](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7869))
+    could not have had the work off.
+- **Cost on an RTX 3090, MEASURED (n=1 valid ABBA pair, 600 s each, Series X 2560x1440, DLSS quality, standing;
+  [25327](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25327)):** 35.2 against 34.8 frames/s over
+  150-600 s (+0.4, inside the noise), median frame 27.85 against 28.50 ms, p99 43.3 against 46.3 ms; the other pair
+  went the same way but the PC was busier in it. No loss in any of the 4 runs, on or off: that card does not lose the
+  device in such runs, so they show the cost, not the cure.
+- **Against it:** one run on an RTX 4060 Ti on 2026-11-27 (table above, "Frame-rate switches measured on a six-core
+  PC") gave 118.6 ms at 7,200 draws against about 80 with the work on (n=1, before the 3090 pair and many runtime
+  changes). `LEONIDA_D3D12_BACKGROUND=1` gives it back on a PC where it costs frames.
+- Why the background recompiles end in a loss is not known (ASSUMED: the losses fall in load bursts, when many new
+  pipelines are made, #2821 comment 25306). Other vendors keep the work by default: no loss has been tied to it there.
