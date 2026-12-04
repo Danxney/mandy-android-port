@@ -139,7 +139,7 @@ struct Config {
     /// Stable held-key samples after which a candidate that never moved is dropped.
     prune_after: u32,
     /// Seconds after the title started at which the write probe begins (default: after sampling).
-    probe_at: Option<f64>,
+    probe_at: Option<Duration>,
     /// The most seconds the write probe may take.
     probe_seconds: u64,
     started: Instant,
@@ -162,12 +162,7 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
         return;
     };
     // Defaults for one run: the scan starts at 90 s and sampling lasts 240 s.
-    let numbers: Vec<f64> = spec.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-    let (delay, seconds) = match numbers[..] {
-        [] => (90.0, 240.0),
-        [delay] => (delay, 240.0),
-        [delay, seconds, ..] => (delay, seconds),
-    };
+    let (delay, seconds) = crate::player::parse_find_schedule(&spec);
     let num = |name: &str, default: usize| {
         std::env::var(name)
             .ok()
@@ -217,13 +212,14 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
         )
         .max(1),
         prune_after: num("LEONIDA_PLAYER_PRUNE_STABLE", 6) as u32,
-        probe_at: std::env::var("LEONIDA_PLAYER_PROBE").ok().and_then(|v| v.trim().parse().ok()),
+        probe_at: std::env::var("LEONIDA_PLAYER_PROBE").ok().and_then(|v| crate::player::parse_probe_at(&v)),
         probe_seconds: num("LEONIDA_PLAYER_PROBE_SECONDS", 900) as u64,
         started: Instant::now(),
     };
     player::find_started();
     eprintln!(
-        "Leonida: find player at {delay} s for {seconds} s (keys file {:?}); output {}",
+        "Leonida: find player at {} s for {seconds} s (keys file {:?}); output {}",
+        delay.as_secs_f64(),
         std::env::var("LEONIDA_KEYS_FILE").ok(),
         player::out_dir().display()
     );
@@ -238,7 +234,7 @@ pub fn start(base: usize, info: &leonida_pe::ImageInfo) {
                 }
             }
             let _done = Done;
-            std::thread::sleep(Duration::from_secs_f64(delay.max(0.0)));
+            std::thread::sleep(delay);
             match run(&config) {
                 Ok(headline) => eprintln!("Leonida: find player done: {headline}"),
                 Err(e) => eprintln!("Leonida: find player failed: {e}"),
@@ -1609,10 +1605,14 @@ fn probe(
     dir: &Path,
 ) -> Result<Option<Probed>, String> {
     if let Some(at) = config.probe_at {
-        let wait = at - config.started.elapsed().as_secs_f64();
-        if wait > 0.0 {
-            eprintln!("Leonida: find player: probe waits {wait:.0} s (LEONIDA_PLAYER_PROBE={at})");
-            std::thread::sleep(Duration::from_secs_f64(wait));
+        let wait = at.saturating_sub(config.started.elapsed());
+        if !wait.is_zero() {
+            eprintln!(
+                "Leonida: find player: probe waits {:.0} s (LEONIDA_PLAYER_PROBE={})",
+                wait.as_secs_f64(),
+                at.as_secs_f64()
+            );
+            std::thread::sleep(wait);
         }
     }
     eprintln!("Leonida: find player: probe: waiting for the player to stand still (hold no keys)");
