@@ -461,7 +461,7 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         // Ranges of the heap to look at, and whether a range holds a page the
         // fallback of renderer port #2 looks at whole; the slots its marks told of.
-        let mut parts: Vec<(usize, usize, bool)> = Vec::new();
+        let parts: Vec<(usize, usize, bool)>;
         let mut told: Vec<(u32, u32)> = Vec::new();
         if crate::port_descriptors::adopted(start) {
             // Renderer port #2: the slots the title's patched stores and our
@@ -499,21 +499,16 @@ pub(crate) fn sync_heaps() {
                 if !crate::host::read_into(from as *const u8, &mut page_bytes) {
                     continue;
                 }
-                out.pages += 1;
+                // A record across a page boundary is no page of its own.
+                if from / crate::watch::PAGE == (to - 1) / crate::watch::PAGE {
+                    out.pages += 1;
+                }
                 out.views += u64::from(crate::watch::guarded(from, to));
                 out.bytes += (to - from) as u64;
-                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                if slots.is_empty() {
-                    continue;
-                }
-                // The parts are whole records (`sync_record_parts`, the marks'
-                // runs): the first record starts the part, and a record across
-                // a watch-page boundary is a part of its own.
-                let first = slots.start;
-                let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
+                let Some((first, count)) = part_records(from, to, start as usize, step, mirrored_count) else {
                     continue;
                 };
-                let count = (records.len() as u64 / step).min(slots.end.saturating_sub(first));
+                let records = &page_bytes[..];
                 out.looked += count;
                 // Only the records that are not the ones last seen
                 // there (`host::Copied::changes`).
@@ -733,6 +728,19 @@ fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, co
         next = next.max(slots.end);
     }
     parts
+}
+
+/// The records a part `[from, to)` holds, `(first slot, count)`: the parts are
+/// whole records (`sync_record_parts`, the marks' runs), so the first record
+/// starts the part and a record across a watch-page boundary is a part of its
+/// own. `None` for a part with no record that has a host counterpart.
+#[cfg(windows)]
+fn part_records(from: usize, to: usize, start: usize, step: u64, mirrored_count: u32) -> Option<(u64, u64)> {
+    let slots = changed_slots(from, to, start, step, mirrored_count);
+    if slots.is_empty() || (start + (slots.start * step) as usize) != from {
+        return None;
+    }
+    Some((slots.start, ((to - from) as u64 / step).min(slots.end - slots.start)))
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -2724,6 +2732,23 @@ mod tests {
         assert_eq!(parts, vec![(page - 16, page + 16, false)]);
         // A write of the first byte of the second page only.
         assert_eq!(sync_record_parts(vec![(page, page + 1)], page - 8, 32, 4), vec![(page - 8, page + 24, false)]);
+    }
+
+    /// The read loop's view of the parts of a misaligned heap: each part's
+    /// first record starts it and the records counted lie whole inside it,
+    /// for a record across the page boundary written by its second piece only.
+    #[cfg(windows)]
+    #[test]
+    fn read_loop_takes_whole_records_of_each_part() {
+        let page = crate::watch::PAGE;
+        let (start, step, count) = (page - 16, 32u64, 4u32);
+        let parts = sync_record_parts(vec![(page, page + 16), (page + 40, page + 41)], start, step, count);
+        assert_eq!(parts, vec![(start, start + 32, false), (page + 16, page + 48, false)]);
+        let found: Vec<_> = parts.iter().map(|&(a, b, _)| part_records(a, b, start, step, count)).collect();
+        assert_eq!(found, vec![Some((0, 1)), Some((1, 1))]);
+        // A part not starting on a record, or past the mirrored slots, is none.
+        assert_eq!(part_records(start + 8, start + 40, start, step, count), None);
+        assert_eq!(part_records(start + 4 * 32, start + 5 * 32, start, step, count), None);
     }
 
     #[test]
