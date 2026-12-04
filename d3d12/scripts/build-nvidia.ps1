@@ -35,6 +35,22 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
         exit 9009
     }
 }
+# The toolchain's target is x86_64-pc-windows-msvc: it links with the Visual Studio C++ build tools, which vswhere
+# finds (a Developer prompt sets VCINSTALLDIR instead). Without them cargo stops at its first link with link.exe.
+if ($env:OS -eq 'Windows_NT' -and -not $env:VCINSTALLDIR) {
+    # -prerelease: rustc also links with a Preview or Insiders Visual Studio.
+    $vswhere = if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe' }
+    $vs = if ($vswhere -and (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+        & $vswhere -latest -prerelease -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if (-not $vs) {
+        Write-Host 'The Visual Studio Build Tools (2022 or later) with "Desktop development with C++" are not installed, so'
+        Write-Host 'leonida.exe cannot be linked. Install them (winget install Microsoft.VisualStudio.2022.BuildTools --override'
+        Write-Host '"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"), then start again.'
+        exit 1
+    }
+}
+
 # cargo builds for the host of the toolchain rustup picks, and rust-toolchain.toml installs the msvc target without
 # selecting it. With Rust set up by hand on a GNU host (rustup's default host x86_64-pc-windows-gnu; Mandy Setup
 # installs rustup for the msvc host) leonida.exe came out a GNU build: about 128 MB, mostly DWARF debug information,

@@ -1934,3 +1934,30 @@ Developer Mode on. Mandy never changes that setting.
   changes). `LEONIDA_D3D12_BACKGROUND=1` gives it back on a PC where it costs frames.
 - Why the background recompiles end in a loss is not known (ASSUMED: the losses fall in load bursts, when many new
   pipelines are made, #2821 comment 25306). Other vendors keep the work by default: no loss has been tied to it there.
+
+## The upscaler's jitter phase count is never 0 (2026-12-04, LEONIDA_FFX_SAFE_JITTER)
+
+The crash 0xC0000094 (integer division by zero at title+0x28f03e8, right after the first upscale) is still reported
+after #3022 (RTX 5070 Ti, Series S, DLSS performance, so most likely a 960x540 to 1920x1080 context). Hypothesis, not
+measured: the title's DLL refuses the context (or the title's own `ffxCreateContext` is not found), the title keeps a
+null context, its jitter phase count query answers nothing, and its frame counter is taken modulo that 0.
+Two causes are possible and the log of the player separates them: a build without the 960x540 case of #3022, or a
+refusal whatever the sizes.
+
+- **What changes** (`modules/ffx.rs`, default on; `LEONIDA_FFX_SAFE_JITTER=0` gives back the old behaviour):
+  - a refused creation (result not 0, no context written, or no DLL function to call) gives the title a stand-in
+    context of ours, not null, and result 0. `ffxQuery`, `ffxDestroyContext` and `ffxConfigure` are ours as well while the
+    dispatch is ours, so that nothing hands the stand-in to the title's DLL; a dispatch on it still stretches or runs DLSS
+    through our own upscale, and is an error only where no stretch was recorded.
+  - the jitter phase count query (`ffxQueryDescUpscaleGetJitterPhaseCount`, 0x10004) is passed to the title's DLL; when
+    that answers an error or 0, or the context is the stand-in, the count is `ceil(8 * (display / render)^2)`, at least 1
+    (public FSR 2 formula, GPUOpen `ffxFsr2GetJitterPhaseCount`: 720 to 1080 gives 18, 540 to 1080 gives 32, 1080 to
+    1080 gives 8), with 8 for a width of 0 and at most 4096. The module computed nothing of this before: the DLL does the
+    arithmetic. The offset query (0x10005) on a stand-in is the public Halton (2, 3) sequence.
+  - one warning line the first time the fallback serves (widths and reason), and one per refused creation.
+- **Layout is the public header's** (`ffx_upscale.h` of the public FidelityFX SDK, read online: render width, display width, output pointer for the count; index,
+  phase count, two output pointers for the offset); 0x10002 and 0x10003 are the ratio and render resolution of a quality mode and are never answered for a stand-in (error, nothing written); not measured against the title's own calls. Whether the title
+  uses other queries as divisors is open.
+- **In-game test to do** (not run): Series S, DLSS performance, FG 2x, on an RTX 50 card if possible, 300 s in the
+  world with no device loss. The log must show whether the fallback serves: "upscale context: a stand-in context" or "upscale
+  jitter: the phase count is made here" means it did (and the cause); neither means the crash comes from elsewhere.

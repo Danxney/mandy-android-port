@@ -4,8 +4,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use leonida_menu::model::Value as MenuValue;
@@ -538,7 +540,58 @@ fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), S
     }
     // Again, now that the folders exist.
     let path = manifest::inside(root, name)?;
-    std::fs::write(&path, data).map_err(|e| format!("{name}: {e}"))
+    write_replacing(&path, data).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Write `data` to a fresh temporary file beside `path` and rename it over
+/// `path`. Replacing the directory entry breaks any pre-existing hard link so
+/// a write cannot mutate a file outside the mod's folder, and avoids leaving a
+/// half-written file on error. On Windows, replacing an existing file fails
+/// cleanly (leaving the previous contents intact and removing the temporary
+/// file) if another handle holds `path` open without `FILE_SHARE_DELETE`.
+fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target has no parent folder",
+        )
+    })?;
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..64 {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".leonida-write-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create temporary file",
+        )
+    })?;
+    let written = file.write_all(data);
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Digits after the point `step` has, up to three: the menu's number display.
