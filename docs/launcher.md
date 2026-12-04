@@ -429,7 +429,13 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   name the branch and the commit, and on beta add `Channel: beta` and `BETA.md`'s "Built on ..." line. A custom
   repository or branch set in Settings stays the main copy's: the menu shows that branch as its value, with main and
   beta as the other choices (main makes the main copy follow `main` again, through the normal *Update Mandy*). The
-  list is fixed: no network call fills it.
+  list is fixed: no network call fills it. **A custom branch typed on beta** (a valid name other than `main` and
+  `beta`, for example a test branch support puts a player on) is never ignored: *Save*, or *Update Mandy* with the
+  field changed, asks, then switches to the main copy and moves it to that branch (`beta_custom_plan`: the settings
+  get `channel` main, the branch and `update_on_start`; the restarted launcher runs the normal *Update Mandy* once its
+  first update check is over, with its backup branch and its refusal over local changes, and says so in the output).
+  No answers it with an output line and leaves beta as it is. Picking that branch in the menu from beta does the same
+  switch. An empty field is `main` again; an invalid name is refused with the usual message.
 - **A copy downloaded as a zip** has no `.git`. Its Updates card says so, with **Update Mandy**, which makes the
   folder a clone in place (`zip_to_clone`): `git init`, `origin` set to `https://git.leonida.now/leonida/mandy.git`,
   a fetch of `main`, a local `main` following it, and the index set to it with the files left as they are. Every

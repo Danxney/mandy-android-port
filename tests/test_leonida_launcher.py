@@ -4475,7 +4475,9 @@ class BranchMenuTests(unittest.TestCase):
         from_beta = launcher.branch_menu_plan(custom, "beta", "main", beta_present=True)
         self.assertEqual(from_beta["then"], "restart")
         own = launcher.branch_menu_plan(custom, "beta", "feature/x", beta_present=True)
-        self.assertEqual((own["action"], own["changes"]), ("main", {"channel": "main"}))
+        # The custom branch picked from beta: the restarted main copy is moved to it (start_update_due).
+        self.assertEqual((own["action"], own["changes"]),
+                         ("main", {"channel": "main", "update_on_start": "feature/x"}))
 
     def test_choosing_runs_the_existing_update_path(self):
         calls = []

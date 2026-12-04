@@ -465,7 +465,7 @@
   "Beta downloaded to {folder}: the launcher restarts on it.": "Beta nach {folder} heruntergeladen: der Launcher startet darauf neu.",
   "Beta could not be downloaded: you stay on main.": "Beta konnte nicht heruntergeladen werden: du bleibst auf main.",
   "{folder} already exists and is not a Mandy copy: move or delete it, then pick beta again.": "{folder} existiert bereits und ist keine Mandy-Kopie: verschiebe oder lösche den Ordner und wähle dann erneut beta.",
-  "In use: the beta copy in {folder} (branch beta). The branch above is the main copy's; switch in the window's bottom-left corner.": "In Verwendung: die Beta-Kopie in {folder} (Branch beta). Der Branch oben gehört zur main-Kopie; gewechselt wird unten links im Fenster.",
+  "In use: the beta copy in {folder} (branch beta). The branch above is the main copy's: another branch there (Save or Update Mandy) offers to switch to the main copy and move it to that branch.": "In Verwendung: die Beta-Kopie in {folder} (Branch beta). Der Branch oben gehört zur main-Kopie: ein anderer Branch dort (Speichern oder Mandy aktualisieren) bietet an, zur main-Kopie zu wechseln und sie auf diesen Branch zu setzen.",
   "changes under test": "Änderungen im Test",
   "Accelerate": "Gas geben",
   "Aim": "Zielen",
@@ -583,5 +583,10 @@
   "Preview: may break anything. Go back if needed.": "Vorschau: Kann alles kaputt machen. Wechseln Sie bei Bedarf zurück.",
   "This preview needs Windows Developer Mode (Settings → System → For developers).": "Diese Vorschau braucht den Windows-Entwicklermodus (Einstellungen → System → Für Entwickler).",
   "F1 menu file not read: {error}": "Datei des F1-Menüs nicht gelesen: {error}",
-  "The F1 menu file was not updated: {error}": "Die Datei des F1-Menüs wurde nicht aktualisiert: {error}"
+  "The F1 menu file was not updated: {error}": "Die Datei des F1-Menüs wurde nicht aktualisiert: {error}",
+  "You are on beta, which always follows beta. To follow {branch}, Mandy switches to the main copy and moves it to {branch} (the normal Update Mandy: a backup branch first, never over local changes). Your saves are not touched. Pick main or beta in the branch menu (bottom left) to go back.\n\nContinue?": "Du bist auf beta, das immer beta folgt. Um {branch} zu folgen, wechselt Mandy zur main-Kopie und setzt sie auf {branch} (das normale Mandy aktualisieren: zuerst ein Sicherungs-Branch, nie über lokale Änderungen). Deine Spielstände bleiben unberührt. Wähle main oder beta im Branch-Menü (unten links), um zurückzugehen.\n\nFortfahren?",
+  "Moving this copy to {branch} (set in Settings while on beta).": "Diese Kopie wird auf {branch} gesetzt (in den Einstellungen auf beta gewählt).",
+  "Switching to the main copy to follow {branch}: the launcher restarts, then updates it.": "Wechsel zur main-Kopie, um {branch} zu folgen: der Launcher startet neu und aktualisiert sie dann.",
+  "Follow {branch}": "{branch} folgen",
+  "The beta copy keeps following beta. Pick {branch} in the branch menu (bottom left) to switch to it later.": "Die Beta-Kopie folgt weiter beta. Wähle {branch} im Branch-Menü (unten links), um später dorthin zu wechseln."
 }

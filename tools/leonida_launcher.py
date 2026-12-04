@@ -170,6 +170,8 @@ DEFAULTS: dict = {
     "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
     "channel": "",           # the copy in use: "" or "main" = the one above (or this file's), "beta" = beta_folder's
     "beta_dir": "",          # the beta copy's folder, "" = the main copy's folder + "-beta" (beta_folder)
+    "update_on_start": "",   # a custom branch set on beta (beta_custom_plan): the main copy's next start updates to
+                             # it once (start_update_due), then this is cleared
     "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
                              # while a runtime is built (without one, PLAY always says what is missing)
     "auto_offered": False,   # the Auto preset was applied once at the first start (auto_first_start); a file
@@ -2041,6 +2043,40 @@ def followed_branch(settings: dict, channel: str = "main") -> str | None:
     return BETA_BRANCH if channel == "beta" else chosen_branch(settings)
 
 
+def custom_branch(name: str) -> str | None:
+    """A branch typed in Settings that is neither main nor beta (a test branch support puts a player on), when valid;
+    None otherwise. Only the main copy follows one: the beta copy always follows beta."""
+    name = (name or "").strip()
+    return name if name and not branch_problem(name) and name not in (REPO_BRANCH, BETA_BRANCH) else None
+
+
+def beta_custom_plan(channel: str, name: str) -> dict | None:
+    """On beta, a custom branch typed in Settings (Save, or Update Mandy with the field changed): the launcher asks,
+    then switches to the main copy and moves it to that branch. `changes` are the saved settings: the main copy in
+    use, the branch it follows, and `update_on_start` so the restarted launcher runs the normal Update Mandy (backup
+    branch, refused over local changes). None when nothing is to switch (on main, empty, main, beta, invalid)."""
+    branch = custom_branch(name)
+    if channel != "beta" or not branch:
+        return None
+    return {"action": "main_custom", "confirm": True, "then": "restart",
+            "changes": {"channel": "main", "repo_branch": branch, "update_on_start": branch}}
+
+
+def custom_switch_text(branch: str) -> str:
+    """The question before beta_custom_plan's switch (one short paragraph)."""
+    return t("You are on beta, which always follows beta. To follow {branch}, Mandy switches to the main copy and "
+             "moves it to {branch} (the normal Update Mandy: a backup branch first, never over local changes). Your "
+             "saves are not touched. Pick main or beta in the branch menu (bottom left) to go back.\n\nContinue?",
+             branch=branch)
+
+
+def start_update_due(settings: dict, channel: str) -> str | None:
+    """The branch the launcher updates the main copy to once it started (beta_custom_plan's switch), or None: only
+    on the main copy, and only while Settings still names that branch."""
+    pending = (settings.get("update_on_start") or "").strip()
+    return pending if pending and channel != "beta" and chosen_branch(settings) == pending else None
+
+
 def main_label(settings: dict) -> str:
     """What the branch menu calls the main copy: main, or the other branch set in Settings for it (a custom setup)."""
     name = chosen_branch(settings)
@@ -2092,6 +2128,10 @@ def branch_menu_plan(settings: dict, channel: str, choice: str, beta_present: bo
                 "changes": {"channel": "main",
                             "repo_branch": stored_branch(settings.get("repo_branch", ""), REPO_BRANCH)},
                 "then": "update" if channel != "beta" else "restart"}
+    if choice == main_label(settings) != REPO_BRANCH:
+        # From beta to the main copy's custom branch: the restarted launcher moves the copy to it (start_update_due).
+        return {"action": "main", "confirm": False, "changes": {"channel": "main", "update_on_start": choice},
+                "then": "restart"}
     return {"action": "main", "confirm": False, "changes": {"channel": "main"}, "then": "restart"}
 
 
@@ -6178,6 +6218,7 @@ def run_gui() -> int:
             # At every start, whatever an older launcher saved: players with the old "Check for updates at start"
             # unticked never saw an update. The check runs off the window's thread; without git or network the
             # Updates card says so.
+            self.take_start_update()
             self.check_updates()
             self.tick_updates()
             # Then every 30 minutes while the window is open, and when it comes back to the front 10 minutes or
@@ -8110,8 +8151,61 @@ def run_gui() -> int:
             self.last_check = time.time()
             self.render_updates()
             self.read_rail_version()   # every check: the corner follows the copy (moved by an update, git, a branch)
+            due, self.start_update = getattr(self, "start_update", None), None
+            if due and self.process is None:   # after the first check, so two gits never run in the copy at once
+                self.append(t("Moving this copy to {branch} (set in Settings while on beta).", branch=due) + "\n")
+                self.root.after(0, self.update)
+
+        def take_start_update(self):
+            """A custom branch set on beta (beta_custom_plan) restarted the launcher on the main copy: its Update Mandy
+            runs once the first update check is over. The saved request is cleared at once, used or not."""
+            self.start_update = start_update_due(self.settings, CHANNEL)
+            if not (self.settings.get("update_on_start") or ""):
+                return
+            self.settings["update_on_start"] = ""
+            saved = load_settings()
+            saved["update_on_start"] = ""
+            try:
+                save_settings(saved)
+            except OSError as exc:
+                self.append(t("Could not save: {error}", error=exc) + "\n")
+
+        def switch_to_custom(self, plan):
+            """beta_custom_plan's switch, after its question: the settings written (the branch menu's way), a line in
+            the output, then the restart on the main copy, whose first update check is followed by Update Mandy."""
+            branch = plan["changes"]["repo_branch"]
+            self.write_channel(plan["changes"])
+            self.append(t("Switching to the main copy to follow {branch}: the launcher restarts, then updates it.",
+                          branch=branch) + "\n")
+            self.restart_launcher()
+
+        def offer_custom_switch(self, name) -> bool:
+            """On beta with a custom branch in Settings: asks, then switches (True); False when nothing to switch or
+            the player said no (then the output says how to get there later)."""
+            plan = beta_custom_plan(CHANNEL, name)
+            if plan is None:
+                return False
+            if self.process is not None:
+                messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
+                return True
+            branch = plan["changes"]["repo_branch"]
+            if not messagebox.askokcancel(t("Follow {branch}", branch=branch), custom_switch_text(branch)):
+                self.append(t("The beta copy keeps following beta. Pick {branch} in the branch menu (bottom left) "
+                              "to switch to it later.", branch=branch) + "\n")
+                return True
+            self.switch_to_custom(plan)
+            return True
+
+        def typed_custom_switch(self) -> bool:
+            """On beta, a custom branch typed but not saved yet in Settings: the switch it stands for (True), not
+            beta's own update."""
+            field = getattr(self, "vars", {}).get("repo_branch")
+            typed = field.get().strip() if field is not None else ""
+            return typed != (self.settings.get("repo_branch") or "").strip() and self.offer_custom_switch(typed)
 
         def update(self):
+            if self.typed_custom_switch():
+                return
             missing = self.missing_now()
             if update_gate(missing) == "locked":   # every tool is required, Git first of all
                 self.locked(missing)
@@ -8354,7 +8448,8 @@ def run_gui() -> int:
                                                "Codeberg or any git server, and its branch. Saved with Save."), self.k)
             if CHANNEL == "beta":   # the branch menu's choice, said where the branch is set
                 tk.Label(card, text=t("In use: the beta copy in {folder} (branch beta). The branch above is the main "
-                                      "copy's; switch in the window's bottom-left corner.", folder=REPO),
+                                      "copy's: another branch there (Save or Update Mandy) offers to switch to the "
+                                      "main copy and move it to that branch.", folder=REPO),
                          bg=PANEL, fg=MUTED, anchor="w", justify="left", wraplength=px(700), font=("Segoe UI", 8),
                          padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w", padx=px(16),
                                       pady=(0, px(4)))
@@ -8872,6 +8967,9 @@ def run_gui() -> int:
                     self.build_all("Settings")
                 else:
                     messagebox.showinfo(t("Language"), t("The new language shows at the next start of the launcher."))
+            # On beta, a new custom branch is for the main copy: the switch to it is offered (beta_custom_plan).
+            if self.settings.get("repo_branch", "") != old_branch:
+                self.offer_custom_switch(self.settings.get("repo_branch", ""))
 
         # ---- Mods
         def build_mods(self):
