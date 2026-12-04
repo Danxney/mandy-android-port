@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -305,14 +305,45 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     let mut out = std::io::stdout();
     // As many threads as the precompile has processes: what the driver's cache lost is compiled again here.
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3;
-    known::store(dir, &these, threads, |n, came| {
-        let told = match came {
-            None => writeln!(out, "at {n}"),
-            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
-        };
-        if told.and_then(|()| out.flush()).is_err() {
-            std::process::exit(1);
+    // The periodic saver (see [`save_every_from`]) runs inside this scope, so
+    // it has ended before the final save below: the two never write the library together.
+    let every = save_every_from(std::env::var("LEONIDA_PRELOAD_SAVE_EVERY").ok().as_deref());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // Sets the flag however the scope is left, a panic included, so the saver cannot outlive it.
+        let _stop = StopOnDrop(&stop);
+        if let Some(every) = every {
+            let stop = &stop;
+            s.spawn(move || {
+                save_in_chunks(stop, every, || {
+                    let began = Instant::now();
+                    let (how, pipelines) = known::save_library_report();
+                    let what = match how {
+                        known::LibrarySave::Nothing => "nothing to write".to_owned(),
+                        known::LibrarySave::Written(bytes) => format!("{bytes} bytes"),
+                        known::LibrarySave::Failed => "write failed".to_owned(),
+                    };
+                    // On stdout, as the progress lines are: the parent takes a line that does not begin
+                    // with `made` as a sign of life (it resets its silence limit) and ignores the rest.
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(
+                        out,
+                        "periodic library save: {what}, {pipelines} pipelines made or loaded, {:.1} s",
+                        began.elapsed().as_secs_f64()
+                    )
+                    .and_then(|()| out.flush());
+                });
+            });
         }
+        known::store(dir, &these, threads, |n, came| {
+            let told = match came {
+                None => writeln!(out, "at {n}"),
+                Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+            };
+            if told.and_then(|()| out.flush()).is_err() {
+                std::process::exit(1);
+            }
+        });
     });
     // (A line before the write, which takes a while: whoever waits hears from us.)
     let _ = writeln!(out, "saving").and_then(|()| out.flush());
@@ -320,6 +351,44 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
     let _ = out.flush();
     // Only a process that wrote the library ends well.
     std::process::exit(0)
+}
+
+/// `LEONIDA_PRELOAD_SAVE_EVERY=<seconds>` (off by default; unset, `0` or anything that is not a
+/// whole number of seconds is off, and the library is written once, at the end): the warm's
+/// process also saves the pipeline library every that many seconds while it works, so a warm that
+/// is stopped keeps what it made. A save writes the whole file however few pipelines were added
+/// (a library is 1 to 2 GB once warm), so a time bounds the writing; less than 30 is read as 30.
+/// A save goes to a temporary file that is renamed over the library, never onto it, and the last
+/// one waits for the saver to end first.
+///
+/// Idea from Darner PR #147 (GPL-3.0-or-later).
+fn save_every_from(value: Option<&str>) -> Option<Duration> {
+    const LEAST_S: u64 = 30;
+    let s: u64 = value?.trim().parse().ok()?;
+    (s > 0).then(|| Duration::from_secs(s.max(LEAST_S)))
+}
+
+/// Sets the flag when dropped.
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Calls `save` every `every` until `stop` is set. The flag is looked at twice a second, and again
+/// right before a save, so that none starts after the work has ended.
+fn save_in_chunks(stop: &AtomicBool, every: Duration, mut save: impl FnMut()) {
+    let tick = Duration::from_millis(500).min(every);
+    let mut last = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        std::thread::sleep(tick);
+        if !stop.load(Ordering::Acquire) && last.elapsed() >= every {
+            save();
+            last = Instant::now();
+        }
+    }
 }
 
 /// Whether a pipeline that got no host pipeline in the warm's process is written to
@@ -577,6 +646,36 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_every_is_off_unless_seconds() {
+        let f = save_every_from;
+        assert_eq!(f(None), None);
+        assert_eq!(f(Some("")), None);
+        assert_eq!(f(Some("0")), None);
+        assert_eq!(f(Some("soon")), None);
+        assert_eq!(f(Some("-5")), None);
+        assert_eq!(f(Some(" 120 ")), Some(Duration::from_secs(120)));
+        assert_eq!(f(Some("5")), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn chunk_saver_saves_until_stopped_and_not_after() {
+        let stop = AtomicBool::new(false);
+        let saves = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                save_in_chunks(&stop, Duration::from_millis(20), || {
+                    saves.fetch_add(1, Ordering::Relaxed);
+                });
+            });
+            std::thread::sleep(Duration::from_millis(1500));
+            stop.store(true, Ordering::Release);
+        });
+        assert!(saves.load(Ordering::Relaxed) >= 2);
+        let stopped = AtomicBool::new(true);
+        save_in_chunks(&stopped, Duration::from_millis(1), || panic!("stopped, no save"));
+    }
 
     #[test]
     fn only_pipelines_drawn_with_go_into_the_library() {
