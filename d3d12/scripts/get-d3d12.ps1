@@ -29,7 +29,18 @@ switch ($Version) {
         $core = '156098A8827828F378FC62D1A148B44CD062429E7DEC14F109540F7B5B2048DF'
         $package = '560FB6B1904812529FB505A71840674EC1F34BBE48FBA47729170370CDAF0141'
     }
-    default { throw "Unsupported Agility SDK version '$Version'. Choose 1.614.1 or 1.621.0." }
+    '1.620.2' {
+        # Hashes checked by enlighted against nuget.org's catalog (SHA-512 = packageHash, Microsoft signature) on
+        # 2026-12-04; not in the launcher's menu until an in-game run passes.
+        $core = '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0'
+        $package = '70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC'
+    }
+    '1.722.1-preview' {
+        # preview: needs Windows Developer Mode; hashes checked by enlighted against nuget.org's catalog on 2026-12-04
+        $core = 'D8F34ED4BFEBE26F2DF1680E88AD95E25AAC43F79152EDB0E7F263D8F0E89EED'
+        $package = 'FB20DCBE0FE51E489B0C3985FD8F7E4010E493153BBD99725C466A4B4932DA16'
+    }
+    default { throw "Unsupported Agility SDK version '$Version'. Choose 1.614.1, 1.620.2, 1.621.0 or 1.722.1-preview." }
 }
 $dir = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot '..')).Path 'target\diag\D3D12' }
 $url = "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/$Version/microsoft.direct3d.d3d12.$Version.nupkg"
