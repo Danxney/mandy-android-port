@@ -315,8 +315,11 @@ fn finish(jobs: Vec<Arc<Job>>) {
         {
             let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
             // After listed() times out, a draw list can keep and refresh this
-            // staging buffer. It sets once=false before refreshing under this
-            // lock. Only the original one-shot upload can still be marked clean.
+            // staging buffer. It sets once=false (texture.rs, without this lock)
+            // before it refreshes the buffer under this lock, so a refresh seen
+            // here has already cleared it. Only the original one-shot upload can
+            // still be marked clean; a race lost on `once` costs at most a second
+            // send of the same bytes.
             // (Ported from Darner (TrustNo1/Darner, GPL-3.0-or-later) commit
             // 28070a252, PR #104 by tyr0nsur.)
             if staging.once.load(Relaxed) {
