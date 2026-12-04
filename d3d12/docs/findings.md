@@ -1866,6 +1866,38 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   Series S profiles, on an 8 GB NVIDIA card and on an AMD card, 300 s in the game without a device loss, once with and
   once with `=0`.
 
+## XMem: the 2 MiB commit error and the working-set statistics (2026-12-04)
+
+- **A refused commit of 2 MiB pages is told as "not enough system resources" (1450).** `XMemVirtualAlloc` with
+  `MEM_COMMIT` and 2 MiB pages (no 64 KiB bit) that the host refuses for lack of memory (8, 14, 1816) now ends with
+  error 1450; 1455 (commit limit) is already one the console's allocator retries on, a bad parameter (87) is a different
+  answer and stays. Per console behaviour its allocator then goes from 2 MiB to 64 KiB pages and asks again; any other
+  code is a failed allocation, which is where the title's `0x8007000E` came from (hypothesis, from the console's
+  documented behaviour; no run yet). The host's own error is also kept for every refused request now: the logging after
+  it asked the host for more and the title read whatever was left (a test saw 0). `LEONIDA_XMEM_FALLBACK_ERROR=0`: as before.
+- **`XMemGetWorkingSetStatistics` writes the console's 0x78 bytes, from a mask** (`LEONIDA_XMEM_STATS_V2=0`: the 0x50
+  older titles knew, the first argument ignored, and the whole process's commit as the use). The first argument is
+  a mask of partitions (0x20000001 is the title's, at all seven FSR call sites; 0x2 tools, 0x4 stacks, 0x8 kernel pool,
+  0x10 page tables); a partition not asked for stays zero, and so does what we cannot tell (stacks, DirectStorage, page
+  tables, tools). New fields: kernel pool (4 MiB used, 16 MiB of margin above, as the console gives), the peak, the
+  number of 64 KiB pages `XMemAllocatePhysicalPages` has given.
+- **The use is the title's own now:** the bytes it committed through `XMemVirtualAlloc`, its own `VirtualAlloc` and the
+  host heap behind `XMemAlloc` (an estimate: bytes asked, a decommit takes back at most what the allocation holds), plus
+  its physical pages at 64 KiB each, never more than the limit. Images, stacks and the Win32 heaps are not counted
+  (ASSUMED small beside the rest). The bandwidth-optimal limit and use are both zero: use is not told apart by class
+  here, and a limit with no use would make the standard part (all less the optimal) look overrun.
+  The log line at the first asking and every 1,024th now has the mask, the peak, the pages and the process's commit.
+- **Predictions (not measured, no run made):** the log's `used_mb` falls from about 27 GB (the process's commit, run 60)
+  to the title's few GB, always under `limit_mb`; no 185 MB refusal at the
+  start (the window above) and, where the host cannot commit 2 MiB pages, a retry with 64 KiB pages instead of
+  `0x8007000E`. If the title still frees about 406 MB of pages and stops, the budget was not the trigger.
+- **Freeing pages that views still show is not changed**, only said once (`XMemFreePhysicalPages: pages freed while
+  views still show them`): the console documents the order unmap, free; what it does otherwise is not documented.
+- **Test in a game run (not done here):** Series X and Series S profiles, on an 8 GB NVIDIA card and on an AMD card, 300 s
+  in the game without a device loss, once with the defaults and once with `LEONIDA_XMEM_STATS_V2=0` and
+  `LEONIDA_XMEM_FALLBACK_ERROR=0` together; compare `used_mb` of the statistics line, the count of `0x8007000E`, and whether
+  the title's streaming frees or refuses less.
+
 ## The driver's background shader work off by default on NVIDIA (2026-12-04)
 
 `LEONIDA_D3D12_BACKGROUND` (`host.rs`, `background_work`): unset, the host switches the runtime's background shader work
