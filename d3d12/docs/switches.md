@@ -229,6 +229,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_DLSS_DEPTH_INVERTED` | see the code |  |  |  | `leonida-gpu/dlss.rs` | ...`, `LEONIDA_DLSS_HDR=0\|1` (default: by the colour format), `LEONIDA_DLSS_DEPTH_INVERTED=0\|1` (default: by near &gt; far), `LEONIDA_DLSS_SHARPNESS=&lt;0..1&gt;`.... |
 | `LEONIDA_DLSS_HDR` | see the code |  |  |  | `leonida-gpu/dlss.rs` | ...ion vectors the other way), `LEONIDA_DLSS_JITTER_SIGN=-1`, `LEONIDA_DLSS_HDR=0\|1` (default: by the colour format), `LEONIDA_DLSS_DEPTH_INVERTED=0\|1` (default: by near &gt; far), `LEONIDA_DLSS_SHARPNESS=&lt;0..1&gt;`.... |
 | `LEONIDA_DLSS_JITTER_SIGN` | see the code |  |  |  | `leonida-gpu/dlss.rs` | ... `LEONIDA_DLSS_MV_SIGN=-1` (motion vectors the other way), `LEONIDA_DLSS_JITTER_SIGN=-1`, `LEONIDA_DLSS_HDR=0\|1` (default: by the colour format), `LEONIDA_DLSS_DEPTH_INVERTED=0\|1` (default: by near &gt; far), `LEONIDA_DLSS_... |
+| `LEONIDA_DLSS_MV_JITTERED` | see the code |  |  |  | `leonida-gpu/dlss.rs` |  |
 | `LEONIDA_DLSS_MV_SIGN` | see the code |  |  |  | `leonida-gpu/dlss.rs` | ..., which the render scale decides: `LEONIDA_RENDER_SCALE`), `LEONIDA_DLSS_MV_SIGN=-1` (motion vectors the other way), `LEONIDA_DLSS_JITTER_SIGN=-1`, `LEONIDA_DLSS_HDR=0\|1` (default: by the colour format), `LEONIDA_DLSS_DE... |
 | `LEONIDA_DLSS_PRESET` | see the code |  |  |  | `leonida-gpu/dlss.rs` +1 | `LEONIDA_DLSS_PRESET=J\|K\|L\|M`: the model, for every mode (unset: the DLL's default; 310.9.16 uses K, the DLSS 4 transformer model, for Quality). |
 | `LEONIDA_DLSS_QUALITY` | see the code |  |  |  | `leonida-gpu/dlss.rs` | `LEONIDA_DLSS_QUALITY` (0 performance, 1 balanced, 2 quality, 3 ultra performance, 5 DLAA; unset: by the sizes, `crate::list::dlss_mode`, which the render scale decides: `LEONIDA_RENDER_SCALE`), `LEONIDA_DLSS_MV_SIGN=-1`... |
@@ -652,6 +653,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_EFFICIENCY_MODE` | see the code |  |  |  | `leonida-hle/runtime.rs` | `LEONIDA_EFFICIENCY_MODE=1` leaves the system its choice. |
 | `LEONIDA_GAMEPAD_MOUSE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` |  |
 | `LEONIDA_IMAGE_WATCH` | see the code |  |  |  | `leonida-hle/image_watch.rs` | Diagnostics (`LEONIDA_IMAGE_WATCH`; off by default): words of the title's image, logged once a second, for what a launch's own counters say (how much of its streaming memory it uses, whether an allocation failed) where t... |
+| `LEONIDA_INPUT_RECORD` | see the code |  |  |  | `leonida-hle/modules/gameinput/tape.rs` | ... the keyboard and mouse (the stand-in pad) is taped too. - `LEONIDA_INPUT_RECORD=&lt;file&gt;` writes each change of a pad's reading, with the milliseconds since input started. - `LEONIDA_INPUT_REPLAY=&lt;file&gt;` hands the title t... |
+| `LEONIDA_INPUT_REPLAY` | see the code |  |  |  | `leonida-hle/modules/gameinput/tape.rs` | ...ad's reading, with the milliseconds since input started. - `LEONIDA_INPUT_REPLAY=&lt;file&gt;` hands the title the file's readings at their times in place of the live pads; after the last line its readings stay (a line `ms slo... |
 | `LEONIDA_KBM` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_KBM=classic` brings back the single table of before ([`super::fallback`]); `LEONIDA_KBM_DRIVE=on\|off\|auto` forces the driving table on or off (a test), `auto` being the default; `LEONIDA_KBM_SETTLE_MS` (400; 0..... |
 | `LEONIDA_KBM_BINDS` | see the code |  |  |  | `leonida-hle/modules/gameinput/kbm.rs` | `LEONIDA_KBM_BINDS` changes the keys without a rebuild: entries `scope:key=action` separated by `;`, the scope `foot`, `vehicle` or `both`, the key a letter, a digit or a name (`Space`, `LShift`, `Numpad8`, `F5`, `MouseL... |
 | `LEONIDA_KBM_DRIVE` | see the code |  |  |  | `leonida-hle/modules/gameinput.rs` +1 | `LEONIDA_KBM_DRIVE=on\|off\|auto` forces the driving table on or off (a test), `auto` being the default; `LEONIDA_KBM_SETTLE_MS` (400; 0..3000) is the pause after a change. |
@@ -746,6 +749,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | Name | Kind | A/B | L | F | Named in | In the code's words |
 |---|---|---|---|---|---|---|
 | `LEONIDA_HAIR_SHADOW_MASKS` | see the code |  | yes |  | `scripts/play-nvidia.ps1` |  |
+| `LEONIDA_PYTHON` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_SKIP_RT_RESOLVE` | see the code |  |  |  | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_TITLE_GRAPHICS` | see the code |  |  | yes | `scripts/play-nvidia.ps1` |  |
 | `LEONIDA_WATER_TRANSMISSION` | see the code |  | yes | yes | `scripts/play-nvidia.ps1` |  |

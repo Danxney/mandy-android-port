@@ -181,8 +181,7 @@ fi
 
 # ---- the run folder ----
 mkdir -p "$OUT" || die "cannot create $OUT"
-OUT=$(readlink -f "$OUT")
-RUN=$OUT
+RUN=$(readlink -f -- "$OUT") && [ -n "$RUN" ] || die "cannot resolve output directory $OUT"
 if [ -e "$RUN/boot.jsonl" ] || [ -e "$RUN/stderr.log" ]; then
   die "$RUN already holds a run; name a new --out"
 fi
