@@ -163,6 +163,8 @@ DEFAULTS: dict = {
     "repo_url": "",          # where Update Mandy pulls from (the clone's origin); "" = leave origin as it is
     "repo_branch": "",       # the branch Update Mandy follows there; "" = main, and the copy's branch is left alone
     "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
+    "channel": "",           # the copy in use: "" or "main" = the one above (or this file's), "beta" = beta_folder's
+    "beta_dir": "",          # the beta copy's folder, "" = the main copy's folder + "-beta" (beta_folder)
     "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
                              # while a runtime is built (without one, PLAY always says what is missing)
 }
@@ -171,9 +173,11 @@ DEFAULTS: dict = {
 FG_LIMITS = ("", "30", "40", "60", "0")
 # The languages the window is translated into (tools/launcher_i18n/<code>.json); "" follows the system.
 LANGUAGES = ("", "en", "fr", "es", "pt", "de")
+CHANNELS = ("", "main", "beta")   # the status corner's branch menu (channel_repo)
 # The options with a fixed set of values, and the others whose text has to match a pattern.
 CHOICES: dict = {"resolution": RESOLUTIONS, "dlss_mode": DLSS_MODES, "frame_gen": FRAME_GEN,
-                 "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS}
+                 "present_scale": PRESENT_SCALES, "language": LANGUAGES, "fg_limit": FG_LIMITS,
+                 "channel": CHANNELS}
 PATTERNS: dict = {"aspect": ASPECT, "adapter": ADAPTER}
 
 
@@ -257,6 +261,49 @@ if FROZEN:
     # Every function below takes REPO as its default: it is the chosen repository from here on. Before the first
     # start's choice it is the download folder, and run_gui asks first (first_run).
     REPO = frozen_repo() or default_repo_dir()
+
+
+# ---------------------------------------------------------------- main and beta: two copies side by side
+
+BETA_BRANCH = "beta"   # main plus the pull requests under test, rebuilt at most once a day (history rewritten)
+BETA_FILE = "BETA.md"  # the beta branch's list of pull requests and switches, with its "Built on ..." line
+
+
+def beta_folder(settings: dict, home: str) -> str:
+    """The beta copy's folder: the setting, else the main copy's folder + "-beta" (%LOCALAPPDATA%\\Mandy\\repo-beta
+    for the installed app). The main copy is never touched by beta, nor beta's by main."""
+    folder = (settings.get("beta_dir") or "").strip()
+    return os.path.abspath(folder) if folder else os.path.abspath(home).rstrip("\\/") + "-beta"
+
+
+def same_folder(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def active_channel(settings: dict, home: str, is_repo=None) -> str:
+    """"beta" when the beta copy is the one in use (chosen and there, or the launcher started from it), else "main"."""
+    is_repo = is_repo or is_mandy_repo
+    beta = beta_folder(settings, home)
+    if same_folder(home, beta):
+        return "beta"
+    return "beta" if settings.get("channel") == "beta" and is_repo(beta) else "main"
+
+
+def channel_repo(settings: dict, home: str, is_repo=None) -> str:
+    """The copy the launcher runs its scripts from: the beta copy on beta, the main copy (`home`) otherwise."""
+    return beta_folder(settings, home) if active_channel(settings, home, is_repo) == "beta" and not same_folder(
+        home, beta_folder(settings, home)) else home
+
+
+# The main copy: the installed app's repository, or the checkout this file is in. A launcher run as the program (not
+# imported by a test) runs the scripts of the copy its channel names; switching restarts it (every default below is
+# REPO as it was at the start).
+HOME_REPO = REPO
+CHANNEL = "main"
+if __name__ == "__main__":
+    _saved = load_settings()
+    CHANNEL = active_channel(_saved, HOME_REPO)
+    REPO = channel_repo(_saved, HOME_REPO)
 
 
 def game_exe_present(folder: str) -> bool:
@@ -785,7 +832,7 @@ def ps_quote(text: str) -> str:
 
 
 def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chosen: list[str] | None = None,
-                 extra: dict | None = None, mask: list[str] | None = None) -> list[str]:
+                 extra: dict | None = None, mask: list[str] | None = None, channel: str | None = None) -> list[str]:
     """The command PLAY runs. Raises ValueError when the game folder is not set. With `chosen`, only those switches
     count as typed for the F1 menu (-Chosen; `none` for none); `mask` (card_mask) is -CardMask. With variables to pass
     (extra_variables), the script is started with -Command, since -More takes a hashtable that -File cannot hand
@@ -797,14 +844,17 @@ def play_command(settings: dict, repo: str = REPO, windows: bool = WINDOWS, chos
     if windows:
         script = os.path.join(repo, "scripts", "play-d3d12.ps1")
         args = ["-Game", game]
-        if settings["data_dir"].strip():
+        beta = (CHANNEL if channel is None else channel) == "beta"
+        if beta:   # beta's own caches (channel_data_root), main's saves (beta_saves_variable)
+            args += ["-Data", channel_data_root(settings, "beta")]
+        elif settings["data_dir"].strip():
             args += ["-Data", settings["data_dir"].strip()]
         if chosen is not None:
             args += ["-Chosen", ",".join(chosen) or "none"]
         if mask:
             args += ["-CardMask", ",".join(mask)]
         args += switch_args(settings)
-        more = extra_variables(settings, extra)
+        more = {**beta_saves_variable(settings, "beta" if beta else "main"), **extra_variables(settings, extra)}
         if not more:
             return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script] + args
         words = [a if re.fullmatch(r"-[A-Za-z]+", a) else ps_quote(a) for a in args]
@@ -1174,6 +1224,101 @@ def stored_branch(old: str, new: str) -> str:
     if not new or new == REPO_BRANCH:
         return REPO_BRANCH if (old or "").strip() and old.strip() != REPO_BRANCH else ("" if not old else old)
     return new
+
+
+def followed_branch(settings: dict, channel: str = "main") -> str | None:
+    """The branch Update Mandy and the update check follow in the copy in use: beta in the beta copy, the Repository
+    setting's (chosen_branch) in the main copy."""
+    return BETA_BRANCH if channel == "beta" else chosen_branch(settings)
+
+
+def main_label(settings: dict) -> str:
+    """What the branch menu calls the main copy: main, or the other branch set in Settings for it (a custom setup)."""
+    name = chosen_branch(settings)
+    return name if name and name != REPO_BRANCH else REPO_BRANCH
+
+
+def branch_menu(settings: dict, channel: str) -> tuple[str, list[str]]:
+    """The status corner's branch menu: (the value shown, the choices). main and beta, plus the main copy's own branch
+    when Settings names another one; no network call."""
+    label = main_label(settings)
+    current = BETA_BRANCH if channel == "beta" else label
+    choices = [REPO_BRANCH, BETA_BRANCH] + ([label] if label not in (REPO_BRANCH, BETA_BRANCH) else [])
+    return current, choices
+
+
+def branch_menu_plan(settings: dict, channel: str, choice: str, beta_present: bool) -> dict:
+    """What picking `choice` in the branch menu does: {"action", "confirm", "changes"}. `changes` are the settings it
+    writes (the same keys the Settings page and the next start read). Actions: "none"; "clone" (first beta: download
+    the beta copy, then restart on it); "beta" (restart on the beta copy); "main" (restart on the main copy);
+    "main_update" (the main copy follows main again instead of its custom branch: the normal Update Mandy). Only a
+    move to beta asks first."""
+    current, choices = branch_menu(settings, channel)
+    if choice == current or choice not in choices:
+        return {"action": "none", "confirm": False, "changes": {}, "then": None}
+    if choice == BETA_BRANCH:
+        if beta_present:
+            return {"action": "beta", "confirm": True, "changes": {"channel": BETA_BRANCH}, "then": "restart"}
+        # The channel is written once the download succeeded (finish_beta_clone).
+        return {"action": "clone", "confirm": True, "changes": {}, "then": "clone"}
+    if choice == REPO_BRANCH and main_label(settings) != REPO_BRANCH:
+        return {"action": "main_update", "confirm": False,
+                "changes": {"channel": "main",
+                            "repo_branch": stored_branch(settings.get("repo_branch", ""), REPO_BRANCH)},
+                "then": "update" if channel != "beta" else "restart"}
+    return {"action": "main", "confirm": False, "changes": {"channel": "main"}, "then": "restart"}
+
+
+def apply_branch_plan(plan: dict, write, update, restart, clone) -> str | None:
+    """Carries out branch_menu_plan's answer (after its question, when it has one): the settings written first
+    (`write(changes)`), then the normal Update Mandy (`update()`), a restart on the other copy (`restart()`) or the
+    beta copy's first download (`clone()`). Returns what ran."""
+    then = plan.get("then")
+    if plan.get("changes"):
+        write(dict(plan["changes"]))
+    {"update": update, "restart": restart, "clone": clone}.get(then, lambda: None)()
+    return then
+
+
+def beta_confirm_text(action: str, folder: str) -> str:
+    """The question before moving to beta (one short paragraph): the download is named the first time."""
+    if action == "clone":
+        return t("Beta is main plus changes still under test, so it may be less stable. Mandy downloads a second "
+                 "copy into {folder} (about the size of this one) and builds it at the first PLAY; your main copy "
+                 "and your saves are not touched. Report problems with Copy my info, which says beta. You can go back "
+                 "to main here at any time.", folder=folder)
+    return t("Beta is main plus changes still under test, so it may be less stable. Your main copy and your saves "
+             "are not touched. Report problems with Copy my info, which says beta. You can go back to main here at any "
+             "time.")
+
+
+def beta_built_line(repo: str) -> str:
+    """BETA.md's "Built on ... from main at ..." line, as plain text ("" without the file or the line)."""
+    try:
+        with open(os.path.join(repo, BETA_FILE), encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "Built on" in line:
+                    text = re.sub(r"[`*_#>]", "", line).strip(" -\t\r\n")
+                    return re.sub(r"\s+", " ", text)[:200]
+    except OSError:
+        pass
+    return ""
+
+
+def seed_beta_copy(main: str, beta: str) -> list[str]:
+    """Copies the main copy's own untracked choices the beta copy has not got yet (the F1 menu's settings, the game
+    folder make_game.py wrote): the first beta start feels like the player's. Returns what it copied."""
+    copied = []
+    for parts in (("d3d12", "leonida-settings.txt"), ("game_path.txt",)):
+        source, target = os.path.join(main, *parts), os.path.join(beta, *parts)
+        if os.path.isfile(source) and not os.path.exists(target):
+            try:
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(source, target)
+                copied.append("/".join(parts))
+            except OSError:
+                pass
+    return copied
 
 
 def origin_change_due(old: str, new: str) -> bool:
@@ -2672,12 +2817,35 @@ def page_file_steps(total_phys: int | None) -> str:
     return steps + "\n" + t("More in d3d12/docs/windows-memory.md.")
 
 
+def head_branch(repo: str = REPO, git=_git) -> str:
+    """The copy's branch ("" for a zip copy, a detached HEAD or when git does not run)."""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return ""
+    try:
+        done = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    name = done.stdout.strip() if done.returncode == 0 else ""
+    return "" if name == "HEAD" else name
+
+
+def channel_lines(channel: str, branch: str, built: str = "") -> list[str]:
+    """Copy info's lines on the copy in use: its branch, and on beta "Channel: beta" with BETA.md's build line."""
+    lines = [f"Branch: {branch}"] if branch else []
+    if channel == "beta":
+        lines.append("Channel: beta")
+        if built:
+            lines.append(f"Beta: {built}")
+    return lines
+
+
 def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python: str, tk_version: str,
-              system: str, memory: tuple = (None, None)) -> str:
-    """What "Copy my info" puts on the clipboard, to paste when asking for help: the Mandy commit, the cards and
-    drivers, Windows, the RAM and commit limit (`memory`: commit_limit_bytes, physical_memory_bytes), Python and the
-    options PLAY passes. No folder names: they can carry the user's name."""
-    lines = ["Mandy launcher info", f"Mandy: {version}"]
+              system: str, memory: tuple = (None, None), channel: list[str] | None = None) -> str:
+    """What "Copy my info" puts on the clipboard, to paste when asking for help: the Mandy commit, its branch and
+    channel (`channel`: channel_lines), the cards and drivers, Windows, the RAM and commit limit (`memory`:
+    commit_limit_bytes, physical_memory_bytes), Python and the options PLAY passes. No folder names: they can carry
+    the user's name."""
+    lines = ["Mandy launcher info", f"Mandy: {version}", *(channel or [])]
     for name, driver in cards or [("unknown", "")]:
         shown = driver
         if "nvidia" in name.lower() and nvidia_driver(driver):
@@ -2706,7 +2874,7 @@ def _bug_report_module():
 
 
 def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, windows: bool = WINDOWS,
-                    git=_git, system: str | None = None, card: dict | None = None) -> str:
+                    git=_git, system: str | None = None, card: dict | None = None, channel: str | None = None) -> str:
     """What "Copy info for a bug report" puts on the clipboard (tools/bug_report_info.py): the commit (leonida_version),
     Windows, the card the runtime's newest play log in the logs folder names, the play settings in effect (the profile
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
@@ -2726,7 +2894,8 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
         leonida_version(repo, git),
         system or f"{platform.system()} {platform.release()} ({platform.version()})",
         values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
-        nvidia=(card or {}).get("nvidia", True))
+        nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
+        beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None)
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -2787,6 +2956,23 @@ def data_root(settings: dict) -> str:
     return settings.get("data_dir", "").strip() or os.path.join(local_data_dir(), "Leonida", "d3d12")
 
 
+def channel_data_root(settings: dict, channel: str | None = None) -> str:
+    """The -Data folder PLAY passes for the copy in use: data_root on main, data_root + "-beta" on beta, so beta's
+    shader and pipeline cache (<data>/cache-2) never mixes with main's. The saves stay main's (beta_saves_variable)."""
+    channel = CHANNEL if channel is None else channel
+    root = data_root(settings)
+    return root.rstrip("\\/") + "-beta" if channel == "beta" else root
+
+
+def beta_saves_variable(settings: dict, channel: str | None = None) -> dict:
+    """On beta, LEONIDA_DATA_DIR (the saves, <data>/data) pointed at main's folder, so both copies share one set of
+    saves; {} on main or when Advanced already names a LEONIDA_DATA_DIR of its own."""
+    channel = CHANNEL if channel is None else channel
+    if channel != "beta" or parse_advanced(settings.get("advanced", ""))[0].get("LEONIDA_DATA_DIR", "").strip():
+        return {}
+    return {"LEONIDA_DATA_DIR": os.path.join(data_root(settings), "data")}
+
+
 SHADER_CACHE = "cache-2"   # scripts/play-d3d12.ps1: LEONIDA_CACHE_DIR = <data>\cache-2 (made again at each start)
 
 
@@ -2806,7 +2992,9 @@ def runtime_dir(settings: dict, key: str, windows: bool = WINDOWS, environ=None)
         base = os.path.join(REPO, "d3d12") if windows else REPO
         return os.path.normpath(os.path.join(base, value))
     if windows:
-        return os.path.join(data_root(settings), SHADER_CACHE if name == "cache" else "data")
+        if name == "cache":
+            return os.path.join(channel_data_root(settings), SHADER_CACHE)
+        return os.path.join(data_root(settings), "data")
     data = env.get("XDG_DATA_HOME") or os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "share")
     return os.path.join(data, "leonida", name)
 
@@ -4220,6 +4408,7 @@ def run_gui() -> int:
             # At the bottom of the rail, as in the mockup: up to date or not, the commit, the card and its driver.
             foot = tk.Frame(nav, bg=NAV)
             foot.pack(side="bottom", fill="x", padx=px(16), pady=(0, px(16)))
+            self.build_branch_menu(foot)
             state = tk.Frame(foot, bg=NAV)
             state.pack(fill="x")
             self.rail_dot = self.status_dot(state, NAV)
@@ -4251,6 +4440,84 @@ def run_gui() -> int:
                     lines.append(short + (f" \u00b7 {number}" if number else ""))
                 self.lines.put(("rail", None, "\n".join(x for x in lines if x)))
             threading.Thread(target=work, daemon=True).start()
+
+        # ---- main or beta (branch_menu): the copy the launcher runs, picked in the rail's corner
+        def build_branch_menu(self, foot):
+            px = self.px
+            row = tk.Frame(foot, bg=NAV)
+            row.pack(fill="x", pady=(0, px(10)))
+            current, choices = branch_menu(self.settings, CHANNEL)
+            self.branch_var = tk.StringVar(value=current)
+            box = ttk.Combobox(row, textvariable=self.branch_var, state="readonly", width=9, values=choices,
+                               font=("Segoe UI", 9))
+            box.pack(side="left")
+            box.bind("<<ComboboxSelected>>", lambda _e: self.pick_branch(self.branch_var.get()))
+            self.branch_box = box
+            if CHANNEL == "beta":
+                tk.Label(row, text=t("Beta"), bg=blend(NAV, VIOLET, 0.22), fg=blend(VIOLET, "#ffffff", 0.45),
+                         font=("Segoe UI Semibold", 8), padx=px(6), pady=px(1)).pack(side="left", padx=(px(8), 0))
+            Tip([box], t("main: the tested version. beta: main plus changes under test, in a second copy of its own; "
+                         "your saves are shared."), self.k)
+
+        def pick_branch(self, choice):
+            current = branch_menu(self.settings, CHANNEL)[0]
+            folder = beta_folder(self.settings, HOME_REPO)
+            plan = branch_menu_plan(self.settings, CHANNEL, choice, is_mandy_repo(folder))
+            if plan["action"] == "none":
+                return
+            if self.process is not None:
+                messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
+                self.branch_var.set(current)
+                return
+            if plan["confirm"] and not messagebox.askokcancel(t("Switch to beta"),
+                                                              beta_confirm_text(plan["action"], folder)):
+                self.branch_var.set(current)
+                return
+            apply_branch_plan(plan, self.write_channel, self.update, self.restart_launcher,
+                              lambda: self.clone_beta(folder, current))
+
+        def write_channel(self, changes):
+            """The branch menu's choice into the saved settings (only these keys: an unsaved edit on the Settings page
+            stays unsaved) and into the Settings page's own fields."""
+            saved = load_settings()
+            saved.update(changes)
+            self.settings.update(changes)
+            try:
+                save_settings(saved)
+            except OSError as exc:
+                self.append(t("Could not save: {error}", error=exc) + "\n")
+            if "repo_branch" in changes and "repo_branch" in getattr(self, "vars", {}):
+                self.vars["repo_branch"].set(changes["repo_branch"] or REPO_BRANCH)
+
+        def clone_beta(self, folder, current):
+            """beta's first pick: git clone --branch beta into its own folder, then a restart on it."""
+            missing = self.missing_now()
+            git = find_git()
+            if update_gate(missing) == "locked" or git is None:
+                self.branch_var.set(current)
+                self.locked(missing or [deps.GIT])
+                return
+            if os.path.exists(folder) and os.listdir(folder):
+                self.branch_var.set(current)
+                messagebox.showwarning(t("Switch to beta"), t(
+                    "{folder} already exists and is not a Mandy copy: move or delete it, then pick beta again.",
+                    folder=folder))
+                return
+            self.beta_target, self.branch_shown = folder, current
+            self.show("Play")
+            self.run(clone_command(git, folder, source_url(self.settings), BETA_BRANCH), "beta_clone",
+                     t("the beta download"), "Updating")
+
+        def finish_beta_clone(self, code):
+            folder = getattr(self, "beta_target", "")
+            if code == 0 and is_mandy_repo(folder):
+                seed_beta_copy(HOME_REPO, folder)
+                self.write_channel({"channel": BETA_BRANCH, "beta_dir": folder})
+                self.append(t("Beta downloaded to {folder}: the launcher restarts on it.", folder=folder) + "\n")
+                self.restart_pending = True
+            else:
+                self.branch_var.set(getattr(self, "branch_shown", REPO_BRANCH))
+                self.append(t("Beta could not be downloaded: you stay on main.") + "\n")
 
         def nav_hover(self, name, inside):
             if name != self.current:
@@ -5125,6 +5392,8 @@ def run_gui() -> int:
                     elif restart_due(True, code, game_running=False):
                         self.append(t("Launcher updated: restarting…") + "\n")
                         self.restart_pending = True
+            if self.kind == "beta_clone":
+                self.finish_beta_clone(code)
             if self.kind == "deps":
                 # A new git or cargo is found without starting again: PATH as Windows now has it, then the probes.
                 deps.refresh_path()
@@ -5174,7 +5443,8 @@ def run_gui() -> int:
                     text = info_text(settings, leonida_version(), graphics_cards(),
                                      f"{platform.python_version()} ({platform.architecture()[0]})", tk_version,
                                      f"{platform.system()} {platform.release()} ({platform.version()})",
-                                     (commit_limit_bytes(), physical_memory_bytes()))
+                                     (commit_limit_bytes(), physical_memory_bytes()),
+                                     channel_lines(CHANNEL, head_branch(), beta_built_line(REPO)))
                 except Exception as exc:
                     text = f"Mandy launcher info\n(could not be read: {exc})\n"
                 self.lines.put(("info", None, text))
@@ -5225,7 +5495,7 @@ def run_gui() -> int:
                     moved = migrate_origin(REPO, self.settings.get("repo_url") or "")
                     if moved:
                         self.lines.put(("lines", None, [t("Update source moved to git.leonida.now") + "\n"]))
-                    status = update_status(REPO, fetch=fetch, branch=chosen_branch(self.settings))
+                    status = update_status(REPO, fetch=fetch, branch=followed_branch(self.settings, CHANNEL))
                 except Exception as exc:   # a broken git must not take the launcher down
                     status = {"kind": "error", "behind": 0, "detail": str(exc)[:300]}
                 self.lines.put(("update", None, status))
@@ -5490,6 +5760,13 @@ def run_gui() -> int:
             branch_field.grid(row=0, column=2, sticky="e", ipady=px(6))
             Tip([field, branch_field, line], t("Change it only if Mandy moves to a new address: GitHub, GitLab, "
                                                "Codeberg or any git server, and its branch. Saved with Save."), self.k)
+            if CHANNEL == "beta":   # the branch menu's choice, said where the branch is set
+                tk.Label(card, text=t("In use: the beta copy in {folder} (branch beta). The branch above is the main "
+                                      "copy's; switch in the window's bottom-left corner.", folder=REPO),
+                         bg=PANEL, fg=MUTED, anchor="w", justify="left", wraplength=px(700), font=("Segoe UI", 8),
+                         padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w", padx=px(16),
+                                      pady=(0, px(4)))
+                card.next_row += 1
             check = tk.StringVar()
             tk.Label(card, textvariable=check, bg=PANEL, fg=DANGER, anchor="w", justify="left", wraplength=px(700),
                      font=("Segoe UI", 8), padx=0).grid(row=card.next_row, column=0, columnspan=2, sticky="w",
@@ -6697,8 +6974,8 @@ def run_gui() -> int:
             ttk.Label(inner, text=t(ABOUT), wraplength=px(700), justify="left").pack(anchor="w", pady=(px(16), 0))
             source = origin_url() or source_url(self.settings)
             ttk.Label(inner, text=t("Update source: {url} (branch {branch})", url=plain_repo(source),
-                                    branch=source_branch(self.settings)), style="Muted.TLabel",
-                      wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), 0))
+                                    branch=BETA_BRANCH if CHANNEL == "beta" else source_branch(self.settings)),
+                      style="Muted.TLabel", wraplength=px(700), justify="left").pack(anchor="w", pady=(px(8), 0))
             # The credits as secondary text; each "  - " line is a list item whose wrapped lines keep its indent.
             credits = ttk.Frame(inner)
             credits.pack(anchor="w", pady=(px(16), 0))
@@ -6985,7 +7262,7 @@ def main() -> int:
             return answer.strip().lower() in ("y", "yes", "o", "oui")
         saved = load_settings()
         return run_update(paths[0] if paths else REPO, install="--install-git" in rest, ask=ask,
-                          url=source_url(saved), branch=chosen_branch(saved))
+                          url=source_url(saved), branch=followed_branch(saved, CHANNEL))
     return run_gui()
 
 

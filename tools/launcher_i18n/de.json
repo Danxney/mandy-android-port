@@ -485,5 +485,15 @@
   "Try again, or download a zip instead.": "Versuche es erneut oder lade stattdessen ein Zip herunter.",
   "Yes": "Ja",
   "No": "Nein",
-  "OK": "OK"
+  "OK": "OK",
+  "Beta": "Beta",
+  "Switch to beta": "Zu Beta wechseln",
+  "the beta download": "der Beta-Download",
+  "main: the tested version. beta: main plus changes under test, in a second copy of its own; your saves are shared.": "main: die getestete Version. beta: main plus Änderungen im Test, in einer eigenen zweiten Kopie; deine Spielstände werden geteilt.",
+  "Beta is main plus changes still under test, so it may be less stable. Mandy downloads a second copy into {folder} (about the size of this one) and builds it at the first PLAY; your main copy and your saves are not touched. Report problems with Copy my info, which says beta. You can go back to main here at any time.": "Beta ist main plus Änderungen, die noch getestet werden, und kann daher weniger stabil sein. Mandy lädt eine zweite Kopie nach {folder} herunter (etwa so groß wie diese) und baut sie beim ersten Spielen; deine main-Kopie und deine Spielstände bleiben unberührt. Melde Probleme mit Meine Infos kopieren, das beta angibt. Du kannst hier jederzeit zu main zurück.",
+  "Beta is main plus changes still under test, so it may be less stable. Your main copy and your saves are not touched. Report problems with Copy my info, which says beta. You can go back to main here at any time.": "Beta ist main plus Änderungen, die noch getestet werden, und kann daher weniger stabil sein. Deine main-Kopie und deine Spielstände bleiben unberührt. Melde Probleme mit Meine Infos kopieren, das beta angibt. Du kannst hier jederzeit zu main zurück.",
+  "Beta downloaded to {folder}: the launcher restarts on it.": "Beta nach {folder} heruntergeladen: der Launcher startet darauf neu.",
+  "Beta could not be downloaded: you stay on main.": "Beta konnte nicht heruntergeladen werden: du bleibst auf main.",
+  "{folder} already exists and is not a Mandy copy: move or delete it, then pick beta again.": "{folder} existiert bereits und ist keine Mandy-Kopie: verschiebe oder lösche den Ordner und wähle dann erneut beta.",
+  "In use: the beta copy in {folder} (branch beta). The branch above is the main copy's; switch in the window's bottom-left corner.": "In Verwendung: die Beta-Kopie in {folder} (Branch beta). Der Branch oben gehört zur main-Kopie; gewechselt wird unten links im Fenster."
 }
