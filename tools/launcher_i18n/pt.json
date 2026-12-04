@@ -536,5 +536,6 @@
   "{key} was on {action}: moved here, {action} has no key now.": "{key} estava em {action}: movida para aqui, {action} já não tem tecla.",
   "{key} was on {action}: moved here.": "{key} estava em {action}: movida para aqui.",
   "{key} was on {action}: swapped, {action} now has {old}.": "{key} estava em {action}: trocadas, {action} tem agora {old}.",
-  "{key}: free": "{key}: livre"
+  "{key}: free": "{key}: livre",
+  "Frame generation {n}x on a card of 8 GB or less can freeze the game: 2x is safer": "Geração de quadros {n}x numa placa de 8 GB ou menos pode congelar o jogo: 2x é mais seguro"
 }

@@ -2854,6 +2854,35 @@ def fg_with_rt(ray_tracing: bool, console: str, vram: int, unlock: str | None) -
     return "asked"
 
 
+# Frame generation at 4x or more on a card of 8 GB or less can freeze the game (players' reports): a warning only,
+# the choice stays. qwMemorySize of an 8 GB card is exactly 8 GiB.
+FG_SMALL_CARD = 8 * 1024 ** 3
+FG_SMALL_CARD_MULT = 4
+
+
+def fg_memory_warning(frame_gen: int, vram: int, fg_mode: str = "dlss") -> bool:
+    """True when DLSS frame generation is asked for at FG_SMALL_CARD_MULT (4x) or more and the card's video memory
+    (auto_card's, the card the Auto preset judges; 0 when unknown) is known and FG_SMALL_CARD (8 GB) or less.
+    Auto (0), FSR 3 and Off never warn: the multiplier is DLSS's only (switch_args)."""
+    try:
+        frame_gen = int(frame_gen or 0)
+    except (TypeError, ValueError):
+        return False
+    return fg_mode == "dlss" and frame_gen >= FG_SMALL_CARD_MULT and 0 < (vram or 0) <= FG_SMALL_CARD
+
+
+def fg_memory_note(frame_gen: int, vram: int, fg_mode: str = "dlss") -> str | None:
+    """The warning line of fg_memory_warning, or None."""
+    if not fg_memory_warning(frame_gen, vram, fg_mode):
+        return None
+    return t("Frame generation {n}x on a card of 8 GB or less can freeze the game: 2x is safer", n=int(frame_gen))
+
+
+def saved_fg_mode(settings: dict) -> str:
+    """The frame generation mode the saved settings hold: "off", "fsr" or "dlss"."""
+    return "off" if settings.get("no_frame_gen") else ("fsr" if settings.get("fsr_frame_gen") else "dlss")
+
+
 def settings_rules(values: dict, card: dict, launch: dict) -> tuple[dict, dict]:
     """Settings' greying and notes from the controls' values, the card (card_facts) and what the next PLAY's script
     will hold (launch_values: the console, ray tracing, frame generation and LEONIDA_FG_WITH_RT after the F1 menu's
@@ -4958,7 +4987,7 @@ def run_gui() -> int:
             # Windows' commit limit and RAM (commit_limit_bytes, physical_memory_bytes: one quick call each), read
             # again at every build; refresh_memory warns from them.
             self.memory = (commit_limit_bytes(), physical_memory_bytes())
-            self.memory_line = self.profile_memory = None
+            self.memory_line = self.profile_memory = self.fg_memory_play = None
             self.nav_buttons: dict = {}
             self.current = ""
             self.style()
@@ -5270,6 +5299,16 @@ def run_gui() -> int:
             change.bind("<Button-1>", lambda _e: self.show("Settings"))
             play.next_row += 1
             self.render_auto()
+            # One line while the saved frame generation is DLSS at 4x or more on a card of 8 GB or less
+            # (fg_memory_note); refresh_memory shows or hides it. A warning only.
+            self.fg_memory_play = tk.Label(play, text="", bg=PANEL, fg=WARN, font=("Segoe UI", 8), anchor="w",
+                                           justify="left", wraplength=px(420))
+            self.fg_memory_play.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16),
+                                     pady=(px(2), 0))
+            self.fg_memory_play.bind("<Configure>",
+                                     lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
+            self.fg_memory_play.grid_remove()
+            play.next_row += 1
             # What PLAY passes, so a player sees the options before starting (Settings changes them).
             self.options_var = tk.StringVar()
             options = tk.Label(play, textvariable=self.options_var, bg=PANEL, fg=MUTED, font=("Consolas", 8),
@@ -5651,6 +5690,15 @@ def run_gui() -> int:
             line = getattr(self, "memory_line", None)
             if line is not None:
                 text = memory_note(runs_x, limit, phys, short=True)
+                line.configure(text=text or "")
+                if text:
+                    line.grid()
+                else:
+                    line.grid_remove()
+            line = getattr(self, "fg_memory_play", None)
+            if line is not None:
+                text = fg_memory_note(self.settings.get("frame_gen", 0), self.card_vram(saved=True),
+                                      saved_fg_mode(self.settings))
                 line.configure(text=text or "")
                 if text:
                     line.grid()
@@ -6559,6 +6607,8 @@ def run_gui() -> int:
             self.fg_note = self.rule_note(frames)
             # FSR 3 chosen and AMD's DLLs not here: what PLAY does about it (fsr3_note).
             self.fsr_note = self.rule_note(frames)
+            # DLSS frame generation at 4x or more on a card of 8 GB or less (fg_memory_note): a warning, nothing greyed.
+            self.fg_memory_line = self.rule_note(frames)
             self.card_end(frames)
 
             rays = self.card(inner, 2, 0, t("Ray tracing"), t("Off by default"))
@@ -6747,6 +6797,20 @@ def run_gui() -> int:
                 adapter = self.choices.get("adapter", {}).get(self.vars["adapter"].get(), "")
             return card_facts(self.card_read, adapter)
 
+        def card_vram(self, saved: bool = False) -> int:
+            """The memory in bytes of the card the game runs on, as the Auto preset judges it (auto_card: the
+            Graphics card list's card, the one with the most memory among those it names; 0 when none is read).
+            `saved`: the saved Graphics card rather than the list's value now (the Play page)."""
+            try:
+                if getattr(self, "card_read", None) is None:
+                    self.card_read = read_entries()
+                adapter = self.settings.get("adapter", "")
+                if not saved and "adapter" in self.vars:
+                    adapter = self.choices.get("adapter", {}).get(self.vars["adapter"].get(), "")
+                return auto_card(self.card_read, adapter)[1]
+            except (AttributeError, tk.TclError, OSError):
+                return 0
+
         def apply_rules(self):
             """Greys what the other choices or the card make pointless (settings_rules), from the controls' values:
             only the controls change, never a value, so turning the other choice back brings the earlier one back.
@@ -6800,6 +6864,16 @@ def run_gui() -> int:
                 if control is not None and hasattr(control, "show_off"):
                     control.show_off(not card.get("nvidia", True))
             self.refresh_options()
+            line = getattr(self, "fg_memory_line", None)
+            if line is not None and "frame_gen" in v:
+                chosen = self.choices.get("frame_gen", {}).get(v["frame_gen"].get(), "")
+                text = fg_memory_note(int(chosen) if str(chosen).isdigit() else 0, self.card_vram(),
+                                      v["fg_mode"].get())
+                if text:
+                    line.configure(text=text, fg=WARN)
+                    line.grid()
+                else:
+                    line.grid_remove()
             fg = notes["fg"]
             shown = [(getattr(self, "fg_note", None), fg[0] if fg else None, WARN if fg and fg[1] else MUTED),
                      (getattr(self, "nvidia_note", None), notes["nvidia"], MUTED),

@@ -2129,6 +2129,39 @@ class SettingsRulesTests(unittest.TestCase):
         self.assertEqual(launcher.extra_variables(value), {"LEONIDA_FG_WITH_RT": "1"})
 
 
+class FrameGenMemoryWarningTests(unittest.TestCase):
+    """DLSS frame generation at 4x or more on a card of 8 GB or less: a warning, nothing blocked."""
+
+    def test_the_condition(self):
+        warn = launcher.fg_memory_warning
+        self.assertTrue(warn(4, 8 * GB))
+        self.assertTrue(warn(6, 6 * GB))
+        self.assertFalse(warn(3, 8 * GB))
+        self.assertFalse(warn(2, 8 * GB))
+        self.assertFalse(warn(0, 8 * GB))            # Auto
+        self.assertFalse(warn(4, 12 * GB))
+        self.assertFalse(warn(4, 8 * GB + 1))
+        self.assertFalse(warn(4, 0))                 # unknown video memory
+        self.assertFalse(warn(4, 8 * GB, "fsr"))     # the multiplier is DLSS's only
+        self.assertFalse(warn(4, 8 * GB, "off"))
+        self.assertFalse(warn("x", 8 * GB))
+
+    def test_the_note(self):
+        self.assertIn("4x", launcher.fg_memory_note(4, 8 * GB))
+        self.assertIn("2x", launcher.fg_memory_note(5, 8 * GB))
+        self.assertIsNone(launcher.fg_memory_note(3, 8 * GB))
+        self.assertIsNone(launcher.fg_memory_note(4, 16 * GB))
+
+    def test_the_saved_mode(self):
+        self.assertEqual(launcher.saved_fg_mode(settings()), "dlss")
+        self.assertEqual(launcher.saved_fg_mode(settings(fsr_frame_gen=True)), "fsr")
+        self.assertEqual(launcher.saved_fg_mode(settings(no_frame_gen=True)), "off")
+
+    def test_the_choice_is_not_blocked(self):
+        value = settings(frame_gen=4)
+        self.assertIn("-FrameGen", launcher.switch_args(value))
+
+
 class LaunchValuesTests(unittest.TestCase):
     """launch_values: the ray tracing, frame generation, LEONIDA_FG_WITH_RT and console play-nvidia.ps1 will hold, in
     its order (the launcher's switches, the F1 menu's file for what no switch changed since the last PLAY took, -More
