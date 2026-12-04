@@ -12,7 +12,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -86,14 +86,17 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
 
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
-/// not part of the rate.
+/// not part of the rate. Its meaning is not measured (it may be a divisor
+/// of the rate: 30 a second as a period of 2 at 60 Hz), so it is only
+/// logged, once per value (`LEONIDA_FRAME_PERIOD_LOG=0` does not).
 pub(crate) extern "system" fn set_interval(
     _: This,
     _output: This,
     length: u32,
-    _period: u32,
-    _flags: u32,
+    period: u32,
+    flags: u32,
 ) -> HRESULT {
+    log_period(length, period, flags);
     let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
@@ -111,15 +114,124 @@ pub(crate) extern "system" fn set_interval(
     S_OK
 }
 
-/// Device method: events are scheduled at every tick.
+/// Device method: events are scheduled at every tick. The handles the title
+/// lists are set at the next tick of the kind, and at each later tick a wait
+/// for the kind ends on (`LEONIDA_FRAME_HANDLES=0`: ignored, as before).
 pub(crate) extern "system" fn schedule(
     _: This,
-    _kind: u32,
+    kind: u32,
     _offset: u32,
-    _list: *const u8,
-    _flags: u32,
+    list: *const u8,
+    flags: u32,
 ) -> HRESULT {
+    if let Some(l) = read_list(list) {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(kind, flags, handles = l.handles.len(), "frame event schedule: the title passed a handle list");
+        }
+        if handles_on() {
+            arm_handles(kind, l.handles);
+        }
+    }
     S_OK
+}
+
+fn handles_on() -> bool {
+    crate::toggled!("LEONIDA_FRAME_HANDLES")
+}
+
+fn log_period(length: u32, period: u32, flags: u32) {
+    static LAST_LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
+    if !crate::toggled!("LEONIDA_FRAME_PERIOD_LOG") {
+        return;
+    }
+    let key = u64::from(period) << 32 | u64::from(flags & 0xffff);
+    if LAST_LOGGED.swap(key, Ordering::Relaxed) != key {
+        tracing::info!(length, period, flags, "frame interval: the title's period (its meaning is not measured)");
+    }
+}
+
+/// The most handles one wait takes (`MAXIMUM_WAIT_OBJECTS`).
+const LIST_MAX: usize = 64;
+/// Wait flag: all the handles (and the frame event), not one.
+const ALL_OBJECTS: u32 = 1;
+
+/// The title's list of handles in a schedule or a wait: a count (u32 at 0),
+/// the handles (a pointer at 8) and, for a wait, where the index of the one
+/// that ended it goes (an i32 pointer at 0x10). Layout from the public
+/// samples (docs/d3d12_xs_surface.md), not measured.
+struct List {
+    handles: Vec<usize>,
+    index: *mut i32,
+}
+
+fn read_list(list: *const u8) -> Option<List> {
+    if list.is_null() {
+        return None;
+    }
+    // SAFETY: the title passes a block of at least 0x18 bytes when it passes one.
+    let (count, objects, index) = unsafe {
+        (
+            list.cast::<u32>().read_unaligned() as usize,
+            list.add(8).cast::<*const usize>().read_unaligned(),
+            list.add(0x10).cast::<*mut i32>().read_unaligned(),
+        )
+    };
+    if count == 0 || count > LIST_MAX || objects.is_null() {
+        return None;
+    }
+    // SAFETY: `count` handles at `objects`.
+    let handles: Vec<usize> = (0..count).map(|i| unsafe { objects.add(i).read_unaligned() }).collect();
+    // A null handle cannot be waited for: the list is left alone.
+    if handles.contains(&0) {
+        return None;
+    }
+    Some(List { handles, index })
+}
+
+/// Handles to set at the ticks of each event kind.
+static ARMED: Mutex<[Vec<usize>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+
+fn armed(kind: u32) -> usize {
+    (kind as usize).min(2)
+}
+
+/// Sets `handles` (events): now, and again each time a wait for `kind` ends.
+fn arm_handles(kind: u32, handles: Vec<usize>) {
+    ARMED.lock().unwrap_or_else(|e| e.into_inner())[armed(kind)].clone_from(&handles);
+    let (_, until) = next_tick(kind);
+    // Without a wait for the kind the title would never see them.
+    let _ = std::thread::Builder::new().name("frame-handles".into()).spawn(move || {
+        std::thread::sleep(until);
+        set_handles(&handles);
+    });
+}
+
+fn set_handles(handles: &[usize]) {
+    for &h in handles {
+        crate::fence::set_event_handle(h);
+    }
+}
+
+/// Waits for one of `handles` (or all of them), up to `limit`; the index of
+/// the one that ended it. Without handles to wait on (not Windows) it only sleeps.
+fn wait_handles(handles: &[usize], all: bool, limit: Duration) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+        let ms = u32::try_from(limit.as_millis()).ok().filter(|&m| m != INFINITE).unwrap_or(INFINITE);
+        let raw: Vec<*mut std::ffi::c_void> = handles.iter().map(|&h| h as *mut _).collect();
+        // SAFETY: the title's event handles, at most 64 of them.
+        let r = unsafe { WaitForMultipleObjects(raw.len() as u32, raw.as_ptr(), i32::from(all), ms) };
+        // (WAIT_OBJECT_0 is 0.)
+        (r < raw.len() as u32).then_some(r as usize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (handles, all);
+        std::thread::sleep(limit);
+        None
+    }
 }
 
 /// Frames begun so far (frame waits that ended).
@@ -178,11 +290,22 @@ pub(crate) extern "system" fn wait(
     _: This,
     kind: u32,
     timeout_ms: u32,
-    _list: *const u8,
+    list: *const u8,
     flags: u32,
     token: *mut u64,
 ) -> HRESULT {
     let origin = kind == ORIGIN;
+    // The title's handles beside the frame event: one of them ends the wait
+    // (its index goes back), or all of them with the event (flag 1).
+    let list = read_list(list);
+    if let Some(l) = &list {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(kind, timeout_ms, flags, handles = l.handles.len(), "frame event wait: the title passed a handle list");
+        }
+    }
+    let list = list.filter(|_| handles_on());
+    let any = list.as_ref().filter(|_| flags & ALL_OBJECTS == 0);
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A blocking wait for an event that has happened since the last wait
@@ -200,16 +323,45 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     let _called = crate::timeline::span("the title's frame wait");
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
+    // (A handle already set ends the wait even when the tick is due.)
+    let mut woke = None;
+    let mut hr = if wait > limit {
+        match any {
+            Some(l) => woke = wait_handles(&l.handles, false, limit),
+            None => std::thread::sleep(limit),
         }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
+        if woke.is_some() { S_OK } else { TIMEOUT }
+    } else {
+        match any {
+            Some(l) => woke = wait_handles(&l.handles, false, wait),
+            None if !wait.is_zero() => std::thread::sleep(wait),
+            None => {}
+        }
+        if woke.is_none() {
+            last(kind).fetch_max(tick, Ordering::Relaxed);
+        }
         S_OK
     };
+    if let (Some(i), Some(l)) = (woke, any) {
+        if !l.index.is_null() {
+            // SAFETY: the title's out value.
+            unsafe { l.index.write(i as i32) };
+        }
+        return S_OK;
+    }
+    if hr == S_OK {
+        // The event happened: the handles scheduled for it are set, and the
+        // ones of an all-wait are waited for in what is left of the time.
+        let armed = ARMED.lock().unwrap_or_else(|e| e.into_inner())[armed(kind)].clone();
+        if handles_on() && !armed.is_empty() {
+            set_handles(&armed);
+        }
+        if let Some(l) = list.as_ref().filter(|_| flags & ALL_OBJECTS != 0)
+            && wait_handles(&l.handles, true, limit.saturating_sub(wait)).is_none()
+        {
+            hr = TIMEOUT;
+        }
+    }
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         use crate::copystat::{C, add};
@@ -334,5 +486,112 @@ mod tests {
         set_cap("");
         assert_eq!(wait(null, FLIP, 0, list, 0, &mut token), TIMEOUT);
         assert!(next_tick(FLIP).0 > flips[3]);
+    }
+
+    /// A title's block: count, handles, out index.
+    fn block_of(handles: &[usize], index: &mut i32) -> Vec<u64> {
+        vec![handles.len() as u64, handles.as_ptr() as u64, std::ptr::from_mut(index) as u64]
+    }
+
+    #[test]
+    fn an_empty_list_is_left_alone() {
+        assert!(read_list(std::ptr::null()).is_none());
+        let mut index = -1;
+        let none: [usize; 0] = [];
+        let block = block_of(&none, &mut index);
+        assert!(read_list(block.as_ptr().cast()).is_none());
+        // A null handle in it cannot be waited for either.
+        let with_null = [0usize, 5];
+        let block = block_of(&with_null, &mut index);
+        assert!(read_list(block.as_ptr().cast()).is_none());
+        let some = [4usize, 8];
+        let block = block_of(&some, &mut index);
+        let l = read_list(block.as_ptr().cast()).unwrap();
+        assert_eq!(l.handles, [4, 8]);
+    }
+
+    #[cfg(windows)]
+    mod handles {
+        use super::*;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            CreateEventW, ResetEvent, SetEvent, WaitForSingleObject,
+        };
+
+        fn event() -> usize {
+            // SAFETY: a manual-reset event.
+            let e = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            assert!(!e.is_null());
+            e as usize
+        }
+        fn is_set(e: usize) -> bool {
+            // SAFETY: ours.
+            unsafe { WaitForSingleObject(e as *mut _, 0) == WAIT_OBJECT_0 }
+        }
+
+        #[test]
+        fn a_wait_for_one_gives_the_index() {
+            let (a, b) = (event(), event());
+            let handles = [a, b];
+            assert_eq!(wait_handles(&handles, false, Duration::from_millis(20)), None);
+            // SAFETY: ours.
+            unsafe { SetEvent(b as *mut _) };
+            assert_eq!(wait_handles(&handles, false, Duration::from_millis(20)), Some(1));
+            // All: not while one is down.
+            assert_eq!(wait_handles(&handles, true, Duration::from_millis(20)), None);
+            // SAFETY: ours.
+            unsafe { SetEvent(a as *mut _) };
+            assert!(wait_handles(&handles, true, Duration::from_millis(20)).is_some());
+            // SAFETY: ours.
+            unsafe { ResetEvent(a as *mut _) };
+            // Through the title's wait: the set handle ends it, whatever the clock does.
+            let mut index = -1;
+            let block = block_of(&handles, &mut index);
+            let mut token = 0;
+            let hr = wait(std::ptr::null(), 1, u32::MAX, block.as_ptr().cast(), 0, &mut token);
+            assert_eq!((hr, index), (S_OK, 1));
+            // SAFETY: ours.
+            unsafe {
+                CloseHandle(a as *mut _);
+                CloseHandle(b as *mut _);
+            }
+        }
+
+        #[test]
+        fn a_wait_for_all_waits_for_the_handles() {
+            let a = event();
+            let handles = [a];
+            let mut index = -1;
+            let block = block_of(&handles, &mut index);
+            let mut token = 0;
+            // Not set: the wait times out (the event alone would not).
+            let hr = wait(std::ptr::null(), 1, 150, block.as_ptr().cast(), ALL_OBJECTS, &mut token);
+            assert_eq!(hr, TIMEOUT);
+            let setter = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(60));
+                // SAFETY: ours, still open.
+                unsafe { SetEvent(a as *mut _) };
+            });
+            let hr = wait(std::ptr::null(), 1, 5_000, block.as_ptr().cast(), ALL_OBJECTS, &mut token);
+            setter.join().unwrap();
+            assert_eq!(hr, S_OK);
+            // SAFETY: ours.
+            unsafe { CloseHandle(a as *mut _) };
+        }
+
+        #[test]
+        fn a_schedule_sets_the_listed_handles() {
+            let a = event();
+            let handles = [a];
+            let mut index = -1;
+            let block = block_of(&handles, &mut index);
+            assert!(!is_set(a));
+            assert_eq!(schedule(std::ptr::null(), 2, 0, block.as_ptr().cast(), 0), S_OK);
+            // SAFETY: ours.
+            let r = unsafe { WaitForSingleObject(a as *mut _, 5_000) };
+            assert_eq!(r, WAIT_OBJECT_0, "the handle was not set at the tick");
+            // SAFETY: ours.
+            unsafe { CloseHandle(a as *mut _) };
+        }
     }
 }

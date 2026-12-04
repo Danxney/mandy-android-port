@@ -61,6 +61,11 @@ pub(crate) extern "system" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+/// Sets an event handle the title gave (the frame events' handles too).
+pub(crate) fn set_event_handle(event: usize) {
+    set_event(event);
+}
+
 fn set_event(event: usize) {
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
@@ -104,6 +109,13 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("an event asked for", this as usize, value);
     if event.is_null() {
+        // A null event means "block until reached", as on a PC.
+        // `LEONIDA_FENCE_BLOCK=0` gives back what was before: fail at once
+        // (or after 250 ms when submissions are `late`).
+        if crate::toggled!("LEONIDA_FENCE_BLOCK") {
+            drop(waiters);
+            return block(this, value);
+        }
         // With submissions sent to the card and not waited for
         // (`crate::host::late`) the signal may be behind them: they are
         // settled, which sets it.
@@ -150,6 +162,63 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     }
     waiters.push((value, event as usize));
     S_OK
+}
+/// A blocking wait for `value` with no event: held queues are let go and
+/// what is in the air settled, then it waits for the value for as long as
+/// it takes (a PC's wait has no time-out: one that gave up would let a title
+/// that ignores the code go on as if the GPU were done). It says so once
+/// after two seconds. Returns `S_OK`.
+fn block(this: This, value: u64) -> HRESULT {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        tracing::info!(value, completed = completed(this), "fence: a wait with no event blocks until the value (LEONIDA_FENCE_BLOCK=0: not implemented)");
+    }
+    #[cfg(windows)]
+    {
+        crate::queue::before_sync();
+        if crate::host::late() {
+            crate::host::settle_for_fence();
+        }
+        crate::queue::release_held(false);
+    }
+    let fence = fence(this);
+    block_until(fence, value, |current| {
+        #[cfg(windows)]
+        {
+            // SAFETY: wait on the atomic u64 until woken by WakeByAddressAll or timeout.
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitOnAddress(
+                    (&raw const fence.value).cast(),
+                    (&raw const current).cast(),
+                    size_of::<u64>(),
+                    10,
+                );
+            }
+            crate::queue::release_held(false);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = current;
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    })
+}
+
+/// Calls `step` (which waits a little) until the fence is at `value`.
+fn block_until(fence: &Fence, value: u64, mut step: impl FnMut(u64)) -> HRESULT {
+    let began = std::time::Instant::now();
+    let mut said = false;
+    loop {
+        let current = fence.value.load(Ordering::Acquire);
+        if current >= value {
+            return S_OK;
+        }
+        if !said && began.elapsed() >= std::time::Duration::from_secs(2) {
+            said = true;
+            tracing::warn!(value, current, "fence: a blocking wait has lasted 2 s");
+        }
+        step(current);
+    }
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {
@@ -236,13 +305,34 @@ mod tests {
         assert_eq!(wait(f, 5, event), S_OK, "already reached");
         // SAFETY: as above.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
-        assert_eq!(wait(f, 9, std::ptr::null_mut()), E_NOTIMPL);
         // The title reads the value at the fence's address.
         let at = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f);
         // SAFETY: the fence's value.
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[test]
+    fn a_wait_with_no_event_blocks_until_the_value() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = f as usize;
+        // Already there: no wait.
+        assert_eq!(block(f, 1), S_OK);
+        // The value comes from another thread while the wait is on.
+        let began = std::time::Instant::now();
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            set(at as This, 7);
+        });
+        assert_eq!(block(f, 7), S_OK);
+        assert!(began.elapsed() >= std::time::Duration::from_millis(60), "it did not wait");
+        setter.join().unwrap();
+        assert_eq!(completed(f), 7);
+        // Through the method (`LEONIDA_FENCE_BLOCK` unset: on): the value is there.
+        assert_eq!(set_event_on_completion(f, 7, std::ptr::null_mut()), S_OK);
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 
