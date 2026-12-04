@@ -339,7 +339,8 @@ pub fn keep() {
 fn keep_low_window() {
     if !wanted(std::env::var_os("LEONIDA_XMEM_LOW_WINDOW").as_deref()) {
         tracing::info!(
-            "32-bit window not held (LEONIDA_XMEM_LOW_WINDOW=0): 32-bit requests are made anywhere              below 4 GiB"
+            "32-bit window not held (LEONIDA_XMEM_LOW_WINDOW=0): 32-bit requests are made anywhere \
+             below 4 GiB"
         );
         return;
     }
@@ -350,12 +351,14 @@ fn keep_low_window() {
         tracing::warn!(
             held_mb = held >> 20,
             of_mb = of >> 20,
-            "32-bit window: only part of [2 GiB, 4 GiB) was free to hold (something loaded with the              process lies in it); 32-bit requests are served from what was held, then from the host"
+            "32-bit window: only part of [2 GiB, 4 GiB) was free to hold (something loaded with the \
+             process lies in it); 32-bit requests are served from what was held, then from the host"
         );
     } else {
         tracing::info!(
             held_mb = held >> 20,
-            "32-bit window held: [2 GiB, 4 GiB) reserved with no access for the title's 32-bit              requests (LEONIDA_XMEM_LOW_WINDOW)"
+            "32-bit window held: [2 GiB, 4 GiB) reserved with no access for the title's 32-bit \
+             requests (LEONIDA_XMEM_LOW_WINDOW)"
         );
     }
     *LOW_KEPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(range);

@@ -1875,17 +1875,19 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   code is a failed allocation, which is where the title's `0x8007000E` came from (hypothesis, from the console's
   documented behaviour; no run yet). The host's own error is also kept for every refused request now: the logging after
   it asked the host for more and the title read whatever was left (a test saw 0). `LEONIDA_XMEM_FALLBACK_ERROR=0`: as before.
-- **`XMemGetWorkingSetStatistics` writes the console's 0x78 bytes, from a mask** (`LEONIDA_XMEM_STATS_V2=0`: the 0x50
-  older titles knew, the first argument ignored, and the whole process's commit as the use). The first argument is
+- **`XMemGetWorkingSetStatistics` writes the console's 0x78 bytes to a caller that passes a partition mask** (first
+  argument with 0x20000000 set); a caller without the mark gets the 0x50 older titles knew. `LEONIDA_XMEM_STATS_V2=0`:
+  0x50 bytes for all, the first argument ignored, the whole process's commit as the use, and nothing counted. The first argument is
   a mask of partitions (0x20000001 is the title's, at all seven FSR call sites; 0x2 tools, 0x4 stacks, 0x8 kernel pool,
   0x10 page tables); a partition not asked for stays zero, and so does what we cannot tell (stacks, DirectStorage, page
   tables, tools). New fields: kernel pool (4 MiB used, 16 MiB of margin above, as the console gives), the peak, the
   number of 64 KiB pages `XMemAllocatePhysicalPages` has given.
 - **The use is the title's own now:** the bytes it committed through `XMemVirtualAlloc`, its own `VirtualAlloc` and the
-  host heap behind `XMemAlloc` (an estimate: bytes asked, a decommit takes back at most what the allocation holds), plus
+  host heap behind `XMemAlloc` (an estimate: committed address ranges, so a recommit counts once; a decommit or release
+  takes exactly what lay in its range, a size of 0 being the whole allocation), plus
   its physical pages at 64 KiB each, never more than the limit. Images, stacks and the Win32 heaps are not counted
-  (ASSUMED small beside the rest). The bandwidth-optimal limit and use are both zero: use is not told apart by class
-  here, and a limit with no use would make the standard part (all less the optimal) look overrun.
+  (ASSUMED small beside the rest). The bandwidth-optimal limit is the console's; its use is the title's up to that
+  limit (use is not told apart by class here); both are zero in standard mode.
   The log line at the first asking and every 1,024th now has the mask, the peak, the pages and the process's commit.
 - **Predictions (not measured, no run made):** the log's `used_mb` falls from about 27 GB (the process's commit, run 60)
   to the title's few GB, always under `limit_mb`; no 185 MB refusal at the

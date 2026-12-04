@@ -343,7 +343,9 @@ pub extern "system" fn XMemVirtualAlloc(
         unsafe { SetLastError(code) };
     }
     if !at.is_null() && kind & MEM_COMMIT != 0 {
-        title_memory().commit(at as usize, size);
+        if let Some(memory) = counting() {
+            memory.commit(at as usize, size);
+        }
     }
     at
 }
@@ -360,7 +362,8 @@ fn two_mib_commit_error(host: u32) -> u32 {
     }
 }
 
-/// `LEONIDA_XMEM_FALLBACK_ERROR`: on unless `0`.
+/// Whether a refused commit of 2 MiB pages is told with the error that makes the title retry with
+/// 64 KiB pages (`LEONIDA_XMEM_FALLBACK_ERROR=0`: the host's own error, as before).
 fn fallback_error_on() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("LEONIDA_XMEM_FALLBACK_ERROR").is_none_or(|v| v != "0"));
@@ -775,7 +778,9 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         tracing::warn!(size, "XMemAllocDefault: the host heap is out of memory");
         return block.cast();
     }
-    title_memory().heap_taken(layout.size());
+    if let Some(memory) = counting() {
+        memory.heap_taken(layout.size());
+    }
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -801,7 +806,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // taken for true of the next memory at the address. (After ZigZagBoi1/ScarlettPort
             // 745d6f3, as voidopcode/vilocity ed024d5 has it; GPL-3.0.)
             leonida_gpu::title_memory_freed(address as usize, 0);
-            title_memory().release(address as usize, allocation_extent(address as usize));
+            if let Some(memory) = counting() {
+                memory.remove(address as usize, allocation_extent(address as usize));
+            }
             if VirtualFree(address, 0, MEM_RELEASE) != 0 {
                 title_range::freed(title_range::kept_at(address as usize), address as usize);
             }
@@ -809,7 +816,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        title_memory().heap_freed(size);
+        if let Some(memory) = counting() {
+            memory.heap_freed(size);
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -2749,6 +2758,7 @@ pub struct WorkingSet {
 const WORKING_SET_V1_BYTES: usize = 0x50;
 
 /// The partitions the first argument asks for (it is a mask, with 0x2000_0000 as a mark).
+const PARTITION_MARK: u32 = 0x2000_0000;
 const PARTITION_TITLE: u32 = 1;
 const PARTITION_TOOLS: u32 = 2;
 const PARTITION_STACKS: u32 = 4;
@@ -2764,6 +2774,8 @@ const KERNEL_POOL_MARGIN: u32 = 16 << 20;
 struct Figures {
     /// The title's memory: bandwidth-optimal and standard, less what it handed to the system.
     limit: usize,
+    /// The part of it of the best bandwidth class (0 in standard mode).
+    optimal: usize,
     /// What the title holds ([`TitleMemory::used`]) and the most it has held.
     used: usize,
     peak: usize,
@@ -2772,8 +2784,8 @@ struct Figures {
 
 /// The statistics of the partitions `mask` names (no partition bit: the title's): the title's group
 /// limit, use (never more than the limit), its peak and its pages; the kernel pool; the rest zero.
-/// The bandwidth-optimal figures stay zero together: use is not told apart by class here, and a
-/// limit with no use would make the standard part (all less the optimal) look overrun.
+/// The bandwidth-optimal part is the whole of the optimal pool as far as use goes (use is not told
+/// apart by class here): its use is the title's, up to its limit; both are zero in standard mode.
 fn working_set(mask: u32, f: &Figures) -> WorkingSet {
     let partitions = match mask & 0x1f {
         0 => PARTITION_TITLE,
@@ -2785,6 +2797,8 @@ fn working_set(mask: u32, f: &Figures) -> WorkingSet {
         stats.title_used = f.used.min(f.limit);
         stats.title_used_peak = f.peak.max(stats.title_used).min(f.limit);
         stats.physical_pages = f.physical_pages as u32;
+        stats.gpu_optimal_limit = f.optimal;
+        stats.gpu_optimal_used = stats.title_used.min(f.optimal);
     }
     if partitions & PARTITION_KERNEL != 0 {
         stats.kernel_pool_used = KERNEL_POOL_USED;
@@ -2811,9 +2825,13 @@ pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut Working
     let limit = (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed));
     let (stats, bytes) = if stats_v2() {
         let pages = page_table().pages.len();
-        let used = title_memory().used() + pages * PAGE;
-        let figures = Figures { limit, used, peak: title_memory().peak(used), physical_pages: pages };
-        (working_set(which, &figures), size_of::<WorkingSet>())
+        let memory = title_memory();
+        let used = memory.used() + pages * PAGE;
+        let figures = Figures { limit, optimal: gpu_optimal, used, peak: memory.peak(used), physical_pages: pages };
+        // The 0x78 bytes of the console's layout go to a caller that passes its partition mask
+        // (0x2000_0000 is the mark); one that does not gets the 0x50 older titles knew.
+        let bytes = if which & PARTITION_MARK != 0 { size_of::<WorkingSet>() } else { WORKING_SET_V1_BYTES };
+        (working_set(which, &figures), bytes)
     } else {
         let old = WorkingSet {
             title_limit: limit,
@@ -2842,13 +2860,14 @@ pub extern "system" fn XMemGetWorkingSetStatistics(which: u32, out: *mut Working
             "the title asks how much memory it uses"
         );
     }
-    // SAFETY: checked non-null; the title passes room for the structure (0x78 bytes since the
-    // kit's newest layout; `LEONIDA_XMEM_STATS_V2=0` for the 0x50 older titles knew).
+    // SAFETY: checked non-null; the title passes room for the structure (the console's 0x78-byte
+    // layout when it passes a partition mask, else the 0x50 older titles knew).
     unsafe { std::ptr::copy_nonoverlapping((&raw const stats).cast::<u8>(), out.cast::<u8>(), bytes) };
     1
 }
 
-/// `LEONIDA_XMEM_STATS_V2`: on unless `0`.
+/// Whether the working-set statistics are the console's 0x78 bytes with the title's own use
+/// (`LEONIDA_XMEM_STATS_V2=0`: the older 0x50 bytes and the process's commit, nothing counted).
 fn stats_v2() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var_os("LEONIDA_XMEM_STATS_V2").is_none_or(|v| v != "0"));
@@ -2856,11 +2875,12 @@ fn stats_v2() -> bool {
 }
 
 /// What the title holds of virtual memory and of the host heap behind `XMemAlloc`, as it commits
-/// and frees (an estimate: a commit counts the bytes asked, a decommit takes back at most what the
-/// allocation holds). Physical pages are counted from their table, views of them not at all.
+/// and frees (an estimate: the commits are kept as address ranges, so a commit of bytes already
+/// committed adds nothing and a decommit or release takes exactly what lay in its range).
+/// Physical pages are counted from their table, views of them not at all.
 #[derive(Default)]
 struct TitleMemory {
-    /// Committed bytes by the address of the commit.
+    /// The committed ranges, start to end, apart and not touching.
     commits: Mutex<BTreeMap<usize, usize>>,
     committed: AtomicUsize,
     heap: AtomicUsize,
@@ -2868,36 +2888,54 @@ struct TitleMemory {
 }
 
 impl TitleMemory {
+    /// `[at, at + size)` is committed (what was committed there already counts once).
     fn commit(&self, at: usize, size: usize) {
-        if size == 0 {
+        let Some(end) = at.checked_add(size).filter(|_| size != 0) else {
             return;
+        };
+        let (mut start, mut end) = (at, end);
+        let mut commits = self.commits.lock().unwrap_or_else(|e| e.into_inner());
+        // The ranges that overlap or touch it join it.
+        let joined: Vec<(usize, usize)> = commits
+            .range(..=end)
+            .rev()
+            .take_while(|&(_, &e)| e >= start)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        let mut had = 0;
+        for (s, e) in joined {
+            commits.remove(&s);
+            had += e - s;
+            start = start.min(s);
+            end = end.max(e);
         }
-        *self.commits.lock().unwrap_or_else(|e| e.into_inner()).entry(at).or_default() += size;
-        self.committed.fetch_add(size, Ordering::Relaxed);
+        commits.insert(start, end);
+        self.committed.fetch_add(end - start - had, Ordering::Relaxed);
     }
 
-    /// An allocation of `extent` bytes from `at` is gone with what was committed in it.
-    fn release(&self, at: usize, extent: usize) {
+    /// `[at, at + len)` is decommitted or released: what was committed in it is gone, and a
+    /// range that reaches past its edges keeps the parts outside.
+    fn remove(&self, at: usize, len: usize) {
+        let end = at.saturating_add(len.max(1));
         let mut commits = self.commits.lock().unwrap_or_else(|e| e.into_inner());
-        if commits.is_empty() {
-            return;
-        }
-        let end = at.saturating_add(extent.max(1));
-        let gone: Vec<usize> = commits.range(at..end).map(|(&k, _)| k).collect();
-        let bytes: usize = gone.iter().filter_map(|k| commits.remove(k)).sum();
-        self.committed.fetch_sub(bytes, Ordering::Relaxed);
-    }
-
-    fn decommit(&self, at: usize, size: usize) {
-        let mut commits = self.commits.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(held) = commits.get_mut(&at) {
-            let taken = size.min(*held);
-            *held -= taken;
-            if *held == 0 {
-                commits.remove(&at);
+        let hit: Vec<(usize, usize)> = commits
+            .range(..end)
+            .rev()
+            .take_while(|&(_, &e)| e > at)
+            .map(|(&s, &e)| (s, e))
+            .collect();
+        let mut gone = 0;
+        for (s, e) in hit {
+            commits.remove(&s);
+            gone += e.min(end) - s.max(at);
+            if s < at {
+                commits.insert(s, at);
             }
-            self.committed.fetch_sub(taken, Ordering::Relaxed);
+            if e > end {
+                commits.insert(end, e);
+            }
         }
+        self.committed.fetch_sub(gone, Ordering::Relaxed);
     }
 
     fn heap_taken(&self, size: usize) {
@@ -2922,6 +2960,11 @@ impl TitleMemory {
 fn title_memory() -> &'static TitleMemory {
     static MEMORY: LazyLock<TitleMemory> = LazyLock::new(Default::default);
     &MEMORY
+}
+
+/// What counts the title's memory: nothing with `LEONIDA_XMEM_STATS_V2=0`.
+fn counting() -> Option<&'static TitleMemory> {
+    stats_v2().then(title_memory)
 }
 
 /// The bytes of the allocation that starts at `at`, from the host (its regions with that base).
@@ -2971,10 +3014,14 @@ fn virtual_free_in(
     let freeing = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
     if freeing {
         leonida_gpu::title_memory_freed(address as usize, size);
-        if kind & MEM_RELEASE != 0 {
-            title_memory().release(address as usize, allocation_extent(address as usize));
-        } else if kind & MEM_DECOMMIT != 0 {
-            title_memory().decommit(address as usize, size);
+        if let Some(memory) = counting().filter(|_| kind & (MEM_RELEASE | MEM_DECOMMIT) != 0) {
+            // A size of 0 is the whole allocation, for a release and for a decommit.
+            let bytes = if kind & MEM_RELEASE != 0 || size == 0 {
+                allocation_extent(address as usize)
+            } else {
+                size
+            };
+            memory.remove(address as usize, bytes);
         }
     }
     // SAFETY: the title's own arguments.
@@ -3010,8 +3057,8 @@ fn virtual_alloc_in(
         let host = |_, _| unsafe { VirtualAlloc(base, size, kind, protect) } as usize;
         match title_range::place(range, size, 0, at, host) {
             Ok(at) => {
-                if kind & MEM_COMMIT != 0 {
-                    title_memory().commit(at, size);
+                if let Some(memory) = counting().filter(|_| kind & MEM_COMMIT != 0) {
+                    memory.commit(at, size);
                 }
                 return at as *mut c_void;
             }
@@ -3023,7 +3070,9 @@ fn virtual_alloc_in(
     // SAFETY: the title's own arguments.
     let at = unsafe { VirtualAlloc(base, size, kind, protect) };
     if !at.is_null() && kind & MEM_COMMIT != 0 {
-        title_memory().commit(at as usize, size);
+        if let Some(memory) = counting() {
+            memory.commit(at as usize, size);
+        }
     }
     at
 }
@@ -3494,7 +3543,7 @@ mod tests {
     }
 
     fn figures() -> Figures {
-        Figures { limit: 8000 * MIB, used: 3000 * MIB, peak: 5000 * MIB, physical_pages: 100 }
+        Figures { limit: 8000 * MIB, optimal: 0, used: 3000 * MIB, peak: 5000 * MIB, physical_pages: 100 }
     }
 
     /// The first argument is a mask of partitions: the title's group for 0x20000001, the kernel
@@ -3512,7 +3561,8 @@ mod tests {
         let both = working_set(0x2000_0009, &figures());
         assert_eq!(both.title_limit, 8000 * MIB);
         assert_eq!(both.kernel_pool_used, kernel.kernel_pool_used);
-        // A mask with no partition (an old caller): the title's.
+        // A mask with no partition bit (an old caller): the title's.
+        assert_eq!(working_set(0x2000_0000, &figures()).title_limit, 8000 * MIB);
         assert_eq!(working_set(0, &figures()).title_limit, 8000 * MIB);
     }
 
@@ -3524,7 +3574,7 @@ mod tests {
         let stats = working_set(0x2000_0001, &over);
         assert_eq!(stats.title_used, 8000 * MIB);
         assert!(stats.title_used_peak <= stats.title_limit);
-        assert_eq!((stats.gpu_optimal_limit, stats.gpu_optimal_used), (0, 0));
+        assert_eq!((stats.gpu_optimal_limit, stats.gpu_optimal_used), (0, 0), "standard mode");
         assert_eq!((stats.tools_limit, stats.tools_used), (0, 0));
     }
 
@@ -3536,16 +3586,102 @@ mod tests {
         memory.commit(0x2_0000_0000, 8 * MIB);
         memory.heap_taken(MIB);
         assert_eq!(memory.used(), 89 * MIB);
-        // A decommit takes back at most what was committed there.
-        memory.decommit(0x1_0400_0000, 100 * MIB);
-        assert_eq!(memory.used(), 73 * MIB);
         // A release takes every commit inside the allocation, and no other.
-        memory.release(0x1_0000_0000, 128 * MIB);
+        memory.remove(0x1_0000_0000, 128 * MIB);
         assert_eq!(memory.used(), 9 * MIB);
         memory.heap_freed(MIB);
         assert_eq!(memory.used(), 8 * MIB);
         assert_eq!(memory.peak(20 * MIB), 20 * MIB);
         assert_eq!(memory.peak(10 * MIB), 20 * MIB, "the peak does not fall");
+    }
+
+    /// A commit of bytes already committed adds nothing, one touching another joins it.
+    #[test]
+    fn a_recommit_is_not_counted_twice() {
+        let memory = TitleMemory::default();
+        let base = 0x1_0000_0000;
+        memory.commit(base, 8 * MIB);
+        memory.commit(base, 8 * MIB);
+        assert_eq!(memory.used(), 8 * MIB);
+        memory.commit(base + 4 * MIB, 8 * MIB);
+        assert_eq!(memory.used(), 12 * MIB, "only the 4 MiB past the end are new");
+        memory.commit(base + 12 * MIB, 4 * MIB);
+        assert_eq!(memory.used(), 16 * MIB);
+        // One range now: a decommit across the old joints takes it whole.
+        memory.remove(base, 16 * MIB);
+        assert_eq!(memory.used(), 0);
+    }
+
+    /// A decommit that covers several commits takes all of them and cuts the one at its edge.
+    #[test]
+    fn a_decommit_across_commits_takes_each_and_cuts_at_the_edges() {
+        let memory = TitleMemory::default();
+        let base = 0x1_0000_0000;
+        memory.commit(base, 4 * MIB);
+        memory.commit(base + 8 * MIB, 4 * MIB);
+        memory.commit(base + 16 * MIB, 4 * MIB);
+        // [2, 18) MiB: the tail of the first, all of the second, the head of the third.
+        memory.remove(base + 2 * MIB, 16 * MIB);
+        assert_eq!(memory.used(), 4 * MIB);
+        // What is left is the first 2 MiB and the last 2 MiB.
+        memory.commit(base + 2 * MIB, 2 * MIB);
+        assert_eq!(memory.used(), 6 * MIB);
+        memory.remove(base, 2 * MIB);
+        assert_eq!(memory.used(), 4 * MIB);
+    }
+
+    /// A size of 0 is the whole allocation: the caller passes its extent.
+    #[test]
+    fn a_decommit_of_size_0_takes_the_whole_allocation() {
+        let memory = TitleMemory::default();
+        let base = 0x1_0000_0000;
+        memory.commit(base, 4 * MIB);
+        memory.commit(base + 8 * MIB, 4 * MIB);
+        memory.commit(base + 64 * MIB, 4 * MIB); // another allocation
+        memory.remove(base, 32 * MIB);
+        assert_eq!(memory.used(), 4 * MIB);
+    }
+
+    /// The statistics' bytes: the console's 0x78 for a caller that passes a partition mask, the
+    /// 0x50 older titles know for one that does not.
+    #[test]
+    fn a_caller_with_no_mask_gets_the_older_layout() {
+        let mut room = [0xAAu8; 0x80];
+        assert_eq!(XMemGetWorkingSetStatistics(1, room.as_mut_ptr().cast()), 1);
+        assert!(room[..0x50].iter().any(|&b| b != 0xAA));
+        assert_eq!(&room[0x50..], &[0xAA; 0x30], "written past the older layout");
+    }
+
+    /// The optimal-bandwidth part: told with its limit, its use the title's up to that limit.
+    #[test]
+    fn the_optimal_part_is_told_with_its_limit() {
+        let f = Figures { optimal: 2000 * MIB, ..figures() };
+        let stats = working_set(0x2000_0001, &f);
+        assert_eq!((stats.gpu_optimal_limit, stats.gpu_optimal_used), (2000 * MIB, 2000 * MIB));
+        let small = Figures { optimal: 2000 * MIB, used: 500 * MIB, ..figures() };
+        assert_eq!(working_set(0x2000_0001, &small).gpu_optimal_used, 500 * MIB);
+    }
+
+    /// A 32-bit request is really placed in a held window: at its lowest place, with the bounds of
+    /// `address_range`, and what is left stays held.
+    #[test]
+    fn a_32_bit_request_is_placed_inside_a_held_window() {
+        // A window far from the low 4 GiB stands for [2 GiB, 4 GiB): the request's own bounds are
+        // widened to it, as the range's bounds are all `take` looks at.
+        let (range, lo) = test_range(256 * MIB, 118 * G);
+        let range = Mutex::new(Some(range));
+        let requirements = MEM_ADDRESS_REQUIREMENTS {
+            LowestStartingAddress: lo as *mut c_void,
+            HighestEndingAddress: (lo + 256 * MIB - 1) as *mut c_void,
+            Alignment: 0,
+        };
+        let at = in_title_range(&range, std::ptr::null_mut(), 16 * MIB, MEM_RESERVE, PAGE_NOACCESS, &requirements)
+            .expect("placed in the window");
+        assert_eq!(at as usize, lo);
+        let held = range.lock().unwrap().as_ref().unwrap().held();
+        assert_eq!(held, 240 * MIB, "the rest of the window stays held");
+        // SAFETY: the reservation the request made.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
     }
 
     /// What the console's allocator waits for to fall back from 2 MiB to 64 KiB pages.
