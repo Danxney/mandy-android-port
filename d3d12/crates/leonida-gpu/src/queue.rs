@@ -1583,8 +1583,8 @@ extern "system" fn copy_page_mappings(
     map_batches(this, batches.unwrap_or(&[]), pool, pool_pages, flags)
 }
 
-/// `CopyPageMappingsX(destination, range count, ranges, pool, pool pages, flags)`: the call above for
-/// one destination.
+/// Slot 29: maps pages to one destination (destination, range count, ranges, pool, pool pages, flags): the
+/// batch call above for one destination.
 extern "system" fn copy_page_mappings_one(
     this: This,
     destination: u64,
@@ -1601,7 +1601,7 @@ extern "system" fn copy_page_mappings_one(
     map_batches(this, std::slice::from_ref(&batch), pool, pool_pages, flags)
 }
 
-/// `UnmapPagesX(destination, pages, flags)`: the pages from the destination on are unmapped (one range
+/// Slot 30: unmaps pages (destination, pages, flags): the pages from the destination on are unmapped (one range
 /// of the unmapped kind).
 extern "system" fn unmap_pages(this: This, destination: u64, pages: u32, flags: u32) -> HRESULT {
     let range = PageRange { kind: 2, start: 0, count: pages };
@@ -1708,7 +1708,7 @@ const fn newer_slot(slot: usize) -> usize {
 /// method of ours and not past the table.
 const QUEUE_SLOTS: usize = 38;
 
-/// `WaitX(fence, value, options)`: the wait with the options of the top of the pipe, which a queue
+/// Slot 37: queue wait with sync options (fence, value, options), which a queue
 /// that runs what it is given in order has no use for: it is the queue's wait.
 extern "system" fn wait_x(this: This, fence: This, value: u64, _options: *const ()) -> HRESULT {
     wait(this, fence, value)

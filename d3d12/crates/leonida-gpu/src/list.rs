@@ -3496,7 +3496,9 @@ const fn list_table(newer: bool) -> [*const (); 160] {
 const DMA_NOTHING: [usize; 6] = [19, 20, 21, 22, 23, 33];
 
 /// A copy list's marker or kick: nothing to do.
-extern "system" fn dma_nothing(_: This) {}
+extern "system" fn dma_nothing(_: This) -> HRESULT {
+    S_OK
+}
 
 /// The table of a copy (DMA) list: the methods it shares with the graphics list (0-10), and in the console's
 /// layout its markers and kick as no-ops; the copies, writes and waits (11-18, 24-32) log once and fail.
