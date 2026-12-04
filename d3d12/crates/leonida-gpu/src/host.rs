@@ -5296,6 +5296,17 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
         }
         let mut unsure = touches(&line.written, address, address + bytes);
         // (With the relay: first the writes of flights being landed.)
+        // A fence's value lives at its GPU address: a signal of it behind the flights meets a wait there as a
+        // write of the value would (`LEONIDA_LIST_VALUE_PRODUCERS`).
+        if crate::list::values::extended()
+            && line.line.iter().any(|item| {
+                matches!(item, Late::Signal(fence, value)
+                    if crate::list::values::signal_meets(wait, crate::fence::address(*fence as crate::object::This), *value))
+            })
+        {
+            LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+            return Some(true);
+        }
         let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
             Late::Write(at, what, n) => Some((at, what, n)),
             _ => None,
@@ -15310,8 +15321,7 @@ mod refresh_tests {
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
         // One at a time, as submissions are.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::watch::TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
@@ -15755,6 +15765,7 @@ mod refresh_tests {
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
+                let _one = crate::watch::TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 // The submission's one asking, which takes two ranges. (Again
                 // if a submission of another test ended it.)
                 let mut known = false;
