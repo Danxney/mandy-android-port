@@ -342,13 +342,23 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("Leonida: title+{rva:#x} = {value:#x}");
+                    report_watch(rva, value);
                     *seen = Some(value);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     });
+}
+
+/// Writes a watched-value change to stderr without panicking if stderr fails
+/// (e.g. a closed pipe at shutdown on this detached polling thread); failed
+/// writes are silently dropped.
+#[cfg(all(windows, any(feature = "diagnostics", test)))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn report_watch(rva: usize, value: u32) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "Leonida: title+{rva:#x} = {value:#x}");
 }
 
 /// Debugging aid: `LEONIDA_POKE=<rva>:<byte>,...` (hex) writes the byte at
@@ -633,6 +643,46 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+
+    #[test]
+    fn watch_report_does_not_panic_when_stderr_pipe_is_closed() {
+        use std::io::Write as _;
+        const CHILD_ENV: &str = "RUN_WATCH_CLOSED_STDERR_TEST";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut buf);
+            assert!(
+                writeln!(std::io::stderr(), "probe").is_err(),
+                "expected writing to a closed stderr pipe to fail"
+            );
+            for value in 0..3 {
+                super::report_watch(0x1234, value);
+            }
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut child = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "run::tests::watch_report_does_not_panic_when_stderr_pipe_is_closed",
+                "--nocapture",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn closed-stderr child");
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        let output = child.wait_with_output().expect("wait for child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "run::report_watch failed on closed stderr (status={:?}, stdout={stdout})",
+            output.status,
+        );
     }
 }
 
