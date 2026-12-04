@@ -588,5 +588,10 @@
   "Moving this copy to {branch} (set in Settings while on beta).": "Moviendo esta copia a {branch} (elegida en Ajustes estando en beta).",
   "Switching to the main copy to follow {branch}: the launcher restarts, then updates it.": "Pasando a la copia main para seguir {branch}: el lanzador se reinicia y luego la actualiza.",
   "Follow {branch}": "Seguir {branch}",
-  "The beta copy keeps following beta. Pick {branch} in the branch menu (bottom left) to switch to it later.": "La copia beta sigue en beta. Elige {branch} en el menú de ramas (abajo a la izquierda) para pasar a ella más tarde."
+  "The beta copy keeps following beta. Pick {branch} in the branch menu (bottom left) to switch to it later.": "La copia beta sigue en beta. Elige {branch} en el menú de ramas (abajo a la izquierda) para pasar a ella más tarde.",
+  "and {n} more": "y {n} más",
+  "The game's files are incomplete, or from another packaging than the one Mandy is made for: {n} of the {total} files are missing or have another size:": "Los archivos del juego están incompletos, o son de otro empaquetado distinto del que Mandy espera: faltan {n} de los {total} archivos o tienen otro tamaño:",
+  "Without them the game stops while loading, at its own breakpoint +0x3e42541. Copy the whole game again from your own Xbox, then press PLAY.": "Sin ellos el juego se detiene durante la carga, en su propio punto de interrupción +0x3e42541. Vuelve a copiar el juego completo desde tu propia Xbox y pulsa JUGAR.",
+  "A full check of every file's SHA-256: {command}": "Comprobación completa del SHA-256 de cada archivo: {command}",
+  "Developers: {name}=1 in the advanced options starts without this check.": "Desarrolladores: {name}=1 en las opciones avanzadas inicia sin esta comprobación."
 }

@@ -124,6 +124,27 @@ The same steps are on the launcher's **Help** page, each with its button where t
 6. A crash or "device removed": close overlays and recorders, lower the settings, try again.
 7. Still broken? **Copy info for a bug report** and paste it in the help channel.
 
+## The game's files before PLAY
+
+Before PLAY starts the game, the launcher compares the game folder with the manifest of the copy in use
+(`game/xbox-1.0.2.1.json`, 108 files): each file must be there with the size the manifest gives. Only names and sizes
+are read (one `stat` per file, milliseconds), no file is opened or hashed. A folder that lacks a file or holds one of
+another size is not started: a dialog and the Output panel say how many files differ and name the first 10 ("and N
+more"), that the copy is incomplete or from another packaging, and that a complete copy from the player's own Xbox
+is needed. The play log (`play-launcher-*.log`) names every file, and so does **Copy my info**; **Copy info for a
+bug report** ends with the count and the first 10. A player's folder without the 46 `data/ttdb/*.ttpf` files
+started, then stopped at the title's own breakpoint (`0x80000003` at image + `0x3e42541`) as the intro loaded, with
+nothing to say why; the check names that before the start. Ported from Darner (their issue/PR #421,
+`DARNER_SKIP_FILE_CHECK`), the idea only.
+
+- The full check of every file's SHA-256 stays a separate step:
+  `python -I tools/manifest_verifier.py "<game folder>" --manifest game/xbox-1.0.2.1.json`.
+- `LEONIDA_SKIP_FILE_CHECK=1`, in Settings' advanced options (Advanced mode, passed through `-More`) or in the
+  launcher's own environment, starts without the check, for a developer with another packaging on purpose; the play
+  log says it was skipped.
+- A copy without the manifest, or one that cannot be read, starts as before, with a line in the play log; without a
+  game folder the existing "Choose the game folder" message comes first.
+
 ## Languages
 
 English, French, Spanish, Portuguese and German. The launcher follows Windows' display language
@@ -555,6 +576,8 @@ edges, the 16 GB RAM and laptop caps, AMD, Intel and GTX without DLSS, RTX 20 / 
 start applied once and never over saved settings), the output pump's batches (`take_output`: 10 001 lines are one insert a turn), the
 translations (every text of the window in every language), the language choice, the driver number, Copy my info, the
 mod list, what is new upstream (the pull requests' titles) and the Python offer of `Launcher.bat`.
+`python -I tests/test_launcher_file_check.py` covers the game file check on fake folders and a tiny fake manifest
+(all there, one missing, another size, the skip switch, no manifest, the play log and Copy info naming every file).
 
 ## Saves: what the bytes are, and what is not edited
 

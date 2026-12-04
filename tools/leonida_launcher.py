@@ -332,6 +332,143 @@ def game_exe_present(folder: str) -> bool:
     return bool(folder) and os.path.isfile(os.path.join(folder, EXPECTED_EXE))
 
 
+# ---------------------------------------------------------------- the game's files before PLAY (LAUNCHER-FILE-CHECK)
+# A game folder without some of the files the package holds (a player's lacked all 46 data/ttdb/*.ttpf) starts, then
+# stops at the title's own breakpoint (0x80000003 at image+0x3e42541) as the intro loads, with nothing to say why.
+# PLAY first compares the folder with the manifest's sizes (game/xbox-1.0.2.1.json, 108 files: one stat each, no
+# hashing) and refuses a copy that differs. Ported from Darner (their issue/PR #421, DARNER_SKIP_FILE_CHECK): the
+# idea, not its code. Names and sizes only: no game file is opened.
+GAME_MANIFEST = os.path.join("game", "xbox-1.0.2.1.json")
+FILE_CHECK_SKIP = "LEONIDA_SKIP_FILE_CHECK"
+FILE_CHECK_SHOWN = 10   # the dialog and the Output panel name this many files, then "and N more"
+
+
+def manifest_sizes(path: str) -> dict | None:
+    """The manifest's files (relative path with "/" -> size, None when it gives none), read as
+    manifest_verifier.load_manifest reads the same file (`{"files": {...}}` or flat), with the standard library alone
+    (the installed app's frozen Python). None when there is no manifest; ValueError when it cannot be read."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:   # strerror alone: the full text names the folder, which can carry the user's name
+        raise ValueError(f"{os.path.basename(path)} could not be read: {exc.strerror or type(exc).__name__}") from None
+    except ValueError as exc:
+        raise ValueError(f"{os.path.basename(path)} could not be read: {exc}") from None
+    if not isinstance(doc, dict):
+        raise ValueError(f"{os.path.basename(path)} is not a JSON object")
+    files = doc.get("files")
+    if not (isinstance(files, dict) and "sha256" not in files):
+        files = {k: v for k, v in doc.items()
+                 if k not in ("created", "title", "version", "note") or (isinstance(v, dict) and "sha256" in v)}
+    sizes: dict = {}
+    for name, entry in files.items():
+        size = entry.get("size") if isinstance(entry, dict) else None
+        ok = isinstance(size, int) and not isinstance(size, bool) and size >= 0
+        sizes[str(name).replace("\\", "/")] = size if ok else None
+    return sizes
+
+
+def game_file_problems(folder: str, sizes: dict) -> list:
+    """The manifest's files the game folder lacks or holds with another size, in the manifest's order:
+    (name, "missing") or (name, "<n> bytes, expected <m>"). One stat per file, nothing opened."""
+    problems = []
+    for name, size in sizes.items():
+        try:
+            st = os.stat(os.path.join(folder, *name.split("/")))
+        except OSError:
+            problems.append((name, "missing"))
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            problems.append((name, "missing"))
+        elif size is not None and st.st_size != size:
+            problems.append((name, f"{st.st_size} bytes, expected {size}"))
+    return problems
+
+
+def file_check_skipped(settings: dict, environ=None) -> bool:
+    """LEONIDA_SKIP_FILE_CHECK set to anything but "" or 0, in the advanced options or the launcher's own environment
+    (a developer with another packaging on purpose)."""
+    env = os.environ if environ is None else environ
+    value = extra_variables(settings).get(FILE_CHECK_SKIP) or env.get(FILE_CHECK_SKIP, "")
+    return str(value).strip() not in ("", "0")
+
+
+def check_game_files(settings: dict, repo: str | None = None, environ=None) -> dict:
+    """The game folder against the manifest of the copy in use: {"state": "ok" | "bad" | "skipped" | "no_manifest" |
+    "no_folder" | "unreadable", "total": the files listed, "problems": game_file_problems, "note": a line for the play
+    log and Copy info}. Only "bad" stops PLAY."""
+    folder = settings.get("game_dir", "")
+    result = {"state": "ok", "total": 0, "problems": [], "note": ""}
+    if file_check_skipped(settings, environ):
+        return dict(result, state="skipped", note=f"Game files: not checked ({FILE_CHECK_SKIP} is set)")
+    if not game_exe_present(folder):
+        return dict(result, state="no_folder", note="Game files: not checked (no game folder)")
+    try:
+        sizes = manifest_sizes(os.path.join(repo or REPO, GAME_MANIFEST))
+    except ValueError as exc:
+        return dict(result, state="unreadable", note=f"Game files: not checked ({exc})")
+    if sizes is None:
+        return dict(result, state="no_manifest", note="Game files: not checked (game/xbox-1.0.2.1.json is not in this copy)")
+    problems = game_file_problems(folder, sizes)
+    if not problems:
+        return dict(result, total=len(sizes), note=f"Game files: all {len(sizes)} there with the expected sizes")
+    return dict(result, state="bad", total=len(sizes), problems=problems,
+                note=f"Game files: {len(problems)} of {len(sizes)} missing or of another size")
+
+
+def file_check_list(problems: list, limit: int | None = FILE_CHECK_SHOWN, translate: bool = False) -> list:
+    """The files as lines ("  data/ttdb/x.ttpf (missing)"): the first `limit`, then "  and N more" (None: all), in
+    the window's language with `translate` (English otherwise: Copy info and the play log)."""
+    shown = problems if limit is None else problems[:limit]
+    lines = [f"  {name} ({why})" for name, why in shown]
+    rest = len(problems) - len(shown)
+    if rest:
+        lines.append("  " + (t("and {n} more", n=rest) if translate else f"and {rest} more"))
+    return lines
+
+
+def file_check_message(check: dict) -> str:
+    """What the dialog and the Output panel say when PLAY refuses the game folder (in the window's language)."""
+    problems = check["problems"]
+    return "\n".join([
+        t("The game's files are incomplete, or from another packaging than the one Mandy is made for: {n} of the "
+          "{total} files are missing or have another size:", n=len(problems), total=check["total"]),
+        *file_check_list(problems, translate=True),
+        "",
+        t("Without them the game stops while loading, at its own breakpoint +0x3e42541. Copy the whole game again "
+          "from your own Xbox, then press PLAY."),
+        t("A full check of every file's SHA-256: {command}",
+          command='python -I tools/manifest_verifier.py "<game folder>" --manifest game/xbox-1.0.2.1.json'),
+        t("Developers: {name}=1 in the advanced options starts without this check.", name=FILE_CHECK_SKIP),
+    ])
+
+
+FILE_CHECK_REASON = "the game's files are incomplete or from another packaging"
+
+
+def play_file_gate(settings: dict, log=None, repo: str | None = None, environ=None) -> str:
+    """PLAY's check (check_game_files): its line in the play log `log` (a LaunchLog) and, when the folder differs,
+    every file there too; returns the message to show ("" when the start goes on)."""
+    check = check_game_files(settings, repo, environ)
+    if log is not None and check["note"]:
+        log.note(check["note"])
+    if check["state"] != "bad":
+        return ""
+    if log is not None:
+        for line in file_check_list(check["problems"], None):
+            log.note(line)
+    return file_check_message(check)
+
+
+def file_check_info_lines(check: dict) -> list:
+    """Copy info's lines on the check (English): its note, then every file that differs."""
+    if not check.get("note"):
+        return []
+    return [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"], None)]
+
+
 def mods_dir_of(settings: dict) -> str:
     return settings.get("mods_dir") or os.path.join(REPO, "mods")
 
@@ -3884,11 +4021,13 @@ def channel_lines(channel: str, branch: str, built: str = "") -> list[str]:
 
 
 def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python: str, tk_version: str,
-              system: str, memory: tuple = (None, None), channel: list[str] | None = None) -> str:
+              system: str, memory: tuple = (None, None), channel: list[str] | None = None,
+              files: list[str] | None = None) -> str:
     """What "Copy my info" puts on the clipboard, to paste when asking for help: the Mandy commit, its branch and
     channel (`channel`: channel_lines), the cards and drivers, Windows, the RAM and commit limit (`memory`:
-    commit_limit_bytes, physical_memory_bytes), Python and the options PLAY passes. No folder names: they can carry
-    the user's name."""
+    commit_limit_bytes, physical_memory_bytes), Python and the options PLAY passes, then `files`
+    (file_check_info_lines: every game file missing or of another size, names relative to the game folder). No folder
+    names: they can carry the user's name."""
     lines = ["Mandy launcher info", f"Mandy: {version}", *(channel or [])]
     for name, driver in cards or [("unknown", "")]:
         shown = driver
@@ -3904,6 +4043,7 @@ def info_text(settings: dict, version: str, cards: list[tuple[str, str]], python
     if extra:
         lines.append("Variables: " + "; ".join(f"{k}={v}" for k, v in extra.items()))
     lines.append("Game folder found: " + ("yes" if game_exe_present(settings.get("game_dir", "")) else "no"))
+    lines.extend(files or [])
     return "\n".join(lines) + "\n"
 
 
@@ -3924,7 +4064,9 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     the next PLAY runs, the switches it passes, the LEONIDA_* values it sets) and that log's last error lines, scrubbed.
     No game data, no folder names. Reads a log and runs git: not on the window's thread. `card` (card_facts of the
     chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
-    (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read."""
+    (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read. With a game folder, the
+    game file check's line at the end, with the first files that differ (file_check_info_lines; all of them are in Copy
+    my info and the play log)."""
     info = _bug_report_module()
     menu = read_menu_settings(repo) if windows else {}
     values = launch_values(settings, menu, windows)
@@ -3935,13 +4077,18 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     head, tail = info.read_log_ends(path) if path else (None, None)
     if path and head == "" and tail == "":
         head = tail = None
-    return info.build_report(
+    text = info.build_report(
         leonida_version(repo, git),
         system or f"{platform.system()} {platform.release()} ({platform.version()})",
         values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
         nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
         beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None,
         launch=info.launch_result(info.newest_logs(folder)[1]))
+    if not game_exe_present(settings.get("game_dir", "")):
+        return text
+    check = check_game_files(settings, repo)
+    files = [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"])]
+    return text + "".join(line + "\n" for line in files if line)
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -7186,6 +7333,8 @@ def run_gui() -> int:
             if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
                 self.play_log_failed("no game folder holding " + EXPECTED_EXE + " was chosen")
                 return
+            if not self.game_files_ok():
+                return
             card = self.card_now()
             settings, extra = for_card(dict(self.settings), card), None
             if diagnostic:
@@ -7213,6 +7362,18 @@ def run_gui() -> int:
                 self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
                 return
             self.start_game(command, card, diagnostic, snapshot)
+
+        def game_files_ok(self):
+            """PLAY's check of the game folder against the manifest's sizes (check_game_files, LAUNCHER-FILE-CHECK):
+            its line goes into the play log; a folder that differs is refused with a dialog and the same text in the
+            Output panel, every file named in the play log. True when the start may go on."""
+            message = play_file_gate(self.settings, self.play_log)
+            if not message:
+                return True
+            self.play_log_failed(FILE_CHECK_REASON)
+            self.append(message + "\n")
+            messagebox.showerror(t("Play"), message)
+            return False
 
         def open_play_log(self, diagnostic):
             """The launcher's log of this PLAY (LaunchLog), opened before anything else is checked; a log a start
@@ -8052,7 +8213,8 @@ def run_gui() -> int:
                                      f"{platform.python_version()} ({platform.architecture()[0]})", tk_version,
                                      f"{platform.system()} {platform.release()} ({platform.version()})",
                                      (commit_limit_bytes(), physical_memory_bytes()),
-                                     channel_lines(CHANNEL, head_branch(), beta_built_line(REPO)))
+                                     channel_lines(CHANNEL, head_branch(), beta_built_line(REPO)),
+                                     file_check_info_lines(check_game_files(settings)))
                 except Exception as exc:
                     text = f"Mandy launcher info\n(could not be read: {exc})\n"
                 self.lines.put(("info", None, text))
