@@ -16,12 +16,16 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 # Keep the default D3D12Core.dll hash first for launchers that read it from this script.
+# The launcher's Direct3D 12 menu offers only the versions marked on their first line: "# tested in game: PASS",
+# "# experimental:" (listed after the tested ones) or "# preview:" (one at most, needs Windows Developer Mode).
 switch ($Version) {
     '1.614.1' {
+        # tested in game: PASS (the Windows 10 runtime since the start, d3d12/README.md; control of #3330's A/B)
         $core = '8A23D826B25B4329522FF451CB52B7F2B34D7F2913CFEB878371CE8BD765FE2D'
         $package = '9880AA91602DD51DD6CF7911A2BCA7A2323513B15338573CDE014B3356EEAFF2'
     }
     '1.621.0' {
+        # experimental: present_gap FAIL on RTX 3090 (#3330); no fps gain on RTX 4070 Laptop
         $core = '156098A8827828F378FC62D1A148B44CD062429E7DEC14F109540F7B5B2048DF'
         $package = '560FB6B1904812529FB505A71840674EC1F34BBE48FBA47729170370CDAF0141'
     }

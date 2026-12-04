@@ -172,6 +172,8 @@ DEFAULTS: dict = {
                              # while a runtime is built (without one, PLAY always says what is missing)
     "auto_offered": False,   # the Auto preset was applied once at the first start (auto_first_start); a file
                              # from before it counts as done (load_settings), so a player's own choices stay
+    "d3d12_runtime": "",     # the Direct3D 12 runtime per copy, as JSON (d3d12_saved): "windows" or an Agility
+                             # SDK version of d3d12/scripts/get-d3d12.ps1; the D3D12 folder on disk is the truth
     "whats_new": "",         # the What's new page per copy, as JSON (news_state): the commit last seen, the
                              # update shown, the rail's badge and the "Mandy updated" banner still to show
 }
@@ -3829,6 +3831,239 @@ def news_toast_text(days: list[dict]) -> str:
     return t("{first}, and {n} more.", first=first, n=len(entries) - 1) if len(entries) > 1 else first + "."
 
 
+# ---------------------------------------------------------------- the Direct3D 12 runtime (LAUNCHER-D3D12-RUNTIME)
+
+# leonida.exe asks Windows for the D3D12Core.dll in the D3D12 folder beside it, else for Windows' own
+# (d3d12/apps/leonida/src/agility.rs). Windows 11's own is enough; Windows 10's stops at shader model 6.5 and refuses
+# the translated pipelines (d3d12/README.md), so there an Agility SDK version is needed. The menu offers the versions
+# d3d12/scripts/get-d3d12.ps1 pins (its switch on $Version, each with the package's and the DLL's SHA-256) that carry a
+# marker on their block's first line: "# recommended" (the newest that passed in game, one at most, listed first),
+# "# tested in game: PASS" (passed an in-game run), "# experimental:" (listed after the tested ones, with a warning) or "# preview:" (one at most, last, only with Windows Developer Mode on). An
+# unmarked version stays usable from the command line and is not offered. The script downloads from nuget.org and
+# checks both hashes and Microsoft's signature; the launcher runs it as it is (Get-D3D12.cmd only adds a pause).
+D3D12_SCRIPT = ("d3d12", "scripts", "get-d3d12.ps1")
+D3D12_WINDOWS = "windows"        # the choice "Windows (built in)": no D3D12 folder beside leonida.exe
+D3D12_KEY = "d3d12_runtime"      # the settings key: JSON, the choice per copy ("main", "beta")
+D3D12_FALLBACK = "1.614.1"       # Windows 10's version when the script marks none as tested
+WINDOWS_11_BUILD = 22000
+_AGILITY_VERSION = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?"
+_MARKERS = (("recommended", re.compile(r"^#\s*recommended\b", re.I)),
+            ("tested", re.compile(r"^#\s*tested in game:\s*PASS\b", re.I)),
+            ("experimental", re.compile(r"^#\s*experimental:", re.I)),
+            ("preview", re.compile(r"^#\s*preview:", re.I)))
+# Windows Developer Mode, as d3d12 host.rs developer_mode() reads it (HKLM, DWORD AllowDevelopmentWithoutDevLicense = 1).
+DEVELOPER_MODE_KEYS = (r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
+                       r"SOFTWARE\Policies\Microsoft\Windows\Appx")
+
+
+def agility_entries(script: str) -> list[dict]:
+    """The Agility SDK versions get-d3d12.ps1 pins, as {"version", "kind"} ("tested", "experimental", "preview" or ""
+    for an unmarked one, from the first line of the version's block), the script's default
+    (`[string]$Version = '...'`) first, the others in the script's order."""
+    m = re.search(r"switch\s*\(\s*\$Version\s*\)\s*\{(.*?)\n\s*default\b", script or "", re.S | re.I)
+    entries = []
+    if m:
+        for case in re.finditer(r"^\s*'(" + _AGILITY_VERSION + r")'\s*\{[ \t]*\r?\n[ \t]*([^\r\n]*)", m.group(1),
+                                re.M):
+            first = case.group(2).strip()
+            kind = next((name for name, marker in _MARKERS if marker.match(first)), "")
+            entries.append({"version": case.group(1), "kind": kind})
+    default = re.search(r"\[string\]\s*\$Version\s*=\s*'(" + _AGILITY_VERSION + ")'", script or "", re.I)
+    if default:
+        entries.sort(key=lambda e: e["version"] != default.group(1))
+    return entries
+
+
+def agility_versions(script: str) -> list[str]:
+    """Every version the script pins, marked or not, its default first."""
+    return [e["version"] for e in agility_entries(script)]
+
+
+def d3d12_menu(entries: list[dict]) -> list[dict]:
+    """The versions the menu offers, in its order: the recommended one (the first marked so; another one marked so
+    counts as tested), the other tested ones (the script's default first), the experimental ones, then the first
+    preview; unmarked versions are left out."""
+    marked = [e for e in entries if e["kind"] == "recommended"]
+    recommended = marked[:1]
+    tested = [e if e["kind"] == "tested" else dict(e, kind="tested") for e in entries
+              if e["kind"] == "tested" or e in marked[1:]]
+    experimental = [e for e in entries if e["kind"] == "experimental"]
+    preview = [e for e in entries if e["kind"] == "preview"][:1]
+    return recommended + tested + experimental + preview
+
+
+def d3d12_default(build: int, entries: list[dict]) -> str:
+    """The choice with nothing chosen: Windows' own on Windows 11; on Windows 10 the first version that passed in game
+    in the script's order, its default first (never an experimental or preview one), D3D12_FALLBACK when the script
+    marks none."""
+    if build >= WINDOWS_11_BUILD:
+        return D3D12_WINDOWS
+    tested = [e["version"] for e in entries if e["kind"] in ("tested", "recommended")]
+    return tested[0] if tested else D3D12_FALLBACK
+
+
+def d3d12_choices(build: int, entries: list[dict], developer_mode: bool = False) -> list[dict]:
+    """The menu as {"value", "label", "kind", "enabled"}: "Windows (built in)" on Windows 11 only, then d3d12_menu's
+    versions. A preview needs Windows Developer Mode: without it, it is listed but cannot be picked."""
+    out = []
+    if build >= WINDOWS_11_BUILD:
+        out.append({"value": D3D12_WINDOWS, "label": t("Windows (built in)"), "kind": "", "enabled": True})
+    for entry in d3d12_menu(entries):
+        version, kind = entry["version"], entry["kind"]
+        label = t("Agility SDK {version}", version=version)
+        if kind == "recommended":
+            label += " " + t("(recommended)")
+        elif kind == "experimental":
+            label += " " + t("(experimental)")
+        elif kind == "preview":
+            label += " " + t("(preview, needs Developer Mode)")
+        out.append({"value": version, "label": label, "kind": kind,
+                    "enabled": kind != "preview" or developer_mode})
+    return out
+
+
+def d3d12_warning(kind: str) -> str:
+    """What the player reads when picking an experimental or preview version ("" for the others)."""
+    if kind == "experimental":
+        return t("Experimental: it stuttered on an RTX 3090. Go back if anything goes wrong.")
+    if kind == "preview":
+        return t("Preview: may break anything. Go back if needed.")
+    return ""
+
+
+def developer_mode(read=None) -> bool:
+    """Whether Windows Developer Mode is on (read only, never changed): AllowDevelopmentWithoutDevLicense = 1 under
+    either DEVELOPER_MODE_KEYS of HKLM. `read(key, name)` returns the value or raises OSError (winreg by default)."""
+    if read is None:
+        if not WINDOWS:
+            return False
+        import winreg
+
+        def read(key, name):
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as handle:
+                return winreg.QueryValueEx(handle, name)[0]
+    for key in DEVELOPER_MODE_KEYS:
+        try:
+            if read(key, "AllowDevelopmentWithoutDevLicense") == 1:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def d3d12_action(choice: str) -> tuple[str, str]:
+    """What a choice does to the copy's D3D12 folder: ("remove", "") for Windows' own, ("fetch", version)."""
+    return ("remove", "") if choice == D3D12_WINDOWS else ("fetch", choice)
+
+
+def d3d12_folder(repo: str) -> str:
+    """The D3D12 folder beside the copy's leonida.exe (target\\diag, the build play-nvidia.ps1 runs)."""
+    return os.path.join(repo, "d3d12", "target", "diag", "D3D12")
+
+
+def d3d12_command(repo: str, version: str) -> list[str]:
+    """get-d3d12.ps1 for `version` into the copy's D3D12 folder (its own default folder)."""
+    return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", os.path.join(repo, *D3D12_SCRIPT),
+            "-Version", version]
+
+
+def dll_file_version(data: bytes) -> str:
+    """A DLL's file version from its VS_FIXEDFILEINFO ("1.614.1", "10.0.26100.1"), "" without one. Agility SDK files
+    are 1.<sdk>.<patch>.0: the trailing .0 is dropped for them."""
+    at = data.find(b"\xbd\x04\xef\xfe")
+    if at < 0 or len(data) < at + 16:
+        return ""
+    most, least = int.from_bytes(data[at + 8:at + 12], "little"), int.from_bytes(data[at + 12:at + 16], "little")
+    parts = [most >> 16, most & 0xFFFF, least >> 16, least & 0xFFFF]
+    if parts[0] == 1 and parts[3] == 0:
+        parts = parts[:3]
+    return ".".join(str(p) for p in parts)
+
+
+def file_version(path: str) -> str:
+    try:
+        with open(path, "rb") as f:
+            return dll_file_version(f.read())
+    except OSError:
+        return ""
+
+
+def d3d12_from_log(text: str) -> str:
+    """The Agility SDK version leonida.exe said it asked Windows for ("1.621"), "" when the log does not say: it
+    writes the line only for a D3D12 folder whose version is not the one it was tested with (agility.rs)."""
+    m = re.search(r"is the D3D12 Agility SDK 1\.(\d+): asking Windows", text or "")
+    return f"1.{m.group(1)}" if m else ""
+
+
+def d3d12_on_disk(folder_version: str, versions: list[str]) -> str:
+    """The choice the copy's folder holds: its version's (the closest pinned one, by 1.<sdk>), or Windows' own."""
+    if not folder_version:
+        return D3D12_WINDOWS
+    for version in versions:
+        if folder_version == version or folder_version.split(".")[:2] == version.split(".")[:2]:
+            return version
+    return folder_version
+
+
+def d3d12_status(folder_version: str, log_version: str, windows_version: str, build: int) -> str:
+    """The line beside the menu: the last start's runtime when its log names one, else what is in the D3D12 folder
+    (or Windows' own runtime where there is none)."""
+    if log_version:
+        head = t("Last start: Agility {version}", version=log_version)
+    elif folder_version:
+        head = t("D3D12 folder: Agility {version} (the runtime logs this only for test versions)",
+                 version=folder_version)
+    elif build and build < WINDOWS_11_BUILD:
+        return t("No D3D12 folder: Windows 10 needs an Agility SDK version, choose one.")
+    else:
+        head = t("No D3D12 folder: Windows' own runtime")
+        if windows_version:
+            head += " " + t("(built in {version})", version=windows_version)
+    return head
+
+
+def d3d12_saved(settings: dict, channel: str) -> str:
+    try:
+        data = json.loads(settings.get(D3D12_KEY) or "{}")
+    except (TypeError, ValueError):
+        return ""
+    value = data.get(channel, "") if isinstance(data, dict) else ""
+    return value if isinstance(value, str) else ""
+
+
+def d3d12_store(settings: dict, channel: str, choice: str) -> str:
+    try:
+        data = json.loads(settings.get(D3D12_KEY) or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data[channel] = choice
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def windows_build_number() -> int:
+    if not WINDOWS:
+        return 0
+    try:
+        return int(sys.getwindowsversion().build)
+    except (AttributeError, ValueError):
+        return 0
+
+
+def newest_play_log(folder: str) -> str:
+    """The start of the newest play-*.log (leonida.exe writes the runtime line first thing), "" without one."""
+    try:
+        logs = [os.path.join(folder, n) for n in os.listdir(folder) if n.startswith("play-") and n.endswith(".log")]
+        newest = max(logs, key=os.path.getmtime) if logs else ""
+        if not newest:
+            return ""
+        with open(newest, "rb") as f:
+            return f.read(256 * 1024).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 # ---------------------------------------------------------------- mods
 
 def _mods_module():
@@ -6632,6 +6867,8 @@ def run_gui() -> int:
             restart_ask = self.after_update(code) == "ask" if self.kind == "update" else False
             if self.kind == "beta_clone":
                 self.finish_beta_clone(code)
+            if self.kind == "d3d12":
+                self.finish_d3d12(code)
             if self.kind == "deps":
                 # A new git or cargo is found without starting again: PATH as Windows now has it, then the probes.
                 deps.refresh_path()
@@ -6717,6 +6954,133 @@ def run_gui() -> int:
                 self.restart_launcher()
             else:
                 self.append(t("The launcher's files are new: close it and start it again to use them.") + "\n")
+
+        # ---- the Direct3D 12 runtime (Settings): applied at once, for this copy only
+        def d3d12_facts(self):
+            """What the row shows: the pinned versions, the menu, the choice on disk and the status line."""
+            try:
+                with open(os.path.join(REPO, *D3D12_SCRIPT), encoding="utf-8", errors="replace") as f:
+                    entries = agility_entries(f.read())
+            except OSError:
+                entries = []
+            versions = [e["version"] for e in entries]
+            build = windows_build_number()
+            folder_version = file_version(os.path.join(d3d12_folder(REPO), "D3D12Core.dll"))
+            system = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "D3D12Core.dll")
+            status = d3d12_status(folder_version, d3d12_from_log(newest_play_log(logs_dir())),
+                                  file_version(system) if not folder_version else "", build)
+            on_disk = d3d12_on_disk(folder_version, versions) if folder_version else (
+                D3D12_WINDOWS if build >= WINDOWS_11_BUILD else d3d12_saved(self.settings, CHANNEL) or
+                d3d12_default(build, entries))
+            return {"versions": versions, "build": build,
+                    "choices": d3d12_choices(build, entries, developer_mode()), "current": on_disk, "status": status}
+
+        def d3d12_label(self, value):
+            return next((c["label"] for c in self.d3d12_choices if c["value"] == value), value)
+
+        def build_d3d12_row(self, card):
+            px = self.px
+            facts = self.d3d12_facts()
+            if not WINDOWS or not facts["choices"]:
+                return
+            self.d3d12_choices = facts["choices"]
+            self.d3d12_var = tk.StringVar(value=self.d3d12_label(facts["current"]))
+            self.d3d12_current = facts["current"]
+
+            def make(parent):
+                box = ttk.Combobox(parent, textvariable=self.d3d12_var, state="readonly", width=30,
+                                   values=[c["label"] for c in facts["choices"]])
+                box.bind("<<ComboboxSelected>>", lambda _e: self.pick_d3d12())
+                return box
+            self.d3d12_box = self.option(card, t("Direct3D 12 runtime"), t("For this copy (main or beta)"), make,
+                                         tip=t("Which Direct3D 12 runtime leonida.exe uses: Windows' own, or "
+                                               "Microsoft's Agility SDK downloaded beside it from nuget.org (checked "
+                                               "against its SHA-256 and Microsoft's signature)."))
+            self.d3d12_status = tk.StringVar(value=facts["status"])
+            tk.Label(card, textvariable=self.d3d12_status, bg=PANEL, fg=MUTED, anchor="w", justify="left",
+                     font=("Segoe UI", 8), wraplength=px(700), padx=0).grid(row=card.next_row, column=0,
+                                                                          columnspan=2, sticky="w", padx=px(16))
+            card.next_row += 1
+            self.d3d12_hint = tk.StringVar(value=t("Agility SDK versions appear here once they pass an in-game run; "
+                                                   "go back to Windows if anything goes wrong."))
+            tk.Label(card, textvariable=self.d3d12_hint, bg=PANEL, fg=FAINT, anchor="w", justify="left",
+                     font=("Segoe UI", 8), wraplength=px(700), padx=0).grid(row=card.next_row, column=0,
+                                                                          columnspan=2, sticky="w", padx=px(16),
+                                                                          pady=(0, px(6)))
+            card.next_row += 1
+
+        def refresh_d3d12(self):
+            if getattr(self, "d3d12_var", None) is None:
+                return
+            facts = self.d3d12_facts()
+            self.d3d12_choices = facts["choices"]
+            self.d3d12_current = facts["current"]
+            self.d3d12_var.set(self.d3d12_label(facts["current"]))
+            self.d3d12_status.set(facts["status"])
+
+        def pick_d3d12(self):
+            """A choice in the menu: Windows' own removes the copy's D3D12 folder; a version runs get-d3d12.ps1 (output
+            in the Play page's box). A failed download keeps the previous runtime (the script replaces the file only
+            once both hashes and the signature are checked). A preview needs Windows Developer Mode, which the
+            launcher only reads; an experimental or preview version is picked after its warning."""
+            picked = next((c for c in self.d3d12_choices if c["label"] == self.d3d12_var.get()), None)
+            if picked is None:
+                return
+            choice = picked["value"]
+            previous = self.d3d12_current
+            folder = d3d12_folder(REPO)
+            action, version = d3d12_action(choice)
+            if not picked["enabled"]:
+                messagebox.showinfo(t("Direct3D 12 runtime"), t("This preview needs Windows Developer Mode (Settings "
+                                                                "\u2192 System \u2192 For developers)."))
+                self.refresh_d3d12()
+                return
+            warning = d3d12_warning(picked["kind"])
+            if warning and choice != previous and not messagebox.askokcancel(t("Direct3D 12 runtime"), warning):
+                self.refresh_d3d12()
+                return
+            self.d3d12_hint.set(warning or t("Agility SDK versions appear here once they pass an in-game run; go "
+                                             "back to Windows if anything goes wrong."))
+            if self.process is not None:
+                messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
+                self.refresh_d3d12()
+                return
+            if action == "remove":
+                try:
+                    if os.path.isdir(folder) and os.path.basename(folder) == "D3D12":
+                        shutil.rmtree(folder)
+                except OSError as exc:
+                    messagebox.showerror("Mandy", t("Could not remove {path}: {error}", path=folder, error=exc))
+                    self.refresh_d3d12()
+                    return
+                self.save_d3d12(choice)
+                self.refresh_d3d12()
+                return
+            if choice == previous and os.path.isfile(os.path.join(folder, "D3D12Core.dll")):
+                return
+            self.d3d12_previous, self.d3d12_wanted = previous, choice
+            self.show("Play")
+            self.run(d3d12_command(REPO, version), "d3d12", t("the Direct3D 12 runtime download"), "Updating")
+            if self.process is None:   # it could not start
+                self.refresh_d3d12()
+
+        def save_d3d12(self, choice):
+            saved = load_settings()
+            saved[D3D12_KEY] = self.settings[D3D12_KEY] = d3d12_store(saved, CHANNEL, choice)
+            try:
+                save_settings(saved)
+            except OSError as exc:
+                self.append(t("Could not save: {error}", error=exc) + "\n")
+
+        def finish_d3d12(self, code):
+            wanted = getattr(self, "d3d12_wanted", "")
+            if code == 0:
+                self.save_d3d12(wanted)
+            else:
+                previous = self.d3d12_label(getattr(self, "d3d12_previous", ""))
+                self.append(t("The Direct3D 12 runtime could not be downloaded (see above): you keep {previous}.",
+                              previous=previous or t("the previous one")) + "\n")
+            self.refresh_d3d12()
 
         # ---- What's new (CHANGELOG.md): the page, the rail's badge and the banner after Update Mandy
         def news_compute(self, before_head=""):
@@ -7525,6 +7889,7 @@ def run_gui() -> int:
             # The card chosen there is the one DLSS, Smooth Motion and the card notes are judged by; frame generation
             # with ray tracing is not: the script's 20 GB rule reads the largest card of the registry (card_facts).
             self.vars["adapter"].trace_add("write", lambda *_: self.apply_rules())
+            self.build_d3d12_row(diag)   # the Direct3D 12 runtime of this copy (LAUNCHER-D3D12-RUNTIME)
             self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
             self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Names what the GPU was doing when it stopped"),
                         t("When the graphics card stops the game, the log says what it was doing."))

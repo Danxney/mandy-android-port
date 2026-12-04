@@ -166,6 +166,16 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   line is scrubbed: home folders become `%USERPROFILE%`, hex runs of 8 digits or more, `0x` values, hex-like names
   after a shader stage word and the values of `program=`, `shader=`, `pipeline=`, `pso=` and `hash=` are removed,
   and lines are cut at 200 characters. It holds no game data and no paths; read it before pasting anyway.
+- **Direct3D 12 runtime** (Settings, under Graphics card; applied at once, for the copy in use): **Windows (built
+  in)** on Windows 11 (no `D3D12\` folder beside `leonida.exe`, so it asks Windows for its own runtime), or an Agility
+  SDK version, which runs `d3d12\scripts\get-d3d12.ps1 -Version <v>` (nuget.org, package and DLL SHA-256 and
+  Microsoft's signature checked; a failed download keeps the previous runtime). Windows 10 has no Windows choice and
+  defaults to 1.614.1. The menu lists only the versions of the script's `switch ($Version)` marked on their block's
+  first line: `# recommended` (one at most, first), `# tested in game: PASS`, `# experimental:` (after the tested
+  ones, with a warning) and `# preview:` (one at most, last, only with Windows Developer Mode on, read from HKLM and
+  never changed). Adding a version to the menu takes its verified hashes in the script, one PASS run in game and the
+  marker line. Beside it: the Agility version the newest `play-*.log` names (`leonida.exe` logs it only for a
+  version other than 1.614), else the `D3D12Core.dll` version in the folder, or Windows' own.
 - **What's new** (in the rail before Help): the lines of `CHANGELOG.md` the last **Update Mandy** brought, by day
   (headings as written) and category, with a filter row (All and the categories present), **Known issues** in the
   warning colour and **Earlier changes** for the whole file. New lines are found by reading the file at the commit
