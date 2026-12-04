@@ -163,20 +163,23 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
     app's repository) the launcher applies it once, saves it with `auto_offered`, and the Play card says what it
     picked in one line, with **Change** to open Settings. A settings file from before the preset counts as the
     player's own and is never replaced. Tiers after Darner (TrustNo1/Darner, GPL-3.0-or-later) `rig.rs`, commits
-    `fa6e1e1`..`cb4bc0d`, adjusted to Mandy's own measurements:
+    `fa6e1e1`..`cb4bc0d`, mixed with Mandy's own measurements. The render sizes are the DLSS modes' on the Series S
+    output of 1080 lines (`-SeriesS -Dlss <mode>`: Ultra performance 640x360, Performance 960x540, Quality 1280x720),
+    so no new switch is needed:
 
     | Card memory | Pick | Basis |
     |---|---|---|
-    | under 5.5 GB | Series S, DLSS Ultra performance (no DLSS: 540 lines), no frame generation | Darner's player reports; not measured by Mandy |
-    | 5.5 to 9 GB | Series S, DLSS as the profile has it, frame generation Auto | measured by Mandy: RTX 4070 Laptop 8 GB, 15-18 fps, 2x shows about 30 (one PC) |
-    | 9 to 14 GB | the same | Mandy runs Series S on an RTX 3080 10 GB and an RTX 5070 12 GB (`d3d12/docs/findings.md`); Series X crashed at boot on a 12 GB card in Darner's player reports |
-    | 14 to 20 GB | Series X, its defaults, frame generation Auto | measured by Mandy: RTX 4060 Ti 16 GB (README), RX 6800 16 GB |
-    | 20 GB and more | Series X, with DLSS: DLSS Quality | measured by Mandy: RTX 3090 24 GB, Series X DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines |
+    | under 5.5 GB | Series S 640x360, DLSS Ultra performance (no DLSS: 540 lines), no frame generation | Darner (player reports); not measured by Mandy |
+    | 5.5 to 9 GB | Series S 960x540, DLSS Performance, frame generation Auto (2x on RTX 40/50) | render: Darner (RTX 2070 SUPER 8 GB, more room on 8 GB); frame generation: Mandy (RTX 4070 Laptop 8 GB, 15-18 fps, 2x shows about 30, one PC) |
+    | 9 to 14 GB | Series S 1280x720, DLSS Quality, frame generation Auto | both: Mandy runs Series S on an RTX 3080 10 GB and an RTX 5070 12 GB (`d3d12/docs/findings.md`); Series X crashed at boot on 12 GB in Darner's player reports |
+    | 14 to 20 GB | Series X 1440p (its defaults: 2560x1440 output, the game's own upscaler at 1080 to 1440 lines), frame generation Auto | both: Mandy measured an RTX 4060 Ti 16 GB (README) and an RX 6800 16 GB; Darner's native 1440 measured slower here when held (README) |
+    | 20 GB and more | Series X, DLSS Quality, frame generation Auto | Mandy: RTX 3090 24 GB, Series X DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines |
 
-    16 GB of RAM or less, or a laptop card, keeps Series S (Darner's player reports; the Series X profile alone
-    commits about 59 GB). Cards without DLSS (AMD, Intel, a GTX) get DLSS off and no frame generation; RTX 20 and 30
-    keep their tier (Darner caps them, Mandy's RTX 3090 run does not need it) without DLSS frame generation, which
-    they lack. Unknown memory counts as 5.5 to 9 GB.
+    16 GB of RAM or less gives tier 1, Series S 960x540 DLSS Performance (Darner's cap; the Series X profile alone
+    commits about 59 GB here). A laptop card stays on Series S, at most tier 2 (Darner caps laptops; not measured by
+    Mandy). Cards without DLSS (AMD, Intel, a GTX) get DLSS off and no frame generation, with their tier's profile.
+    RTX 20 and 30 keep their tier (Darner caps them, Mandy's RTX 3090 run does not need it) without DLSS frame
+    generation, which they lack. Unknown memory counts as 5.5 to 9 GB.
   - *Picture*: the profile (Series S is `-SeriesS`; Series X is the script's default), DLSS (off is `-NoDlss`), the
     DLSS mode (`-Dlss quality|balanced|performance|ultra`, Auto = none; on Series X DLSS makes the picture only with
     one), the resolution (`-Resolution`, Default = none, left out with a DLSS mode), the window shape (`-Aspect`:

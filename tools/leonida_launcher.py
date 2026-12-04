@@ -2657,27 +2657,36 @@ def gb(n: int | None, digits: int = 0) -> str:
 # own memory (qwMemorySize, as play-nvidia.ps1), and the same cut-offs fall between the sizes cards are sold in, so a
 # 6 or 8 GB card is tier 1 either way, a 10 or 12 GB one tier 2, a 16 GB one tier 3, a 24 GB one tier 4.
 #
-# - tier 0, under 5.5 GB: Series S, DLSS Ultra performance (no DLSS: 540 lines), no frame generation. Basis: Darner's
-#   player reports (4-6 GB laptops); NOT measured by Mandy.
-# - tier 1, 5.5 to 9 GB: Series S, DLSS as the profile has it (720 lines to 1080), frame generation Auto (2x on RTX
-#   40/50). Basis: measured by Mandy on an RTX 4070 Laptop 8 GB, 15-18 fps, 2x shows about 30 (2026-11-28, one PC);
-#   Darner leaves frame generation off here.
-# - tier 2, 9 to 14 GB: as tier 1. Basis: Mandy runs Series S on an RTX 3080 10 GB and an RTX 5070 12 GB
-#   (d3d12/docs/findings.md); Series X crashed at boot on a 12 GB card (Darner's player reports).
-# - tier 3, 14 to 20 GB: Series X with its defaults (the game's own upscaler, 1080 to 1440 lines), frame generation
-#   Auto. Basis: measured by Mandy on an RTX 4060 Ti 16 GB, 16-18 fps (README), and an RX 6800 16 GB, 14-16 fps.
-# - tier 4, 20 GB and more: Series X; with DLSS, DLSS Quality. Basis: measured by Mandy on an RTX 3090 24 GB, Series X
-#   DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines (issue #3312, comment 8164); an RX 7900 XTX 24 GB
-#   plays Series X (d3d12/docs/findings.md).
+# A mix of Darner's tiers and Mandy's measurements, as OreoFR chose (review of #3405). The render sizes are the DLSS
+# modes' on the Series S output of 1080 lines (play-nvidia.ps1 $dlssScale): Ultra performance 1/3 = 640x360,
+# Performance 1/2 = 960x540, Quality on Series S its own 2/3 = 1280x720; no new switch is needed for them.
+# - tier 0, under 5.5 GB: Series S, DLSS Ultra performance (640x360; no DLSS: 540 lines), no frame generation.
+#   Basis: Darner (player reports, 4-6 GB laptops); NOT measured by Mandy.
+# - tier 1, 5.5 to 9 GB: Series S, DLSS Performance (960x540), frame generation Auto (2x on RTX 40/50). Basis: the
+#   render is Darner's (measured there on an RTX 2070 SUPER 8 GB; more room on 8 GB), frame generation Mandy's (RTX
+#   4070 Laptop 8 GB, 15-18 fps, 2x shows about 30, 2026-11-28, one PC; Darner leaves it off here).
+# - tier 2, 9 to 14 GB: Series S, DLSS Quality (1280x720), frame generation Auto. Basis: both; Mandy runs Series S on
+#   an RTX 3080 10 GB and an RTX 5070 12 GB (d3d12/docs/findings.md), Series X crashed at boot on a 12 GB card
+#   (Darner's player reports).
+# - tier 3, 14 to 20 GB: Series X 1440p: its defaults (2560x1440 output, the game's own upscaler at 1080 to 1440
+#   lines), frame generation Auto. Basis: both; Mandy measured an RTX 4060 Ti 16 GB, 16-18 fps (README), and an RX
+#   6800 16 GB, 14-16 fps. Darner renders 1440 natively with DLSS Quality; held 1440 lines measured slower here
+#   (66-68 ms against 57-60, README), so the defaults stay.
+# - tier 4, 20 GB and more: Series X, DLSS Quality, frame generation Auto. Basis: Mandy, an RTX 3090 24 GB, Series X
+#   DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines (issue #3312, comment 8164).
 #
-# Caps: 16 GB of RAM or less -> at most tier 1 (Darner's player reports: those PCs crashed in the city; here the
-# Series X profile alone commits about 59 GB, memory_note); a laptop card -> at most tier 1 (Darner's player reports;
-# not measured by Mandy). Darner also caps RTX 20/30 at tier 2; Mandy's RTX 3090 run above plays Series X, so here
-# RTX 20/30 only lose DLSS frame generation, which they do not have. Cards without DLSS (AMD, Intel, a GTX): DLSS off
-# and no frame generation (FSR 3 stays a choice in Settings; not measured as a default). Unknown memory: tier 1.
+# Caps: 16 GB of RAM or less -> tier 1, Series S 960x540 DLSS Performance (Darner's cap, player reports; here the
+# Series X profile alone commits about 59 GB, memory_note); a laptop card -> Series S, at most tier 2 (Darner caps
+# laptops; not measured by Mandy). Darner also caps RTX 20/30 at tier 2; Mandy's RTX 3090 run plays Series X, so
+# RTX 20/30 keep their tier and only lose DLSS frame generation, which they do not have. Cards without DLSS (AMD,
+# Intel, a GTX): DLSS off and no frame generation (FSR 3 stays a choice in Settings; not measured as a default), the
+# profile of their tier at its own resolution (540 lines at tier 0). Unknown memory: tier 1.
 AUTO_TIER_LIMITS = (int(5.5 * GIB), 9 * GIB, 14 * GIB, 20 * GIB)   # the first memory of tiers 1, 2, 3 and 4
 AUTO_RAM_CAP = 16 * GIB + GIB // 2   # "16 GB" PCs show a little under 16 GiB
 AUTO_KEYS = ("series_s", "series_x", "dlss", "dlss_mode", "resolution", "frame_gen", "no_frame_gen", "fsr_frame_gen")
+AUTO_DLSS_MODES = ("ultra", "performance", "quality", "", "quality")   # by tier, with DLSS
+# The render each DLSS mode gives on the Series S profile (1080 output lines), for the summary line.
+SERIES_S_RENDER = {"ultra": "640x360", "performance": "960x540", "quality": "1280x720"}
 RTX_SERIES = re.compile(r"RTX\s*(\d\d)\d\d", re.I)   # RTX 2070 -> 20, RTX 4090 -> 40, RTX 5070 Ti -> 50
 
 
@@ -2711,8 +2720,8 @@ def auto_pick(vram: int, ram: int | None, name: str) -> dict:
     tier, cap = memory_tier, ""
     if ram and ram <= AUTO_RAM_CAP and tier > 1:
         tier, cap = 1, "ram"
-    if "laptop" in name.lower() and tier > 1:
-        tier, cap = 1, cap or "laptop"
+    if "laptop" in name.lower() and tier > 2:
+        tier, cap = 2, "laptop"
     vendor = card_vendor(name)
     rtx = vendor == "nvidia" and "rtx" in name.lower()
     dlss = rtx or not name.strip()   # nothing read: the script's own defaults, as card_facts assumes NVIDIA
@@ -2723,7 +2732,7 @@ def auto_pick(vram: int, ram: int | None, name: str) -> dict:
     frame_gen = dlss and tier > 0 and (series is None or series >= 40)
     return {"tier": tier, "memory_tier": memory_tier, "cap": cap, "vram": vram, "ram": ram or 0, "name": name,
             "series_s": tier <= 2, "dlss": dlss,
-            "dlss_mode": "ultra" if dlss and tier == 0 else ("quality" if dlss and tier == 4 else ""),
+            "dlss_mode": AUTO_DLSS_MODES[tier] if dlss else "",
             "resolution": "540" if tier == 0 and not dlss else "",
             "frame_gen": 0, "no_frame_gen": not frame_gen, "fsr_frame_gen": False}
 
@@ -2740,13 +2749,20 @@ def apply_auto(settings: dict, pick: dict, windows: bool = WINDOWS) -> dict:
 
 
 def auto_summary(pick: dict) -> str:
-    """What the Auto preset picks, in one line: "Series S, DLSS, frame generation Auto (8 GB card, 32 GB of RAM)"."""
-    parts = ["Series S" if pick["series_s"] else "Series X"]
+    """What the Auto preset picks, in one line: "Series S 960x540, DLSS Performance, frame generation Auto (8 GB card,
+    32 GB of RAM)"."""
+    if pick["series_s"]:
+        render = SERIES_S_RENDER.get(pick["dlss_mode"], "") if pick["dlss"] else ""
+        parts = ["Series S " + render if render else "Series S"]
+    else:
+        parts = ["Series X 1440p" if not pick["dlss_mode"] else "Series X"]
     modes = {"quality": t("Quality"), "balanced": t("Balanced"), "performance": t("Performance"),
              "ultra": t("Ultra performance")}
-    if pick["dlss"]:
-        parts.append(t("DLSS {mode}", mode=modes[pick["dlss_mode"]]) if pick["dlss_mode"] else "DLSS")
-    else:
+    if pick["dlss"] and pick["dlss_mode"]:
+        parts.append(t("DLSS {mode}", mode=modes[pick["dlss_mode"]]))
+    elif pick["dlss"] and pick["series_s"]:
+        parts.append("DLSS")
+    elif not pick["dlss"]:
         parts.append(t("no DLSS"))
     if pick["resolution"]:
         parts.append(t("{lines} lines", lines=pick["resolution"]))

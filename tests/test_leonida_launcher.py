@@ -3641,10 +3641,15 @@ class AutoPresetTests(unittest.TestCase):
     def test_picks_by_tier_on_an_rtx_40(self):
         p = self.pick(4, name="NVIDIA GeForce RTX 4050 Laptop GPU")
         self.assertEqual((p["series_s"], p["dlss"], p["dlss_mode"], p["no_frame_gen"]), (True, True, "ultra", True))
-        for vram in (8, 12):
+        for vram, mode in ((5.5, "performance"), (8, "performance"), (9, "quality"), (12, "quality")):
             p = self.pick(vram)
             self.assertEqual((p["series_s"], p["dlss"], p["dlss_mode"], p["resolution"], p["no_frame_gen"]),
-                             (True, True, "", "", False), vram)
+                             (True, True, mode, "", False), vram)
+        # Series S 960x540 DLSS Performance and 1280x720 DLSS Quality are -SeriesS -Dlss <mode>, nothing new.
+        self.assertEqual(launcher.switch_args(launcher.apply_auto(settings(), self.pick(8), windows=True))[:3],
+                         ["-SeriesS", "-Dlss", "performance"])
+        self.assertEqual(launcher.switch_args(launcher.apply_auto(settings(), self.pick(12), windows=True))[:3],
+                         ["-SeriesS", "-Dlss", "quality"])
         p = self.pick(16, name="NVIDIA GeForce RTX 4060 Ti")
         self.assertEqual((p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (False, "", False))
         p = self.pick(24, name="NVIDIA GeForce RTX 4090")
@@ -3654,7 +3659,8 @@ class AutoPresetTests(unittest.TestCase):
     def test_16_gb_of_ram_caps_at_series_s(self):
         for ram in (8, 15.8, 16, 16.4):
             p = self.pick(24, ram_gb=ram, name="NVIDIA GeForce RTX 4090")
-            self.assertEqual((p["tier"], p["memory_tier"], p["cap"], p["series_s"]), (1, 4, "ram", True), ram)
+            self.assertEqual((p["tier"], p["memory_tier"], p["cap"], p["series_s"], p["dlss_mode"]),
+                             (1, 4, "ram", True, "performance"), ram)
         p = self.pick(24, ram_gb=31.8, name="NVIDIA GeForce RTX 4090")
         self.assertEqual((p["tier"], p["cap"], p["series_s"]), (4, "", False))
         # RAM unknown: no cap; the cap never raises a tier.
@@ -3663,7 +3669,11 @@ class AutoPresetTests(unittest.TestCase):
 
     def test_laptop_cards_stay_on_series_s(self):
         p = self.pick(16, ram_gb=64, name="NVIDIA GeForce RTX 4090 Laptop GPU")
-        self.assertEqual((p["tier"], p["cap"], p["series_s"]), (1, "laptop", True))
+        self.assertEqual((p["tier"], p["cap"], p["series_s"], p["dlss_mode"]), (2, "laptop", True, "quality"))
+        p = self.pick(8, ram_gb=64, name="NVIDIA GeForce RTX 4070 Laptop GPU")   # under the cap: its own tier
+        self.assertEqual((p["tier"], p["cap"], p["dlss_mode"]), (1, "", "performance"))
+        p = self.pick(16, ram_gb=16, name="NVIDIA GeForce RTX 4090 Laptop GPU")   # the RAM cap goes lower
+        self.assertEqual((p["tier"], p["cap"]), (1, "ram"))
 
     def test_amd_and_intel_get_no_dlss_and_no_frame_generation(self):
         for name in ("AMD Radeon RX 6800", "Intel(R) Arc(TM) A770 Graphics", "NVIDIA GeForce GTX 1660 SUPER"):
@@ -3680,7 +3690,9 @@ class AutoPresetTests(unittest.TestCase):
         p = self.pick(24, ram_gb=64, name="NVIDIA GeForce RTX 3090")
         self.assertEqual((p["tier"], p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (4, False, "quality", True))
         p = self.pick(8, name="NVIDIA GeForce RTX 2070 SUPER")
-        self.assertEqual((p["tier"], p["dlss"], p["no_frame_gen"]), (1, True, True))
+        self.assertEqual((p["tier"], p["dlss"], p["dlss_mode"], p["no_frame_gen"]), (1, True, "performance", True))
+        p = self.pick(16, name="NVIDIA GeForce RTX 3080 Ti")
+        self.assertEqual((p["tier"], p["series_s"], p["no_frame_gen"]), (3, False, True))
         # An RTX the name does not date: frame generation left to the script.
         self.assertFalse(self.pick(16, name="NVIDIA RTX A4000")["no_frame_gen"])
         self.assertFalse(self.pick(8, name="NVIDIA GeForce RTX 5070")["no_frame_gen"])
@@ -3702,7 +3714,12 @@ class AutoPresetTests(unittest.TestCase):
 
     def test_summary_and_apply(self):
         p = self.pick(8, ram_gb=32)
-        self.assertEqual(launcher.auto_summary(p), "Series S, DLSS, frame generation Auto (8 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(p),
+                         "Series S 960x540, DLSS Performance, frame generation Auto (8 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(12, ram_gb=32)),
+                         "Series S 1280x720, DLSS Quality, frame generation Auto (12 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(16, ram_gb=32)),
+                         "Series X 1440p, frame generation Auto (16 GB card, 32 GB of RAM)")
         self.assertEqual(launcher.auto_summary(self.pick(24, ram_gb=64, name="NVIDIA GeForce RTX 3090")),
                          "Series X, DLSS Quality, no frame generation (24 GB card, 64 GB of RAM)")
         self.assertEqual(launcher.auto_summary(self.pick(4, ram_gb=16, name="AMD Radeon RX 6500 XT")),
