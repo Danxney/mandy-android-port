@@ -1432,6 +1432,25 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+fn apply_background_processing(
+    setting: Option<&std::ffi::OsStr>,
+    disable: impl FnOnce() -> windows::core::Result<()>,
+) {
+    if setting.is_some_and(|v| v == "0") {
+        match disable() {
+            Ok(()) => tracing::info!(
+                ok = true,
+                "the host's background shader work is switched off (LEONIDA_D3D12_BACKGROUND=0)"
+            ),
+            Err(error) => tracing::warn!(
+                ok = false,
+                hresult = %error.code(),
+                "the host's background shader work could not be disabled (LEONIDA_D3D12_BACKGROUND=0)"
+            ),
+        }
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1512,17 +1531,14 @@ fn create() -> windows::core::Result<Host> {
         // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
         // whether the card is slower with the shaders it then keeps is not
         // known.
-        if std::env::var_os("LEONIDA_D3D12_BACKGROUND").is_some_and(|v| v == "0")
-            && let Ok(device6) = device.cast::<ID3D12Device6>()
-        {
-            let set = device6.SetBackgroundProcessingMode(
+        apply_background_processing(std::env::var_os("LEONIDA_D3D12_BACKGROUND").as_deref(), || {
+            device.cast::<ID3D12Device6>()?.SetBackgroundProcessingMode(
                 D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
                 D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
                 None,
                 None,
-            );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LEONIDA_D3D12_BACKGROUND=0)");
-        }
+            )
+        });
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1684,6 +1700,43 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_processing_reports_the_outcome_of_a_requested_change() {
+        use super::apply_background_processing;
+        use std::ffi::OsStr;
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            apply_background_processing(None, || panic!("unset must leave background work alone"));
+            apply_background_processing(Some(OsStr::new("1")), || panic!("enabled must leave background work alone"));
+
+            let disable = Some(OsStr::new("0"));
+            apply_background_processing(disable, || Ok(()));
+            for hresult in [E_NOINTERFACE, E_NOTIMPL] {
+                apply_background_processing(disable, || Err(windows::core::Error::from_hresult(hresult)));
+            }
+        });
+
+        let log = std::fs::read_to_string(output.path()).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert!(lines[0].trim_start().starts_with("INFO "), "{log}");
+        assert!(lines[0].contains("background shader work is switched off"), "{log}");
+        assert!(lines[0].contains("ok=true"), "{log}");
+        for (line, hresult) in lines[1..].iter().zip([E_NOINTERFACE, E_NOTIMPL]) {
+            assert!(line.trim_start().starts_with("WARN "), "{log}");
+            assert!(line.contains("background shader work could not be disabled"), "{log}");
+            assert!(line.contains("ok=false"), "{log}");
+            assert!(line.contains(&format!("hresult={hresult}")), "{log}");
+        }
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
