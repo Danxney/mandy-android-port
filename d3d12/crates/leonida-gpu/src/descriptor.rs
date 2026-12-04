@@ -474,13 +474,8 @@ pub(crate) fn sync_heaps() {
             let pages = crate::port_descriptors::to_check(frame);
             parts = crate::port_descriptors::plan_parts(start, end, step, mirrored_count, &told, &pages, crate::watch::PAGE);
         } else {
-            for (range_from, range_end) in written.take(start as usize, end as usize) {
-                let mut page = range_from & !(crate::watch::PAGE - 1);
-                while page < range_end {
-                    parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end), false));
-                    page += crate::watch::PAGE;
-                }
-            }
+            // Whole records, each in one part only.
+            parts = sync_record_parts(written.take(start as usize, end as usize), start as usize, step, mirrored_count);
         }
         spent[0] += since(began);
         // The marks' runs are short: more of them a job.
@@ -508,9 +503,13 @@ pub(crate) fn sync_heaps() {
                 out.views += u64::from(crate::watch::guarded(from, to));
                 out.bytes += (to - from) as u64;
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
-                // A record that straddles the range's ends is left
-                // to the range that holds its first byte.
-                let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
+                if slots.is_empty() {
+                    continue;
+                }
+                // The parts are whole records (`sync_record_parts`, the marks'
+                // runs): the first record starts the part, and a record across
+                // a watch-page boundary is a part of its own.
+                let first = slots.start;
                 let Some(records) = page_bytes.get((start + first * step) as usize - from..) else {
                     continue;
                 };
@@ -702,6 +701,38 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// The parts of a heap to look at for the written byte ranges `taken`: the
+/// records (of `step` bytes from `start`, the first `count`) any of them
+/// touches, each in exactly one part. A part is a run of whole records within
+/// one watch page, or a single record that crosses a page boundary, so that a
+/// record written in two pieces, the second alone on the next page, is read
+/// whole and a failed read of one page cannot hide its neighbour's records.
+#[cfg(windows)]
+fn sync_record_parts(mut taken: Vec<(usize, usize)>, start: usize, step: u64, count: u32) -> Vec<(usize, usize, bool)> {
+    if !taken.is_sorted_by_key(|part| part.0) {
+        taken.sort_unstable();
+    }
+    let mut parts = Vec::new();
+    // The first record no part has yet: written ranges may overlap.
+    let mut next = 0;
+    for (from, to) in taken {
+        if from >= to || from < start {
+            continue;
+        }
+        let slots = changed_slots(from, to, start, step, count);
+        let mut index = slots.start.max(next);
+        while index < slots.end {
+            let at = start + (index * step) as usize;
+            let left = crate::watch::PAGE - at % crate::watch::PAGE;
+            let n = (left as u64 / step).max(1).min(slots.end - index);
+            parts.push((at, at + (n * step) as usize, false));
+            index += n;
+        }
+        next = next.max(slots.end);
+    }
+    parts
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -2433,6 +2464,19 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap");
+    // Once per heap: a placed heap whose start is not a multiple of its record
+    // size has records across the watch pages' boundaries.
+    if placed && placement.address % u64::from(increment(desc.kind).unwrap_or(1).max(1)) != 0 {
+        tracing::info!(
+            kind = desc.kind,
+            count = desc.count,
+            start = format_args!("{:#x}", placement.address),
+            step = increment(desc.kind).unwrap_or(0),
+            rest_mod_32 = placement.address % 32,
+            rest_mod_16 = placement.address % 16,
+            "placed descriptor heap not aligned on its record size"
+        );
+    }
     let (start, memory) = if placed {
         if placement.address.checked_add(size).is_none() {
             return E_INVALIDARG;
@@ -2651,6 +2695,35 @@ mod tests {
         assert!(!recorded);
         let _ = crate::draw::test_record_passes_ahead(Some((0, 0)), &list);
         list.close();
+    }
+
+    /// A misaligned heap (start 16 below a page boundary, 32-byte records),
+    /// a record across the boundary written in two pieces of 16 bytes, the
+    /// second alone on the other page: the record is one part, whole. The old
+    /// split cut the written range at the page, and the record whose first
+    /// byte lay on the unwritten page was skipped (`div_ceil`), so this
+    /// expectation fails on it by reasoning: it gave one part from the page
+    /// start with no first record.
+    #[cfg(windows)]
+    #[test]
+    fn record_across_a_watch_page_is_one_whole_part() {
+        let page = crate::watch::PAGE;
+        for step in [16usize, 32] {
+            let start = page - 16;
+            // Second piece only: 16 bytes from the page boundary.
+            let parts = sync_record_parts(vec![(page, page + 16)], start, step as u64, 4);
+            if step == 32 {
+                assert_eq!(parts, vec![(start, start + 32, false)]);
+            } else {
+                // 16-byte records: the piece is record 1, within the page.
+                assert_eq!(parts, vec![(page, page + 16, false)]);
+            }
+        }
+        // Both pieces, written ranges overlapping: still the one record once.
+        let parts = sync_record_parts(vec![(page - 16, page), (page, page + 16), (page + 4, page + 8)], page - 16, 32, 4);
+        assert_eq!(parts, vec![(page - 16, page + 16, false)]);
+        // A write of the first byte of the second page only.
+        assert_eq!(sync_record_parts(vec![(page, page + 1)], page - 8, 32, 4), vec![(page - 8, page + 24, false)]);
     }
 
     #[test]
