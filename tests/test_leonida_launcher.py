@@ -1139,6 +1139,9 @@ class KeyBindingPageTests(unittest.TestCase):
         except tk.TclError as exc:
             self.skipTest(f"Tk display unavailable: {exc}")
         self.addCleanup(root.destroy)
+        # run_gui loads the system's language: the tests after this one read English.
+        strings = dict(launcher.STRINGS)
+        self.addCleanup(lambda: (launcher.STRINGS.clear(), launcher.STRINGS.update(strings)))
         seen = {}
 
         def measure():
