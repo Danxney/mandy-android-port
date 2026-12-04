@@ -30,13 +30,14 @@ switch ($Version) {
         $package = '560FB6B1904812529FB505A71840674EC1F34BBE48FBA47729170370CDAF0141'
     }
     '1.620.2' {
-        # Hashes checked by enlighted against nuget.org's catalog (SHA-512 = packageHash, Microsoft signature) on
-        # 2026-12-04; not in the launcher's menu until an in-game run passes.
+        # tested in game: PASS (RTX 3090, driver 621.40, 300 s in the world: 0 device lost, 0 crash; enlighted, 2026-12-04)
+        # Hashes checked by enlighted against nuget.org's catalog (SHA-512 = packageHash, Microsoft signature) on 2026-12-04.
         $core = '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0'
         $package = '70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC'
     }
     '1.722.1-preview' {
         # preview: needs Windows Developer Mode; hashes checked by enlighted against nuget.org's catalog on 2026-12-04
+        # In game: PASS on RTX 3090, driver 621.40, 300 s in the world, 0 device lost, 0 crash (enlighted, 2026-12-04)
         $core = 'D8F34ED4BFEBE26F2DF1680E88AD95E25AAC43F79152EDB0E7F263D8F0E89EED'
         $package = 'FB20DCBE0FE51E489B0C3985FD8F7E4010E493153BBD99725C466A4B4932DA16'
     }
