@@ -1472,11 +1472,15 @@ fn background_work(
 
 /// Whether Windows Developer Mode is on (Settings > System > For developers),
 /// read from the value that switch writes; nothing is changed.
+/// Windows Developer Mode, read only: the Settings switch, or the same
+/// setting forced by a group policy (`...\Policies\...\Appx`).
 fn developer_mode() -> bool {
-    crate::tdr::machine_dword(
+    [
         r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
-        "AllowDevelopmentWithoutDevLicense",
-    ) == Some(1)
+        r"SOFTWARE\Policies\Microsoft\Windows\Appx",
+    ]
+    .iter()
+    .any(|key| crate::tdr::machine_dword(key, "AllowDevelopmentWithoutDevLicense") == Some(1))
 }
 
 fn apply_background_processing(
