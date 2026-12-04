@@ -13597,6 +13597,8 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // Leonida: the argument clamps a frame records, one line every 300 (`LEONIDA_INDIRECT_CENSUS=1`).
+        crate::indirect::census::frame();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "leonida_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]

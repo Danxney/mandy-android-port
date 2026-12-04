@@ -6605,7 +6605,7 @@ impl State {
         kind: u32,
         pack: u32,
         len: u64,
-    ) -> Option<(ID3D12Resource, u64)> {
+    ) -> Result<(ID3D12Resource, u64), crate::indirect::census::Why> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
@@ -6644,7 +6644,7 @@ impl State {
                     if batch_why() {
                         BATCH_WHY[6].fetch_add(1, Ordering::Relaxed);
                     }
-                    return Some((scratch.clone(), at));
+                    return Ok((scratch.clone(), at));
                 }
                 #[cfg(feature = "diagnostics")]
                 if batch_why() {
@@ -6660,14 +6660,16 @@ impl State {
         if batch_spans() {
             list.batch_opened();
         }
-        let (mut table, scratch) = opened?;
-        let at = table.place_packed(id, offset, kind, pack)?;
+        let opened = opened.ok_or(crate::indirect::census::Why::NoBatch)?;
+        crate::indirect::census::batched(kind);
+        let (mut table, scratch) = opened;
+        let at = table.place_packed(id, offset, kind, pack).ok_or(crate::indirect::census::Why::NoRoom)?;
         #[cfg(feature = "diagnostics")]
         if batch_why() {
             BATCH_WHY[0].fetch_add(1, Ordering::Relaxed);
         }
         self.batch = Some(Batch { clamp: Some((table, scratch.clone())), wrote: false });
-        Some((scratch, at))
+        Ok((scratch, at))
     }
 
     /// Leonida: before an execution the amplification stage launches (`crate::indirect::amplify`):
@@ -6953,10 +6955,18 @@ impl State {
                 return self.amplified_mesh(list, p, (&args.buffer, at), *root_at, (arguments, len), mode);
             }
         }
-        // One record without a count: clamped in a batch (`batches`).
+        // One record without a count: clamped in a batch (`batches`); a batch that refuses it
+        // keeps why, for the census.
+        let mut refused = None;
         let batch = if !alone && batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind, pack_k, len)
+            match self.batched(list, &args, arguments, kind, pack_k, len) {
+                Ok(hit) => Some(hit),
+                Err(why) => {
+                    refused = Some(why);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -7033,6 +7043,14 @@ impl State {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
+                // (A clamp of no record records barriers but no dispatch: not a pass counted.)
+                if records > 0 {
+                    crate::indirect::census::single(kind, count.is_some(), || {
+                        crate::indirect::census::why(alone, batches(), max, count.is_some())
+                            .or(refused)
+                            .expect("a single pass has a reason: a condition, or the batch that refused it")
+                    });
+                }
                 self.window = windowed.then(|| Window {
                     copy: args.id(),
                     kind,
