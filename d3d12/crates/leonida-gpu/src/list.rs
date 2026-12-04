@@ -3709,4 +3709,154 @@ mod tests {
             assert_eq!(release(object), 0);
         }
     }
+
+    /// What a list's wait keeps of the call's own arguments (`wait_for`), and
+    /// what it keeps with `LEONIDA_LIST_VALUE_PRODUCERS=0`: as before #3439,
+    /// no mask and no engine.
+    ///
+    /// The switches are read once per process (`values::extended`,
+    /// `queue::cuts`), and a wait only reaches `VALUE_WAITS` when lists are
+    /// not cut at it, so each test runs again in a child test process with its
+    /// environment (`replay::gpu::tests::worker_drop_closes_event_handle` does
+    /// the same for a handle's lifetime).
+    #[cfg(windows)]
+    mod waits {
+        use super::*;
+
+        /// Set in the child run: the test asserts instead of running again.
+        const CHILD: &str = "LEONIDA_WAIT_TEST_CHILD";
+
+        /// Whether this is the child run, which does the work. The parent runs
+        /// `test` (its name in the harness) in a child test process with
+        /// `settings` and `LEONIDA_CUT_WAITS=0` — a wait is kept in
+        /// `VALUE_WAITS` only when lists are not cut at it — and fails with
+        /// the child's output if that run does.
+        fn in_a_child(test: &str, settings: &[(&str, &str)]) -> bool {
+            if std::env::var_os(CHILD).is_some() {
+                return true;
+            }
+            let mut command = std::process::Command::new(std::env::current_exe().expect("the test binary"));
+            command.args(["--exact", test, "--nocapture"]).env(CHILD, "1").env("LEONIDA_CUT_WAITS", "0");
+            for &(key, value) in settings {
+                command.env(key, value);
+            }
+            let output = command.output().expect("the child test run");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "the child run of {test} failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            false
+        }
+
+        /// The wait the call kept, from the waits of no list: `wait_for` takes
+        /// it back as it stands.
+        fn the_kept_wait() -> ValueWait {
+            let mut lists = waits_by_list(&[std::ptr::null()]);
+            assert_eq!(lists.len(), 1);
+            let mut kept = lists.remove(0);
+            assert_eq!(kept.len(), 1, "the call kept one wait");
+            kept.remove(0)
+        }
+
+        /// A 32-bit wait masks the value it reads and compares it with the
+        /// reference as the call gives it (`3`, equal here): the bytes above
+        /// the mask do not count.
+        #[test]
+        fn a_narrow_wait_compares_the_value_through_the_calls_mask() {
+            if !in_a_child(
+                "list::tests::waits::a_narrow_wait_compares_the_value_through_the_calls_mask",
+                &[("LEONIDA_LIST_VALUE_PRODUCERS", "1")],
+            ) {
+                return;
+            }
+            let value = 0u32;
+            wait_for(
+                std::ptr::null(),
+                ValueWaitCall {
+                    address: std::ptr::from_ref(&value) as usize as u64,
+                    comparison: 3,
+                    reference: 0x34,
+                    wide: false,
+                    mask: 0xff,
+                    engine: 2,
+                    entry: 0,
+                },
+            );
+            let wait = the_kept_wait();
+            assert_eq!(wait.mask, 0xff, "the call's mask is kept");
+            assert_eq!(wait.engine, 2, "the call's engine is kept");
+            assert!(wait.holds_for(0x34), "the value itself meets the wait");
+            assert!(wait.holds_for(0x134), "0x134 under a 0xff mask is 0x34");
+            assert!(wait.holds_for(0x1000_0134), "the bytes above 32 bits are not read");
+            assert!(!wait.holds_for(0x135), "0x135 under a 0xff mask is 0x35");
+        }
+
+        /// A 64-bit wait reads no mask (the `0xff` passed here is not applied)
+        /// and compares unsigned: `0xffff_ffff_ffff_ffff` is above
+        /// `0xffff_ffff_ffff_fffe`; an engine past the four known ones is the
+        /// fourth, `other`.
+        #[test]
+        fn a_wide_wait_reads_no_mask_and_compares_unsigned() {
+            if !in_a_child(
+                "list::tests::waits::a_wide_wait_reads_no_mask_and_compares_unsigned",
+                &[("LEONIDA_LIST_VALUE_PRODUCERS", "1")],
+            ) {
+                return;
+            }
+            let value = 0u64;
+            wait_for(
+                std::ptr::null(),
+                ValueWaitCall {
+                    address: std::ptr::from_ref(&value) as usize as u64,
+                    comparison: 7,
+                    reference: 0xFFFF_FFFF_FFFF_FFFE,
+                    wide: true,
+                    mask: 0xff,
+                    engine: 9,
+                    entry: 0,
+                },
+            );
+            let wait = the_kept_wait();
+            assert_eq!(wait.engine, 3, "an engine past the last known one is 'other'");
+            assert!(wait.holds_for(0xFFFF_FFFF_FFFF_FFFE), "the mask is not applied to a 64-bit wait");
+            assert!(wait.holds_for(u64::MAX), "0xffff_ffff_ffff_ffff is above the reference, unsigned");
+            assert!(!wait.holds_for(0xFFFF_FFFF_FFFF_FFFD), "0xfffd is below it");
+        }
+
+        /// With `LEONIDA_LIST_VALUE_PRODUCERS=0`, a wait takes neither the
+        /// call's mask nor its engine: all ones and the fourth engine, as
+        /// before #3439, so the value is looked at whole.
+        #[test]
+        fn with_the_switch_off_a_wait_keeps_no_mask_and_no_engine() {
+            if !in_a_child(
+                "list::tests::waits::with_the_switch_off_a_wait_keeps_no_mask_and_no_engine",
+                &[("LEONIDA_LIST_VALUE_PRODUCERS", "0")],
+            ) {
+                return;
+            }
+            let value = 0u32;
+            wait_for(
+                std::ptr::null(),
+                ValueWaitCall {
+                    address: std::ptr::from_ref(&value) as usize as u64,
+                    comparison: 3,
+                    reference: 0x34,
+                    wide: false,
+                    mask: 0xff,
+                    engine: 2,
+                    entry: 0,
+                },
+            );
+            let wait = the_kept_wait();
+            assert_eq!(wait.mask, u32::MAX, "the mask is not read");
+            assert_eq!(wait.engine, 3, "the engine is not read");
+            assert!(wait.holds_for(0x34), "the value itself meets the wait");
+            assert!(
+                !wait.holds_for(0x134),
+                "no mask: 0x134 is not 0x34, where the call's 0xff mask would have met it"
+            );
+        }
+    }
 }
