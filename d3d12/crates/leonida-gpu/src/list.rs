@@ -3727,6 +3727,15 @@ mod tests {
         /// Set in the child run: the test asserts instead of running again.
         const CHILD: &str = "LEONIDA_WAIT_TEST_CHILD";
 
+        /// [`in_a_child`] for a test of this module: a test's name in the
+        /// harness is its path here, so the identifier given is the test's own
+        /// and a rename cannot leave a stale name behind.
+        macro_rules! in_a_child {
+            ($test:ident, $settings:expr) => {
+                in_a_child(concat!("list::tests::waits::", stringify!($test)), $settings)
+            };
+        }
+
         /// Whether this is the child run, which does the work. The parent runs
         /// `test` (its name in the harness) in a child test process with
         /// `settings` and `LEONIDA_CUT_WAITS=0` — a wait is kept in
@@ -3765,9 +3774,9 @@ mod tests {
         /// one past it is the fourth.
         #[test]
         fn a_narrow_wait_compares_the_value_through_the_calls_mask() {
-            if !in_a_child(
-                "list::tests::waits::a_narrow_wait_compares_the_value_through_the_calls_mask",
-                &[("LEONIDA_LIST_VALUE_PRODUCERS", "1")],
+            if !in_a_child!(
+                a_narrow_wait_compares_the_value_through_the_calls_mask,
+                &[("LEONIDA_LIST_VALUE_PRODUCERS", "1")]
             ) {
                 return;
             }
@@ -3793,9 +3802,9 @@ mod tests {
         /// `0xffff_ffff_ffff_fffe`; the engine at the last known one is kept.
         #[test]
         fn a_wide_wait_reads_no_mask_and_compares_unsigned() {
-            if !in_a_child(
-                "list::tests::waits::a_wide_wait_reads_no_mask_and_compares_unsigned",
-                &[("LEONIDA_LIST_VALUE_PRODUCERS", "1")],
+            if !in_a_child!(
+                a_wide_wait_reads_no_mask_and_compares_unsigned,
+                &[("LEONIDA_LIST_VALUE_PRODUCERS", "1")]
             ) {
                 return;
             }
@@ -3818,9 +3827,9 @@ mod tests {
         /// before #3439, so the value is looked at whole.
         #[test]
         fn with_the_switch_off_a_wait_keeps_no_mask_and_no_engine() {
-            if !in_a_child(
-                "list::tests::waits::with_the_switch_off_a_wait_keeps_no_mask_and_no_engine",
-                &[("LEONIDA_LIST_VALUE_PRODUCERS", "0")],
+            if !in_a_child!(
+                with_the_switch_off_a_wait_keeps_no_mask_and_no_engine,
+                &[("LEONIDA_LIST_VALUE_PRODUCERS", "0")]
             ) {
                 return;
             }
