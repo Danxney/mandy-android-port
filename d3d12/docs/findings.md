@@ -1842,6 +1842,41 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   reservation); only for a reservation refused without commit. Which
   library takes the room is not measured yet: it needs a log of an affected run.
 
+## The driver's background shader work off by default on NVIDIA (2026-12-04)
+
+`LEONIDA_D3D12_BACKGROUND` (`host.rs`, `background_work`): unset, the host switches the runtime's background shader work
+off (`ID3D12Device6::SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK, KEEP_ALL)`) on an NVIDIA adapter (vendor
+0x10DE) when Windows Developer Mode is already on (`AllowDevelopmentWithoutDevLicense` = 1 under
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`, read only). `0` switches it off on any card, `1` keeps
+it. Without Developer Mode the runtime does not accept the call; the log then says the work stays on and how to turn
+Developer Mode on. Mandy never changes that setting.
+
+- **Device losses (#2821, `DXGI_ERROR_DEVICE_REMOVED` 0x887A0005), MEASURED, about 14 runs with `=0` on 5 NVIDIA PCs,
+  0 losses:**
+  - RTX 4060 Laptop 8 GB, 621.47 ([comment 7868](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7868)):
+    without either switch 5 losses in 6 runs (3.7 to 8.5 min in the world); with `=0` 3 runs of 30 to 45 min (one with
+    the allocator trim switches too), no loss.
+  - RTX 4080 SUPER 16 GB, 621.40 ([7870](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7870)): 3
+    losses in 3 runs without it, 1 run of 35 min with it, no loss (n=1).
+  - RTX 4070 12 GB, 621.40 ([7871](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7871)): no loss in
+    2 runs with it (33 min and 1 h 36 min); the allocator trim switches without it lost the device after about 6.5 min.
+  - RTX 3070 8 GB, 621.47 ([25224](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25224)): with DLSS,
+    5 losses in 6 runs without it, 0 in 2 runs of 600 s with it (n=2, standing).
+  - RTX 4080, 617.42 ([25163](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25163)): runs with it
+    and DLSS, FG 2x, no loss (run count not given).
+  - The one loss report with Developer Mode off (RTX 4090 D, [7869](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7869))
+    could not have had the work off.
+- **Cost on an RTX 3090, MEASURED (n=1 valid ABBA pair, 600 s each, Series X 2560x1440, DLSS quality, standing;
+  [25327](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25327)):** 35.2 against 34.8 frames/s over
+  150-600 s (+0.4, inside the noise), median frame 27.85 against 28.50 ms, p99 43.3 against 46.3 ms; the other pair
+  went the same way but the PC was busier in it. No loss in any of the 4 runs, on or off: that card does not lose the
+  device in such runs, so they show the cost, not the cure.
+- **Against it:** one run on an RTX 4060 Ti on 2026-11-27 (table above, "Frame-rate switches measured on a six-core
+  PC") gave 118.6 ms at 7,200 draws against about 80 with the work on (n=1, before the 3090 pair and many runtime
+  changes). `LEONIDA_D3D12_BACKGROUND=1` gives it back on a PC where it costs frames.
+- Why the background recompiles end in a loss is not known (ASSUMED: the losses fall in load bursts, when many new
+  pipelines are made, #2821 comment 25306). Other vendors keep the work by default: no loss has been tied to it there.
+
 ## Memory-value waits: the writers the list model left out (2026-12-04)
 
 - **Only ranks 71 and 72 (bottom-of-pipe writes) put a value in memory; the title's lists have five more methods that do**

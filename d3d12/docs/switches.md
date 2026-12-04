@@ -218,7 +218,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CROSS_PC` | see the code |  |  |  | `leonida-gpu/host/cross.rs` | With `LEONIDA_CROSS_PC=0` only copies whose both sides are in the card's memory. |
 | `LEONIDA_CUT_WAITS` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_CUT_WAITS=0` holds whole lists, as before. |
 | `LEONIDA_CUT_WRITES` | see the code |  |  |  | `leonida-gpu/list.rs` | The title wrote a value at the bottom of the pipe (not a timestamp, not a query result): listed (diagnostics), and with `LEONIDA_CUT_WRITES=1` the host list is cut right behind it, so that the value is stored when the ca... |
-| `LEONIDA_D3D12_BACKGROUND` | see the code |  |  | yes | `leonida-gpu/host.rs` | `LEONIDA_D3D12_BACKGROUND=0`: the runtime's background work (the driver compiling shaders again on the "D3D Background Thread"s, for minutes after pipelines were made or loaded) is switched off. |
+| `LEONIDA_D3D12_BACKGROUND` | see the code |  |  | yes | `leonida-gpu/host.rs` | `LEONIDA_D3D12_BACKGROUND`: the driver's background shader work is off by default on NVIDIA cards when Windows Developer Mode is already on, `0` switches it off on any card, `1` keeps it (another value counts as unset). |
 | `LEONIDA_D3D12_DEBUG` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` +7 | With `LEONIDA_D3D12_DEBUG` set (diagnostics builds): the debug layer's messages. |
 | `LEONIDA_D3D12_GBV` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` | GPU-based validation (`LEONIDA_D3D12_GBV`): out-of-range descriptor heap indices and the like become messages naming the command instead of page faults. |
 | `LEONIDA_D3D12_WARP` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` +2 | A switch used to be on whenever its variable existed, so `LEONIDA_D3D12_WARP=0` (typed to switch it off, or left over from comparing two runs) still selected the software adapter. |
@@ -794,6 +794,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_TEST_FOLDER`
 - `LEONIDA_TEST_KEYS`
 - `LEONIDA_TEST_ROUNDS`
+- `LEONIDA_TEST_WARM_CHILD`
 - `LEONIDA_TILES_TEST_CARD`
 - `LEONIDA_TRAP_LOG`
 - `LEONIDA_XMA_REFERENCE`
