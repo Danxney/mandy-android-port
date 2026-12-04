@@ -303,12 +303,14 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   rebuilds the runtime when `d3d12/` changed; on Linux it only says that `d3d12/` changed, and the rebuild is yours
   to run ([linux.md](linux.md#the-runtime-under-wine-or-proton)). A missing git, a failed check (with git's reason) or a
   branch that follows no upstream is shown in the Updates card and the rail instead of an update.
-- **main or beta**: the menu at the top of the rail's bottom-left corner picks the copy the launcher uses. `beta` is
+- **main or beta**: the pill at the top of the rail's bottom-left corner (a dot, the branch's name, a chevron; a
+  click, Enter or Down opens its list above it: Up/Down/Enter, Escape or a click outside closes it) picks the copy
+  the launcher uses. `beta` is
   `main` plus the pull requests under test (its `BETA.md` lists them; rebuilt at most once a day, history
   rewritten). It lives in a second copy of its own beside the main one (`<main copy>-beta`, so
   `%LOCALAPPDATA%\Mandy\repo-beta` for the installed app; setting `beta_dir`), cloned with `git clone --branch beta`
   the first time beta is picked, after one question in the launcher's dark dialog. The launcher then restarts on that
-  copy (setting `channel`), shows a violet **Beta** mark beside the menu, and *Update Mandy* updates that copy along
+  copy (setting `channel`), draws the pill in violet, and *Update Mandy* updates that copy along
   `beta` (a rewritten history keeps the old state as a `backup/before-update-*` branch, as on main). Picking `main`
   restarts on the main copy at once and never touches the beta copy, nor beta the main one. Each copy builds its own
   runtime; the F1 menu's settings and `game_path.txt` are copied once into the new beta copy. Beta's caches go to the

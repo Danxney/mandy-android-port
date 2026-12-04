@@ -486,7 +486,6 @@
   "Yes": "Oui",
   "No": "Non",
   "OK": "OK",
-  "Beta": "Bêta",
   "Switch to beta": "Passer en bêta",
   "the beta download": "le téléchargement de la bêta",
   "main: the tested version. beta: main plus changes under test, in a second copy of its own; your saves are shared.": "main : la version testée. beta : main plus des changements en test, dans une deuxième copie à part ; vos sauvegardes sont partagées.",
@@ -495,5 +494,6 @@
   "Beta downloaded to {folder}: the launcher restarts on it.": "Bêta téléchargée dans {folder} : le lanceur redémarre dessus.",
   "Beta could not be downloaded: you stay on main.": "La bêta n'a pas pu être téléchargée : vous restez sur main.",
   "{folder} already exists and is not a Mandy copy: move or delete it, then pick beta again.": "{folder} existe déjà et n'est pas une copie de Mandy : déplacez-le ou supprimez-le, puis choisissez beta à nouveau.",
-  "In use: the beta copy in {folder} (branch beta). The branch above is the main copy's; switch in the window's bottom-left corner.": "En service : la copie bêta dans {folder} (branche beta). La branche ci-dessus est celle de la copie main ; changez en bas à gauche de la fenêtre."
+  "In use: the beta copy in {folder} (branch beta). The branch above is the main copy's; switch in the window's bottom-left corner.": "En service : la copie bêta dans {folder} (branche beta). La branche ci-dessus est celle de la copie main ; changez en bas à gauche de la fenêtre.",
+  "changes under test": "changements en test"
 }

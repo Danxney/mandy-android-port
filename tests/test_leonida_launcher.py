@@ -3637,6 +3637,22 @@ class BranchMenuTests(unittest.TestCase):
         self.assertEqual(launcher.branch_menu(custom, "beta"), ("beta", ["main", "beta", "feature/x"]))
         self.assertEqual(launcher.branch_menu(settings(repo_branch="main"), "main"), ("main", ["main", "beta"]))
 
+    def test_popup_rows_mark_the_one_in_use_and_explain_beta(self):
+        rows = launcher.branch_menu_rows(settings(), "main")
+        self.assertEqual([(r["value"], r["active"], r["beta"]) for r in rows],
+                         [("main", True, False), ("beta", False, True)])
+        self.assertEqual([r["help"] for r in rows], ["", "changes under test"])
+        on_beta = launcher.branch_menu_rows(settings(repo_branch="feature/x"), "beta")
+        self.assertEqual([(r["value"], r["active"]) for r in on_beta],
+                         [("main", False), ("beta", True), ("feature/x", False)])
+
+    def test_popup_keyboard_wraps(self):
+        self.assertEqual(launcher.menu_step(-1, 1, 2), 0)
+        self.assertEqual(launcher.menu_step(-1, -1, 2), 1)
+        self.assertEqual(launcher.menu_step(1, 1, 2), 0)
+        self.assertEqual(launcher.menu_step(0, -1, 3), 2)
+        self.assertEqual(launcher.menu_step(0, 1, 0), -1)
+
     def test_plan_asks_only_for_beta(self):
         first = launcher.branch_menu_plan(settings(), "main", "beta", beta_present=False)
         self.assertEqual((first["action"], first["confirm"], first["changes"], first["then"]),

@@ -1247,6 +1247,23 @@ def branch_menu(settings: dict, channel: str) -> tuple[str, list[str]]:
     return current, choices
 
 
+def branch_menu_rows(settings: dict, channel: str) -> list[dict]:
+    """The branch popup's lines, in order: {"value", "help" (a grey line under it, "" for none), "active" (the value
+    shown, which gets the check mark), "beta" (drawn in the beta accent)}."""
+    current, choices = branch_menu(settings, channel)
+    return [{"value": value, "help": t("changes under test") if value == BETA_BRANCH else "",
+             "active": value == current, "beta": value == BETA_BRANCH} for value in choices]
+
+
+def menu_step(index: int, delta: int, count: int) -> int:
+    """The popup's highlighted line after Up (-1) or Down (+1), wrapping; the first line from none (-1)."""
+    if count <= 0:
+        return -1
+    if index < 0:
+        return 0 if delta > 0 else count - 1
+    return (index + delta) % count
+
+
 def branch_menu_plan(settings: dict, channel: str, choice: str, beta_present: bool) -> dict:
     """What picking `choice` in the branch menu does: {"action", "confirm", "changes"}. `changes` are the settings it
     writes (the same keys the Settings page and the next start read). Actions: "none"; "clone" (first beta: download
@@ -3658,6 +3675,196 @@ def run_gui() -> int:
             self.bind("<Enter>", lambda _e: self.itemconfigure(self.face, fill="#ffffff"))
             self.bind("<Leave>", lambda _e: self.itemconfigure(self.face, fill=TEXT))
 
+    def round_rect(canvas, x0, y0, x1, y1, r, **kw):
+        """A rectangle with round corners of radius `r` on `canvas` (a smoothed polygon)."""
+        r = max(1, min(r, (x1 - x0) // 2, (y1 - y0) // 2))
+        points = (x0 + r, y0, x1 - r, y0, x1, y0, x1, y0 + r, x1, y1 - r, x1, y1, x1 - r, y1, x0 + r, y1, x0, y1,
+                  x0, y1 - r, x0, y0 + r, x0, y0)
+        return canvas.create_polygon(points, smooth=True, **kw)
+
+    BETA_TEXT = blend(VIOLET, "#ffffff", 0.45)   # the beta accent for text on the dark surfaces
+
+    def branch_dot(value):
+        """The dot before a branch's name: green main, violet beta, grey a custom branch."""
+        return VIOLET if value == BETA_BRANCH else (OK if value == REPO_BRANCH else MUTED)
+
+    class BranchPill(tk.Canvas):
+        """The rail's branch choice, closed: a dark pill (the launcher's surface, a thin border) with a dot, the
+        branch's name and a chevron, all drawn here; on beta its border, dot and name take the beta accent.
+        A click, Enter, Space or Down opens `open_popup()` (BranchPopup)."""
+
+        def __init__(self, parent, var, k, open_popup):
+            self.k = k
+            super().__init__(parent, height=int(30 * k), bg=parent["bg"], highlightthickness=0, cursor="hand2",
+                             takefocus=1)
+            self.var, self.open_popup, self.hot, self.popup = var, open_popup, False, None
+            self.bind("<Configure>", lambda _e: self.draw())
+            self.bind("<Enter>", lambda _e: self.set_hot(True))
+            self.bind("<Leave>", lambda _e: self.set_hot(False))
+            for key in ("<Button-1>", "<Return>", "<space>", "<Down>"):
+                self.bind(key, lambda _e: self.toggle())
+            var.trace_add("write", lambda *_: self.draw())
+
+        def set_hot(self, on):
+            self.hot = on
+            self.draw()
+
+        def toggle(self):
+            if self.popup is not None:
+                self.popup.close()
+            else:
+                self.popup = self.open_popup()
+                self.draw()
+
+        def popup_closed(self):
+            self.popup = None
+            self.draw()
+
+        def draw(self):
+            k = self.k
+            w, h = max(self.winfo_width(), int(60 * k)), int(30 * k)
+            self.delete("all")
+            value = self.var.get()
+            beta = value == BETA_BRANCH
+            fill = blend(PANEL2, VIOLET, 0.10) if beta else PANEL2
+            if self.hot or self.popup is not None:
+                fill = blend(fill, "#ffffff", 0.04)
+            outline = blend(LINE, VIOLET, 0.6) if beta else (EDGE if self.hot or self.popup is not None else LINE)
+            round_rect(self, 1, 1, w - 2, h - 2, (h - 3) // 2, fill=fill, outline=outline)
+            cx, cy, r = int(14 * k), h // 2, max(2, int(3.5 * k))
+            self.create_oval(cx - r, cy - r, cx + r, cy + r, fill=branch_dot(value), outline="")
+            self.create_text(int(25 * k), cy, text=value, anchor="w", fill=BETA_TEXT if beta else TEXT,
+                             font=("Segoe UI Semibold" if beta else "Segoe UI", 9))
+            x, d = w - int(15 * k), max(2, int(3.5 * k))
+            up = self.popup is not None   # the popup opens above: the chevron points at it
+            ys = (cy + d // 2, cy - d // 2, cy + d // 2) if up else (cy - d // 2, cy + d // 2, cy - d // 2)
+            self.create_line(x - d, ys[0], x, ys[1], x + d, ys[2], fill=MUTED, width=max(1, int(1.4 * k)),
+                             capstyle="round", joinstyle="round")
+
+    class BranchPopup:
+        """The branch choice, open: a borderless dark panel with round corners above the pill (below when there is
+        no room), one line per branch_menu_rows entry with a hover highlight and a check mark on the one in use,
+        a grey help line under beta. Up/Down/Enter choose by keyboard; Escape or a click outside closes it.
+        `choose(value)` runs after it closed."""
+
+        KEY = "#010203"   # the window's transparent colour (Windows): what lies outside the round corners
+
+        def __init__(self, anchor, rows, k, choose):
+            self.anchor, self.rows, self.k, self.choose = anchor, rows, k, choose
+            self.hover = next((i for i, row in enumerate(rows) if row["active"]), -1)
+            px = lambda n: int(n * k)   # noqa: E731
+            win = self.win = tk.Toplevel(anchor)
+            win.withdraw()
+            win.wm_overrideredirect(True)   # borderless: no title bar to darken
+            bg = NAV
+            try:
+                win.attributes("-transparentcolor", self.KEY)
+                bg = self.KEY
+            except tk.TclError:
+                pass
+            self.w = max(anchor.winfo_width(), px(120))
+            self.pad, self.line, self.help = px(6), px(32), px(16)
+            self.spans, y = [], self.pad
+            for row in rows:
+                height = self.line + (self.help if row["help"] else 0)
+                self.spans.append((y, y + height))
+                y += height
+            self.h = y + self.pad
+            self.canvas = tk.Canvas(win, width=self.w, height=self.h, bg=bg, highlightthickness=0, cursor="hand2")
+            self.canvas.pack()
+            self.draw()
+            x = anchor.winfo_rootx()
+            top = anchor.winfo_rooty() - self.h - px(6)
+            if top < 0:
+                top = anchor.winfo_rooty() + anchor.winfo_height() + px(6)
+            win.geometry(f"{self.w}x{self.h}+{x}+{top}")
+            win.deiconify()
+            win.lift()
+            win.focus_force()
+            self.canvas.bind("<Motion>", lambda e: self.set_hover(self.row_at(e.y)))
+            win.bind("<Button-1>", self.click)
+            win.bind("<Escape>", lambda _e: self.close())
+            win.bind("<Up>", lambda _e: self.set_hover(menu_step(self.hover, -1, len(self.rows))))
+            win.bind("<Down>", lambda _e: self.set_hover(menu_step(self.hover, 1, len(self.rows))))
+            for key in ("<Return>", "<KP_Enter>", "<space>"):
+                win.bind(key, lambda _e: self.pick(self.hover))
+            win.bind("<FocusOut>", lambda _e: win.after(50, self.focus_gone))
+            self.grab(10)
+
+        def grab(self, tries):
+            """Every click of the app's windows comes here while it is open (a click outside closes it)."""
+            try:
+                if self.win.winfo_exists():
+                    self.win.grab_set()
+            except tk.TclError:
+                if tries > 1:
+                    self.win.after(50, lambda: self.grab(tries - 1))
+
+        def focus_gone(self):
+            """Another program took the focus: closed, as a click outside."""
+            try:
+                if self.win.winfo_exists() and self.win.focus_get() is None:
+                    self.close()
+            except (tk.TclError, KeyError):
+                self.close()
+
+        def row_at(self, y):
+            return next((i for i, (top, bottom) in enumerate(self.spans) if top <= y < bottom), -1)
+
+        def set_hover(self, index):
+            if index != self.hover:
+                self.hover = index
+                self.draw()
+
+        def click(self, event):
+            x = event.x_root - self.win.winfo_rootx()
+            y = event.y_root - self.win.winfo_rooty()
+            if 0 <= x < self.w and 0 <= y < self.h:
+                index = self.row_at(y)
+                if index >= 0:
+                    self.pick(index)
+            else:
+                self.close()
+
+        def pick(self, index):
+            if not 0 <= index < len(self.rows):
+                return
+            value = self.rows[index]["value"]
+            self.close()
+            self.anchor.after(0, lambda: self.choose(value))
+
+        def close(self):
+            try:
+                self.win.grab_release()
+                self.win.destroy()
+            except tk.TclError:
+                pass
+            closed = getattr(self.anchor, "popup_closed", None)
+            if closed is not None:
+                closed()
+
+        def draw(self):
+            k, c, w = self.k, self.canvas, self.w
+            px = lambda n: int(n * k)   # noqa: E731
+            c.delete("all")
+            round_rect(c, 0, 0, w - 1, self.h - 1, px(10), fill=PANEL2, outline=EDGE)
+            for index, (row, (top, bottom)) in enumerate(zip(self.rows, self.spans)):
+                if index == self.hover:
+                    round_rect(c, px(4), top, w - px(5), bottom, px(7), fill=RAISED, outline="")
+                mid = top + self.line // 2
+                r = max(2, int(3.5 * k))
+                c.create_oval(px(14) - r, mid - r, px(14) + r, mid + r, fill=branch_dot(row["value"]), outline="")
+                c.create_text(px(25), mid, text=row["value"], anchor="w", font=("Segoe UI", 9),
+                              fill=BETA_TEXT if row["beta"] else TEXT)
+                if row["help"]:
+                    c.create_text(px(25), mid + px(15), text=row["help"], anchor="w", font=("Segoe UI", 8),
+                                  fill=MUTED)
+                if row["active"]:
+                    x = w - px(20)
+                    c.create_line(x - px(4), mid, x - px(1), mid + px(3), x + px(5), mid - px(4),
+                                  fill=BETA_TEXT if row["beta"] else TEXT, width=max(1, int(1.6 * k)),
+                                  capstyle="round", joinstyle="round")
+
     class AdvancedWindow:
         """Advanced mode: every LEONIDA_* variable of d3d12/docs/switches.md in a second window, edited into the same
         advanced options as the Settings field (settings["advanced"], NAME=value pairs that PLAY passes to -More).
@@ -4443,21 +4650,15 @@ def run_gui() -> int:
 
         # ---- main or beta (branch_menu): the copy the launcher runs, picked in the rail's corner
         def build_branch_menu(self, foot):
-            px = self.px
-            row = tk.Frame(foot, bg=NAV)
-            row.pack(fill="x", pady=(0, px(10)))
-            current, choices = branch_menu(self.settings, CHANNEL)
+            current = branch_menu(self.settings, CHANNEL)[0]
             self.branch_var = tk.StringVar(value=current)
-            box = ttk.Combobox(row, textvariable=self.branch_var, state="readonly", width=9, values=choices,
-                               font=("Segoe UI", 9))
-            box.pack(side="left")
-            box.bind("<<ComboboxSelected>>", lambda _e: self.pick_branch(self.branch_var.get()))
-            self.branch_box = box
-            if CHANNEL == "beta":
-                tk.Label(row, text=t("Beta"), bg=blend(NAV, VIOLET, 0.22), fg=blend(VIOLET, "#ffffff", 0.45),
-                         font=("Segoe UI Semibold", 8), padx=px(6), pady=px(1)).pack(side="left", padx=(px(8), 0))
-            Tip([box], t("main: the tested version. beta: main plus changes under test, in a second copy of its own; "
-                         "your saves are shared."), self.k)
+            pill = BranchPill(foot, self.branch_var, self.k,
+                              lambda: BranchPopup(pill, branch_menu_rows(self.settings, CHANNEL), self.k,
+                                                  self.pick_branch))
+            pill.pack(fill="x", pady=(0, self.px(10)))
+            self.branch_box = pill
+            Tip([pill], t("main: the tested version. beta: main plus changes under test, in a second copy of its own; "
+                          "your saves are shared."), self.k)
 
         def pick_branch(self, choice):
             current = branch_menu(self.settings, CHANNEL)[0]
