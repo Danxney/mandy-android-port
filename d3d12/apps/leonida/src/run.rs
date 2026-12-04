@@ -123,6 +123,17 @@ pub fn run(
         {
             leonida_hle::modules::ffx::set_real_create(real);
         }
+        if name.eq_ignore_ascii_case(leonida_hle::modules::ffx::LOADER) {
+            if let Some(real) = dll.export("ffxQuery") {
+                leonida_hle::modules::ffx::set_real_query(real);
+            }
+            if let Some(real) = dll.export("ffxDestroyContext") {
+                leonida_hle::modules::ffx::set_real_destroy(real);
+            }
+            if let Some(real) = dll.export("ffxConfigure") {
+                leonida_hle::modules::ffx::set_real_configure(real);
+            }
+        }
         println!("title dll      {name} at {:#x}", dll.base());
         leonida_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
@@ -207,6 +218,23 @@ pub fn run(
                     address: leonida_hle::modules::ffx::create_address(),
                     provenance: leonida_loader::Provenance::Hle,
                 };
+            }
+            // The calls on that context answer for a stand-in one (`ffx::create`): its jitter
+            // phase count is never 0 (`LEONIDA_FFX_SAFE_JITTER=0` gives the title's own back).
+            if self.1 && self.2 {
+                let ours: [(&str, fn() -> usize); 3] = [
+                    ("ffxQuery", leonida_hle::modules::ffx::query_address),
+                    ("ffxDestroyContext", leonida_hle::modules::ffx::destroy_address),
+                    ("ffxConfigure", leonida_hle::modules::ffx::configure_address),
+                ];
+                for (wanted, address) in ours {
+                    if named(wanted) {
+                        return leonida_loader::Resolution::Found {
+                            address: address(),
+                            provenance: leonida_loader::Provenance::Hle,
+                        };
+                    }
+                }
             }
             self.0.resolve(dll, symbol)
         }
