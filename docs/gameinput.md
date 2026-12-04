@@ -256,6 +256,39 @@ clicks, Z or the right mouse button LT, V or the left mouse button RT, Esc Menu,
 
 In an aircraft A and D are the left stick (roll), not GTA V's rudder: only "in a vehicle" is known, not which kind.
 
+### Your own binds: `LEONIDA_KBM_BINDS`
+
+`LEONIDA_KBM_BINDS` changes the two tables above without a rebuild (read once at start; `kbm.rs`). Entries are
+separated by `;`, each `scope:key=action`, any case, spaces allowed around the parts:
+
+- **scope**: `foot`, `vehicle` or `both`.
+- **key**: a letter or a digit, or `Space`, `Enter`, `Tab`, `Esc`, `Backspace`, `LShift`, `RShift`, `LCtrl`,
+  `RCtrl`, `Up`, `Down`, `Left`, `Right`, `Insert`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `Numpad0` to
+  `Numpad9` (or `Num0` to `Num9`), `F1` to `F12`, `MouseLeft`, `MouseRight`.
+- **action**: `A`, `B`, `X`, `Y` (or `Cross`, `Circle`, `Square`, `Triangle`), `LB`, `RB`, `LS`, `RS` (the stick
+  clicks), `View`, `Menu`, `DpadUp`, `DpadDown`, `DpadLeft`, `DpadRight`, `LT`, `RT`, a full stick push `LeftX+`
+  (right), `LeftX-`, `LeftY+` (up), `LeftY-`, `RightX+`, `RightX-`, `RightY+`, `RightY-`; or `none`.
+
+An entry **replaces** every default bind of its key in its scope: `foot:Q=none` unbinds Q on foot and leaves it the
+radio menu in a vehicle. Several keys may give one action, and a key named in several entries of a scope gives each
+of their actions. The hand-over rule above holds for the keys as bound: a key that ends up another input in a vehicle
+than on foot waits to be pressed again after a change of table. Unset, the tables are exactly the defaults
+(unit-tested). An entry that does not read is skipped with one warning in the log naming it, and so is one that names
+a key of the runtime's own: F1 (settings menu), F3 (numbers panel), F4 (trainer menu), F8 (`LEONIDA_PED_DUMP`), F9
+(`LEONIDA_CAPTURE`), Left and Right Alt (Windows' shortcuts) and Caps Lock (the switch to the driving keys). Esc
+still gives the mouse back and the left mouse button still takes it, whatever they are bound to; mouse look is not a
+bind. `LEONIDA_KBM=classic` ignores the variable.
+
+Square (the pad's X: reload, melee) is R by default. Examples:
+
+| `LEONIDA_KBM_BINDS=` | effect |
+|---|---|
+| `both:R=none;both:G=Square` | Square on G instead of R, on foot and in a vehicle |
+| `foot:V=RB;foot:Q=none` | cover on V instead of Q on foot; Q stays the radio menu in a vehicle |
+| `vehicle:Up=RT;vehicle:Down=LT;foot:Numpad0=RT` | accelerate and brake on the arrows too in a vehicle (they stop being the d-pad there, not on foot); Num 0 shoots on foot as well as the left mouse button |
+
+With the launcher: `-More @{LEONIDA_KBM_BINDS='both:R=none;both:G=Square'}`.
+
 ### Which table counts
 
 `gameinput::set_player_context(OnFoot | InVehicle | Unknown)` tells the stand-in pad, lock-free from any thread; a
@@ -317,6 +350,7 @@ With none of the three the context stays unknown: the on-foot table, and Caps Lo
 | `LEONIDA_KBM=classic` | the single table of before; nothing reads the title |
 | `LEONIDA_KBM_DRIVE=on` / `off` / `auto` | forces the driving table on or off (a test; nothing reads the title and Caps Lock does nothing then); `auto` is the default |
 | `LEONIDA_KBM_SETTLE_MS=<ms>` | the pause after a change of table, 400 |
+| `LEONIDA_KBM_BINDS=<entries>` | your own binds, `scope:key=action;...` (above) |
 | `LEONIDA_PED_VEHICLE_AT`, `LEONIDA_PLAYER_VEHICLE_AT`, `LEONIDA_KBM_SPEED` | what says "in a vehicle", above |
 | `LEONIDA_PED_DUMP=<folder>` | for measuring: F8 in the game's window, or a file named `dump` in that folder (its text is the label), writes the first 4000h bytes of the player's ped to `ped-<date>-<time>-<label>.bin`, the first 1000h of the vehicle the global names to `vehicle-...bin`, and a line to `index.txt` (time, addresses, the ped's id, position, speed, what was read). The folder must be outside the repository; the files are the title's memory and are never committed. |
 
@@ -333,6 +367,29 @@ gives the mouse back. Settings: `LEONIDA_MOUSE_SENSITIVITY` (1, 0.1..10), `LEONI
 `LEONIDA_MOUSE_DEADZONE` (0.24), `LEONIDA_MOUSE_CURVE` (0.6), `LEONIDA_MOUSE_LOOK=0` (off: the old behaviour, buttons
 whenever the window has focus). Unit-tested (`mouse_look_turns_speed_into_a_stick_past_the_dead_zone`); the dead zone
 and curve are first guesses at the title's own stick response, not measured.
+
+### Taped pads: the same input in every run (D3D12 runtime)
+
+`LEONIDA_INPUT_RECORD=<file>` writes the pads the D3D12 runtime hands the title, after the keyboard, mouse look and
+host pads are merged, one line per change: `ms slot -` (no pad) or `ms slot buttons lt rt lx ly rx ry`, hexadecimal,
+the floats as their bits, `ms` counted from the start of input. Slots 0-3 are the host pads and 4 the stand-in pad.
+`LEONIDA_INPUT_REPLAY=<file>` hands the title those readings at those times in place of the live pads (it wins over
+`LEONIDA_INPUT_RECORD`); after the last line its readings stay. A line `wait` holds the replay until `<file>.go`
+exists, looked for four times a second at most; the line after it plays then and later lines keep their spacing,
+so a recording can be cut with a `wait` wherever it should start (each `wait` re-bases the spacing on the line after it).
+Until the first line is due, for instance behind a leading `wait`, the live pads stay, so the save can be loaded with a
+controller. A poll that comes late still gives each taped
+time its own reading, so `GetNextReading` sees a short tap; a client that only reads the current state can still
+miss one between two reads. Lines starting with `#` and
+blank lines are skipped; any other line that is not a step is counted in the log, with the first one shown (a
+mistyped `wait` such as `WAIT` or `wait # note` is one), and skipped, never read as a disconnect. The file is UTF-8;
+a byte order mark at its start (Windows PowerShell 5.1's `Set-Content -Encoding UTF8`) is skipped, but a UTF-16
+file (its `Out-File` and `>`) is not read and the pads stay live. A line taped earlier than the one before it (two
+tapes spliced) plays with that one, so readings never go back in time, and a time past `7fffffffffffffff` is not a
+step. With `LEONIDA_ONE_PAD` on, every taped slot drives the one pad. The keyboard device, the mouse and the
+active input family stay live. `gameinput/tape.rs`, adapted from trustno1-coder/VIctory-NVIDIA `1082df39e`, whose
+tapes play the same here unless they hold a `wait`; tested by its unit tests and
+`a_taped_run_hands_the_title_the_tapes_pads_in_both_pad_modes`.
 
 ## PlayStation pads and the active input of the D3D12 runtime
 
@@ -533,7 +590,7 @@ line is logged when it takes effect); tracking goes on underneath, so clearing i
 | `LEONIDA_PROMPTS` | `auto` | forces the [active input](#active-input) family: `xbox`, `playstation` (or `ps5`), `ps4`, `ps3`, `nintendo` or `keyboard`; `auto` follows the devices |
 | `LEONIDA_PROMPTS_SWITCH_MS` | `300` | shortest time between two changes of the active input family, 0..2000 ms |
 | `LEONIDA_PROMPTS_LIVE` | `1` | `0` (or `off`) serves one family's glyph movie at the title's read instead of the live one that follows a switch during play ([prompt_glyphs.md](prompt_glyphs.md#following-a-device-switch-during-play)) |
-| `LEONIDA_PROMPTS_PAD` | `playstation` | the pad half of the live movie when the keyboard is in use at the title's read: `xbox` serves the keyboard movie alone, as before |
+| `LEONIDA_PROMPTS_PAD` | `auto` (connected pad, else `playstation`) | the pad half of the live movie when the keyboard is in use at the title's read: unset or `auto` keeps the keyboard movie alone when an Xbox pad is connected (with no Sony pad present or mirrored) and otherwise serves `ps_live_prompt_glyphs.gfx`; `xbox` always keeps the keyboard movie and `playstation` forces the PlayStation+keyboard live movie |
 | `LEONIDA_GAMEINPUT_THREAD` | `1` | `0` stops the background poll thread; only `rt::gameinput::poll()` then reads the pads (tests) |
 | `LEONIDA_KEYBOARD_PAD` | `1` | the [keyboard pad](#keyboard-pad), read while this process has focus; `always` reads keys whatever has focus; `off` removes it |
 | `LEONIDA_INPUT_SCRIPT` | unset | Comma-separated `button@seconds` entries, e.g. `a@2,a@4,start@6`. With SDL3 they drive the keyboard pad (on unless `LEONIDA_KEYBOARD_PAD=off`); without SDL3 they drive [one scripted pad](#scripted-input-without-sdl3), the only device. The first pad update (without SDL3, the first `GameInputCreate`) reads the script once at startup and starts the clock. `reload_config()` does not reread it. Each press lasts 300 ms, or `hold` seconds when the entry is `button@seconds:hold` (more than 0, at most 600). With SDL3 a press then stays down until the title has read the pads six times since it began, but never past 5 s from its start (or its hold, if longer). A title reads its pad once a frame, so at a few seconds a frame a 300 ms press can fall between two reads and never arrive: on the retail title's "Couldn't autosave" prompt, three 300 ms `b` presses did nothing, while 120 presses 0.5 s apart got through; one `b@1100:3` replaces them. Buttons are `a b x y start back lb rb up down left right`. Spaces around entries are allowed. Empty entries, unknown buttons, invalid times (including negative or non-finite values) and invalid holds (0 or less, more than 600, not a number) are counted and ignored. |

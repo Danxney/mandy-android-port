@@ -283,7 +283,7 @@ fn paired_override(container: &[u8], mut shader: HostShader) -> HostShader {
     let Some(dir) = DIR.get_or_init(|| std::env::var_os("LEONIDA_PAIRED_SHADER_DIR").map(PathBuf::from)) else {
         return shader;
     };
-    if shader.stage != HwStage::Cs || leonida_shader::emit::host_settings() != [32, 999_999, 0, 0] {
+    if shader.stage != HwStage::Cs || leonida_shader::emit::host_settings()[..4] != [32, 999_999, 0, 0] {
         return shader;
     }
     let digest = blake3::hash(container).to_hex();
@@ -462,6 +462,42 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, dword);
     }
+    // A mesh program lowered as compute: its output layout (0: none).
+    match &s.mesh_out {
+        None => word(&mut out, 0),
+        Some(m) => {
+            word(&mut out, 1);
+            for value in [m.max_vertices, m.max_primitives, m.vertex_stride, m.primitive_stride] {
+                word(&mut out, value);
+            }
+            for at in [&m.vertex_at, &m.primitive_at] {
+                word(&mut out, at.len() as u32);
+                for &offset in at {
+                    word(&mut out, offset);
+                }
+            }
+            for part in [&m.osg1, &m.psg1] {
+                word(&mut out, part.len() as u32);
+                out.extend_from_slice(part);
+            }
+        }
+    }
+    // With `LEONIDA_HW_RT=1`: the ray queries' record after the rest, none for
+    // a program without any (so every other entry is as before).
+    let q = &s.ray_queries;
+    if *q != leonida_shader::emit::RayQueries::default() {
+        word(&mut out, q.tlas_srvs.len() as u32);
+        for &(tlas, table, dword) in &q.tlas_srvs {
+            word(&mut out, u32::from(tlas));
+            word(&mut out, u32::from(table));
+            word(&mut out, dword);
+        }
+        word(&mut out, u32::from(q.found[0]) | u32::from(q.found[1]) << 16);
+        word(&mut out, u32::from(q.lifted[0]) | u32::from(q.lifted[1]) << 16);
+        let why = q.why.as_deref().unwrap_or("");
+        word(&mut out, why.len() as u32);
+        out.extend(why.as_bytes());
+    }
     out
 }
 
@@ -535,6 +571,47 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         half_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mesh_out = match r.word()? {
+        0 => None,
+        1 => {
+            let [max_vertices, max_primitives, vertex_stride, primitive_stride] =
+                [r.word()?, r.word()?, r.word()?, r.word()?];
+            let mut offsets = || -> Option<Vec<u32>> {
+                let n = r.word()? as usize;
+                (0..n.min(1024)).map(|_| r.word()).collect()
+            };
+            let (vertex_at, primitive_at) = (offsets()?, offsets()?);
+            let (osg1, psg1) = (r.list()?, r.list()?);
+            Some(leonida_shader::emit::MeshOut {
+                max_vertices,
+                max_primitives,
+                vertex_stride,
+                primitive_stride,
+                vertex_at,
+                primitive_at,
+                osg1,
+                psg1,
+            })
+        }
+        _ => return None,
+    };
+    let mut ray_queries = leonida_shader::emit::RayQueries::default();
+    if !r.0.is_empty() {
+        let n = r.word()? as usize;
+        if n > 64 {
+            return None;
+        }
+        for _ in 0..n {
+            ray_queries.tlas_srvs.push((u8::try_from(r.word()?).ok()?, u8::try_from(r.word()?).ok()?, r.word()?));
+        }
+        let (found, lifted) = (r.word()?, r.word()?);
+        ray_queries.found = [found as u16, (found >> 16) as u16];
+        ray_queries.lifted = [lifted as u16, (lifted >> 16) as u16];
+        let why = r.list()?;
+        if !why.is_empty() {
+            ray_queries.why = Some(String::from_utf8(why).ok()?);
+        }
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -546,12 +623,31 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_uavs,
         root_indexed_views,
         half_views,
+        ray_queries,
+        mesh_out,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_program_with_ray_queries_comes_back_with_them_and_one_without_as_before() {
+        let plain = shader();
+        let mut lifted = shader();
+        lifted.ray_queries = leonida_shader::emit::RayQueries {
+            tlas_srvs: vec![(leonida_shader::emit::SLOT_TLAS_BASE, 1, 16)],
+            found: [3, 1],
+            lifted: [2, 0],
+            why: Some("bvh32: orphan inner/unpaired bvh32".to_owned()),
+        };
+        let bytes = encode(&lifted);
+        let back = decode(&bytes).expect("decoded");
+        assert_eq!(back.ray_queries, lifted.ray_queries);
+        assert_eq!(decode(&encode(&plain)).expect("decoded").ray_queries, Default::default());
+        assert!(decode(&bytes[..bytes.len() - 1]).is_none(), "a cut record is no entry");
+    }
 
     #[test]
     fn programs_are_named_by_hash_or_its_beginning() {
@@ -611,6 +707,7 @@ mod tests {
 
     fn shader() -> HostShader {
         HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),
             user_data: vec![UserData {
@@ -637,6 +734,17 @@ mod tests {
                 shift: 5,
             }],
             half_views: vec![(0, 8), (4, 0)],
+            // A mesh program's output layout survives the round trip.
+            mesh_out: Some(leonida_shader::emit::MeshOut {
+                max_vertices: 64,
+                max_primitives: 126,
+                vertex_stride: 32,
+                primitive_stride: 16,
+                vertex_at: vec![0, 16],
+                primitive_at: vec![12],
+                osg1: b"OSG1 part".to_vec(),
+                psg1: Vec::new(),
+            }),
         }
     }
 
