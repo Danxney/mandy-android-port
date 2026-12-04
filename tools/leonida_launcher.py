@@ -459,8 +459,13 @@ def parse_advanced(text: str) -> tuple[dict, list[str]]:
 def extra_variables(settings: dict, extra: dict | None = None) -> dict:
     """What PLAY passes to -More: the frame limit when one is chosen, the Controls page's binds, mouse speed and
     inverted look, the advanced options over them (a LEONIDA_KBM_BINDS typed there wins), crash tracing when it is on,
-    then `extra` (the diagnostic start's) over them."""
+    then `extra` (the diagnostic start's) over them. The launcher's Language goes first as LEONIDA_LANGUAGE (the game
+    follows the window's language); "" (the system's) sets nothing: the runtime reads Windows' language itself, with
+    the same table (WINDOWS_LANGUAGES). play-nvidia.ps1 clears the LEONIDA_* it does not set, so it goes through -More."""
     values = {}
+    language = settings.get("language", "")
+    if language and language in LANGUAGES:
+        values["LEONIDA_LANGUAGE"] = language
     if settings.get("fg_limit"):
         values["LEONIDA_FG_LIMIT_FPS"] = settings["fg_limit"]
     if settings.get("kbm_binds", "").strip():

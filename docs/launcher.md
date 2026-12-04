@@ -128,7 +128,9 @@ The same steps are on the launcher's **Help** page, each with its button where t
 
 English, French, Spanish, Portuguese and German. The launcher follows Windows' display language
 (`GetUserDefaultUILanguage`; on Linux the `LANG`-style variables) and falls back to English; **Language** in
-Settings overrides it. The translations are `tools/launcher_i18n/<code>.json`, each mapping the English text in
+Settings overrides it, and PLAY passes that choice to the game as `LEONIDA_LANGUAGE=<code>` (through `-More`, which
+`play-nvidia.ps1` keeps when it clears the other `LEONIDA_*`); following the system passes nothing and the runtime reads
+Windows' language itself. The translations are `tools/launcher_i18n/<code>.json`, each mapping the English text in
 `tools/leonida_launcher.py` to its translation: a text without one shows in English. A new text in the launcher
 needs its line in every file, which `tests/test_leonida_launcher.py` checks (same keys, same `{fields}`).
 
