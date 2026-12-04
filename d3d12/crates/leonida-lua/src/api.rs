@@ -499,22 +499,42 @@ fn read_file(root: &Path, name: &str) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("{name}: {e}"))
 }
 
-fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {
-    if data.len() > MAX_WRITE {
-        return Err(format!("a write is at most {MAX_WRITE} bytes"));
-    }
-    let lower = name.to_ascii_lowercase();
+/// Whether a mod may not write the file at `rel`, a path relative to its
+/// folder: its manifest, or a file a system would run.
+fn not_writable(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
     let extension = lower.rsplit_once('.').map_or("", |(_, e)| e);
-    if lower == "mod.json"
+    lower == "mod.json"
         || [
             "exe", "dll", "bat", "cmd", "com", "ps1", "vbs", "msi", "scr", "lnk", "sys", "reg",
             "hta", "jar",
         ]
         .contains(&extension)
-    {
+}
+
+fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {
+    if data.len() > MAX_WRITE {
+        return Err(format!("a write is at most {MAX_WRITE} bytes"));
+    }
+    if not_writable(name) {
         return Err(format!("`{name}` cannot be written by a mod"));
     }
     let path = manifest::inside(root, name)?;
+    // A name can lead to a file of another name: on a volume with 8.3 short
+    // names, `MOD~1.JSO` is `mod.json`. A file that is there is also checked
+    // by the name it has.
+    if path.exists() {
+        let real = std::fs::canonicalize(&path).map_err(|e| format!("{name}: {e}"))?;
+        let canon_root =
+            std::fs::canonicalize(root).map_err(|e| format!("the mod's folder: {e}"))?;
+        let rel = real
+            .strip_prefix(&canon_root)
+            .map_err(|_| format!("`{name}` leads out of the mod's folder"))?;
+        let rel: Vec<_> = rel.iter().map(|part| part.to_string_lossy()).collect();
+        if not_writable(&rel.join("/")) {
+            return Err(format!("`{name}` cannot be written by a mod"));
+        }
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{name}: {e}"))?;
     }
