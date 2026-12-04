@@ -320,8 +320,10 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   choices are kept and come back when an NVIDIA card is chosen. Off
   Windows, or when no card is read, nothing is greyed for the card.
   On Linux only the game folder and Series X are used.
-  Under frame generation, DLSS, ray tracing, the profile and Smooth Motion a muted line "F1 menu: <value>" says that
-  the F1 menu's file holds a value for the same setting.
+  Under frame generation, DLSS, ray tracing, the profile, Smooth Motion, the window shape and the picture in the
+  window a muted line "F1 menu: <value>" says that the F1 menu's file still holds another value for the same setting
+  (one the sync below could not take over or write); "F1 menu file not read: ..." when the file is there but cannot
+  be read.
 - **Run in diagnostic mode** (Play, Settings and Tools): PLAY with `-Log` and `LEONIDA_D3D12_DRED=1`; when the game
   ends the logs folder opens, for the newest file to go with a report.
 - **Copy my info** (the same three places): puts on the clipboard what a report needs and shows it first: the
@@ -484,7 +486,32 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
 
 The in-game F1 menu saves its choices in `d3d12\leonida-settings.txt` (`LEONIDA_*=value` lines;
 `d3d12/scripts/play-nvidia.ps1` reads it at every start), and the launcher keeps its own options in `launcher.json`
-and passes them as switches at every PLAY. For one setting, the newest choice wins:
+and passes them as switches at every PLAY.
+
+**The launcher keeps the two the same** (`sync_menu`; the rule is written once, above it in
+`tools/leonida_launcher.py`). The settings both have are the profile (`LEONIDA_MENU_CONSOLE`), DLSS
+(`LEONIDA_UPSCALE`), Smooth Motion (`LEONIDA_MENU_SMOOTH_MOTION`), frame generation (`LEONIDA_FRAME_GEN`,
+`LEONIDA_FSR_FRAMEGEN`), ray tracing (`LEONIDA_HW_RT`, `LEONIDA_BVH_BUILDER`), the window shape (`LEONIDA_ASPECT`)
+and the picture in the window (`LEONIDA_PRESENT_SCALE`):
+
+- when the window opens and every time it comes back to the front, it reads the menu file of the copy in use (beta's
+  own on beta) and, for each of those settings where the two disagree, the **newest** wins: the file's modification
+  time against the time the launcher last changed that setting (kept in `launcher.json` as `menu_sync`; the file wins
+  a tie). With no time kept yet, the scripts' rule below decides. What the menu wins is saved into `launcher.json` and
+  shown by the controls (a control holding a change not saved yet is left as it is);
+- a change to one of them saved in Settings (Save, or PLAY with a change not saved) is written into the menu file
+  too: its line is replaced where it stands, the file's other lines, their order and its line ending are kept, and the
+  new file is put in place in one step. DLSS with Auto on Series X, and frame generation's Auto, take the line out
+  (the script's own choice, which F1 then shows as the start set it). The next F1 shows the launcher's value;
+- the menu's values the launcher has no control for (the FPS cap, a render scale, the A/B switches) stay in the file
+  and show on their rows in **Advanced mode** ("F1 menu: <value>"); they are never copied into the Advanced field;
+- without an NVIDIA card, the menu's DLSS, DLSS frame generation and Smooth Motion are neither taken nor written
+  (they stay in the file for an NVIDIA card, as `-CardMask` keeps them);
+- a menu file that cannot be read or written leaves both sides as they were: the notes say so, the output says the
+  file was not updated, and the next pass writes it.
+
+At every start `play-nvidia.ps1` still merges the two as below; it is the safety net for a file changed while the
+launcher was closed, and with the sync both usually say the same. For one setting, the newest choice wins:
 
 - an option you **changed in the launcher since the last PLAY** is passed as chosen (`-Chosen`): it wins over the F1
   menu's value for the same setting, and the script drops that value from the menu file;
@@ -492,7 +519,8 @@ and passes them as switches at every PLAY. For one setting, the newest choice wi
   is one, wins;
 - the **advanced options**, the frame limit and crash tracing (`-More`) always win at a normal start.
 
-So the launcher can show one value while the game starts with the F1 menu's. The Play card lists what the F1 menu
+Before the sync the launcher could show one value while the game started with the F1 menu's; now that is left for a
+value the sync could not take (the note beside the control says it). The Play card lists what the F1 menu
 saved ("Saved in the F1 menu", read again when the window comes back to the front and when a run ends), and
 **Clear F1 settings** deletes that file, after a confirmation and only while the game is not running: the next start
 then uses the launcher's options and the game's defaults. With no file or nothing in it the card says "Nothing saved

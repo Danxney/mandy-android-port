@@ -18,6 +18,7 @@ The pure parts (settings, the command line, the mod list) have no Tkinter in the
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import os
@@ -29,6 +30,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -176,6 +178,8 @@ DEFAULTS: dict = {
                              # SDK version of d3d12/scripts/get-d3d12.ps1; the D3D12 folder on disk is the truth
     "whats_new": "",         # the What's new page per copy, as JSON (news_state): the commit last seen, the
                              # update shown, the rail's badge and the "Mandy updated" banner still to show
+    "menu_sync": "",         # when each setting the F1 menu shares was last changed in the launcher, as JSON
+                             # {group: seconds since 1970} (menu_sync_times): the F1 sync's newest-wins rule
 }
 # The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
@@ -1002,7 +1006,8 @@ MENU_NAMED_VALUES = {"dlss": "DLSS", "series-s": "Series S", "series-x": "Series
 # The Settings controls whose choice a variable of the menu file also makes (play-nvidia.ps1's $switchSettings).
 MENU_FOR_OPTION = {"fg_mode": ("LEONIDA_FRAME_GEN", "LEONIDA_FSR_FRAMEGEN"), "dlss": ("LEONIDA_UPSCALE",),
                    "rt": ("LEONIDA_BVH_BUILDER", "LEONIDA_HW_RT"), "profile": ("LEONIDA_MENU_CONSOLE",),
-                   "smooth_motion": ("LEONIDA_MENU_SMOOTH_MOTION",)}
+                   "smooth_motion": ("LEONIDA_MENU_SMOOTH_MOTION",), "aspect": ("LEONIDA_ASPECT",),
+                   "present_scale": ("LEONIDA_PRESENT_SCALE",)}
 
 
 def menu_file(repo: str = REPO) -> str:
@@ -1057,10 +1062,15 @@ def menu_lines(values: dict) -> list[str]:
     return [t("{name}: {value}", name=menu_label(k), value=menu_value(k, v)) for k, v in values.items()]
 
 
-def menu_note(option: str, values: dict) -> str:
-    """The note beside a Settings control when the F1 menu file holds a value for the same setting; "" otherwise."""
+def menu_note(option: str, values: dict, settings: dict | None = None) -> str:
+    """The note beside a Settings control when the F1 menu file holds a value for the same setting; "" otherwise.
+    With `settings` (the launcher's), only while the two still disagree (menu_agrees): the sync (sync_menu) makes
+    them the same, so the note is left for a value it could not take over or write (an unknown value, a file it
+    could not write, a setting the card cannot run)."""
     names = [n for n in MENU_FOR_OPTION.get(option, ()) if n in values]
     if not names:
+        return ""
+    if settings is not None and option in MENU_SYNC_KEYS and menu_agrees(option, settings, values):
         return ""
     if len(MENU_FOR_OPTION[option]) == 1:
         shown = menu_value(names[0], values[names[0]])
@@ -1086,6 +1096,340 @@ def effective_console(settings: dict, menu: dict, windows: bool = WINDOWS) -> st
     saved = str(menu.get("LEONIDA_MENU_CONSOLE", "")).strip().lower()
     # An empty value leaves the command line's console (play-nvidia.ps1: `if ($v) { $console = $v }`).
     return saved if saved in ("series-x", "series-s") else own
+
+
+# ---------------------------------------------------------------- the F1 menu and Settings kept the same (sync_menu)
+#
+# THE RULE (one place; docs/launcher.md "The launcher and the F1 menu" says the same): the launcher and the F1 menu's
+# file show and use the same value for every setting both have (MENU_SYNC_KEYS: a Settings control, its launcher.json
+# keys and its menu variables, MENU_FOR_OPTION). When they disagree, the newest choice wins, one setting at a time:
+# - the menu file's modification time against the time the launcher last changed that setting (menu_sync in
+#   launcher.json, written when Save or PLAY changes it); the later one wins, the menu file on a tie;
+# - with no time kept for the setting (a launcher.json from before this), the start scripts' own rule: the launcher's
+#   if its switch changed since the last PLAY (chosen_switches, what -Chosen passes), the menu's otherwise.
+# The menu's value is taken into launcher.json and the controls; the launcher's is written into the menu file
+# (write_menu_settings: the file's other lines and order kept, its line ending, an atomic replace). The launcher reads
+# the file of the copy it runs (REPO: channel_repo, beta's own on beta). A value the launcher has no control for (a
+# software ray tracing, a render scale the menu holds) is not taken: the "F1 menu: ..." note stays beside the control.
+# Without an NVIDIA card the menu's DLSS, DLSS frame generation and Smooth Motion (MENU_CARD_MASKED, the -CardMask
+# settings) are neither taken nor written: they stay in the file for an NVIDIA card. play-nvidia.ps1's merge at every
+# start stays the safety net for a file changed while the launcher was closed. Windows only: play-linux.sh reads no
+# menu file.
+MENU_SYNC_KEYS = {
+    "profile": ("series_s", "series_x"),
+    "dlss": ("dlss",),
+    "smooth_motion": ("smooth_motion",),
+    "fg_mode": ("no_frame_gen", "fsr_frame_gen", "frame_gen"),
+    "rt": ("hardware_rt", "ray_tracing"),
+    "aspect": ("aspect",),
+    "present_scale": ("present_scale",),
+}
+# The switches (switch_values' names) of each setting, for the rule without a time.
+MENU_SYNC_SWITCHES = {
+    "profile": ("SeriesS", "SeriesX"),
+    "dlss": ("NoDlss", "Dlss"),
+    "smooth_motion": ("SmoothMotion",),
+    "fg_mode": ("FrameGen", "NoFrameGen", "FsrFrameGen"),
+    "rt": ("HardwareRT", "RayTracing"),
+    "aspect": ("Aspect",),
+    "present_scale": ("PresentScale",),
+}
+MENU_SYNC_NAMES = {n for names in MENU_FOR_OPTION.values() for n in names}
+# The menu variables of the -CardMask switches (CARD_MASK): what an AMD or Intel card cannot run.
+MENU_CARD_MASKED = ("LEONIDA_UPSCALE", "LEONIDA_FRAME_GEN", "LEONIDA_MENU_SMOOTH_MOTION")
+MENU_HEADER = "# Saved by the F1 menu; play.ps1 applies these after its own settings (an empty value: unset)."
+
+
+def menu_only(values: dict) -> dict:
+    """The menu file's values Settings has no control for: shown in Advanced mode's list, never taken over."""
+    return {k: v for k, v in values.items() if k not in MENU_SYNC_NAMES}
+
+
+def menu_for_card(values: dict, card: dict) -> dict:
+    """The menu's values the sync may use on `card`: without an NVIDIA card, not MENU_CARD_MASKED's."""
+    if card.get("nvidia", True):
+        return dict(values)
+    return {k: v for k, v in values.items() if k not in MENU_CARD_MASKED}
+
+
+def menu_to_launcher(option: str, menu: dict, settings: dict) -> dict | None:
+    """The launcher keys the menu's values of `option` (MENU_SYNC_KEYS) stand for, or None when the file says
+    nothing of it or holds a value the launcher has no choice for."""
+    names = MENU_FOR_OPTION[option]
+    if not any(n in menu for n in names):
+        return None
+    get = lambda n: None if menu.get(n) is None else str(menu[n]).strip()   # noqa: E731
+    if option == "profile":
+        value = (get("LEONIDA_MENU_CONSOLE") or "").lower()
+        if value == "series-s":
+            return {"series_s": True, "series_x": False}
+        if value == "series-x":
+            return {"series_s": False}
+        return None
+    if option == "dlss":
+        value = get("LEONIDA_UPSCALE")
+        value = value.lower() if value is not None else None
+        if value == "dlss":
+            return {"dlss": True}
+        if value == "stretch":
+            return {"dlss": False}
+        # The game's own upscaler: the launcher's DLSS on with Auto on Series X is that (its tooltip), nothing else.
+        if value == "" and not settings.get("series_s") and not settings.get("dlss_mode"):
+            return {"dlss": True}
+        return None
+    if option == "smooth_motion":
+        value = get("LEONIDA_MENU_SMOOTH_MOTION")
+        return {"smooth_motion": value == "1"} if value in ("0", "1") else None
+    if option == "fg_mode":
+        fg, fsr = get("LEONIDA_FRAME_GEN"), get("LEONIDA_FSR_FRAMEGEN")
+        if fsr == "1":
+            return {"fsr_frame_gen": True, "no_frame_gen": False}
+        if fg is not None and fg.isdigit() and int(fg) in FRAME_GEN and int(fg):
+            return {"fsr_frame_gen": False, "no_frame_gen": False, "frame_gen": int(fg)}
+        if fg in ("", "0"):   # the menu's OFF
+            return {"fsr_frame_gen": False, "no_frame_gen": True}
+        if fg is None and fsr in ("", "0"):   # not FSR 3; DLSS's multiplier left to the launcher (or the script)
+            return {"fsr_frame_gen": False}
+        return None
+    if option == "rt":
+        hw, bvh = get("LEONIDA_HW_RT"), get("LEONIDA_BVH_BUILDER")
+        if hw == "1":
+            return {"hardware_rt": True, "ray_tracing": False}
+        if bvh == "1":
+            return None   # software ray tracing: no longer a choice of Settings
+        if hw in ("", "0") or (hw is None and bvh in ("", "0")):
+            return {"hardware_rt": False, "ray_tracing": False}
+        return None
+    if option == "aspect":
+        value = get("LEONIDA_ASPECT")
+        return {"aspect": value} if value == "" or ASPECT.match(value) else None
+    if option == "present_scale":
+        value = (get("LEONIDA_PRESENT_SCALE") or "").lower()
+        return {"present_scale": value} if value in PRESENT_SCALES else None
+    raise KeyError(option)
+
+
+def launcher_to_menu(option: str, settings: dict, card: dict | None = None) -> dict:
+    """The menu file's lines for the launcher's value of `option`: NAME -> value, None to take the line out (the
+    script's own choice, which F1 then shows as the start set it). Without an NVIDIA card, MENU_CARD_MASKED's lines
+    are left as they are."""
+    if option == "profile":
+        out = {"LEONIDA_MENU_CONSOLE": "series-s" if settings.get("series_s") else "series-x"}
+    elif option == "dlss":
+        if not settings.get("dlss"):
+            value = "stretch"
+        elif settings.get("dlss_mode") or settings.get("series_s"):
+            value = "dlss"
+        else:
+            value = None   # DLSS with Auto on Series X: the game's own upscaler, as the script decides it
+        out = {"LEONIDA_UPSCALE": value}
+    elif option == "smooth_motion":
+        out = {"LEONIDA_MENU_SMOOTH_MOTION": "1" if settings.get("smooth_motion") else "0"}
+    elif option == "fg_mode":
+        mode = saved_fg_mode(settings)
+        if mode == "off":
+            out = {"LEONIDA_FRAME_GEN": "", "LEONIDA_FSR_FRAMEGEN": ""}
+        elif mode == "fsr":
+            out = {"LEONIDA_FRAME_GEN": "", "LEONIDA_FSR_FRAMEGEN": "1"}
+        else:   # DLSS's: the multiplier, or Auto (the script's own choice: the line out)
+            n = settings.get("frame_gen") or 0
+            out = {"LEONIDA_FRAME_GEN": str(n) if n else None, "LEONIDA_FSR_FRAMEGEN": ""}
+    elif option == "rt":
+        out = {"LEONIDA_HW_RT": "1" if settings.get("hardware_rt") else "", "LEONIDA_BVH_BUILDER": ""}
+    elif option == "aspect":
+        out = {"LEONIDA_ASPECT": settings.get("aspect", "")}
+    elif option == "present_scale":
+        out = {"LEONIDA_PRESENT_SCALE": settings.get("present_scale", "")}
+    else:
+        raise KeyError(option)
+    if card is not None and not card.get("nvidia", True):
+        out = {k: v for k, v in out.items() if k not in MENU_CARD_MASKED}
+    return out
+
+
+def menu_agrees(option: str, settings: dict, menu: dict) -> bool:
+    """Whether the menu file and the launcher say the same for `option`: the file holds nothing of it, or what it
+    holds stands for the launcher's values (menu_to_launcher)."""
+    if not any(n in menu for n in MENU_FOR_OPTION[option]):
+        return True
+    got = menu_to_launcher(option, menu, settings)
+    return got is not None and all(settings.get(k) == v for k, v in got.items())
+
+
+def menu_sync_times(settings: dict) -> dict:
+    """menu_sync of the settings: {option: when the launcher last changed it}, {} when unreadable."""
+    try:
+        data = json.loads(settings.get("menu_sync") or "{}")
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: float(v) for k, v in data.items() if k in MENU_SYNC_KEYS and isinstance(v, (int, float))
+            and not isinstance(v, bool)}
+
+
+def menu_sync_store(times: dict) -> str:
+    return json.dumps({k: round(float(v), 3) for k, v in sorted(times.items())}, separators=(",", ":"))
+
+
+def menu_changed_options(before: dict, after: dict) -> list[str]:
+    """The settings both have whose launcher keys differ between `before` and `after` (DLSS's line also follows its
+    mode and the profile: launcher_to_menu writes it from them)."""
+    return [o for o, keys in MENU_SYNC_KEYS.items()
+            if any(before.get(k) != after.get(k) for k in MENU_SYNC_DEPENDS.get(o, keys))]
+
+
+MENU_SYNC_DEPENDS = {"dlss": ("dlss", "dlss_mode", "series_s")}
+
+
+def decide_menu_sync(settings: dict, menu: dict, menu_mtime: float | None, card: dict | None = None
+                     ) -> tuple[dict, dict, list[str], list[str]]:
+    """THE RULE above, without touching a file: (the settings with what the menu wins taken over, the lines to write
+    into the menu file for what the launcher wins, the options taken, the options written). `menu_mtime` is the file's
+    modification time (None without a file)."""
+    card = card or {}
+    view = menu_for_card(menu, card)
+    times = menu_sync_times(settings)
+    chosen = set(chosen_switches(switch_args(settings), settings.get("last_switches", "")))
+    new = dict(settings)
+    writes: dict = {}
+    taken, written = [], []
+    for option in MENU_SYNC_KEYS:
+        if menu_agrees(option, new, view):
+            continue
+        when = times.get(option)
+        if when is None:
+            launcher_newer = bool(chosen & set(MENU_SYNC_SWITCHES[option]))
+        else:
+            launcher_newer = menu_mtime is None or when > menu_mtime
+        if launcher_newer:
+            lines = launcher_to_menu(option, new, card)
+            if lines:
+                writes.update(lines)
+                written.append(option)
+            continue
+        got = menu_to_launcher(option, view, new)
+        if got is None:
+            continue   # a value Settings has no choice for: the note says it
+        new.update(got)
+        times[option] = menu_mtime if menu_mtime is not None else time.time()
+        taken.append(option)
+    if taken:
+        new["menu_sync"] = menu_sync_store(times)
+        new = normalise(new)
+    return new, writes, taken, written
+
+
+def read_menu_file(repo: str = REPO) -> tuple[dict, float | None, str]:
+    """read_menu_settings with the file's modification time (None without a file) and the reason it could not be
+    read ("" when it was, or when there is none): a file that is there but cannot be opened (locked, a folder) is
+    not the same as no file."""
+    path = menu_file(repo)
+    try:
+        mtime = os.stat(path).st_mtime
+    except OSError:
+        return {}, None, ""
+    if not os.path.isfile(path):
+        return {}, None, "not a file"
+    values: dict = {}
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                match = MENU_LINE.match(line.rstrip("\r\n"))
+                if match:
+                    values[match.group(1).upper()] = match.group(2).strip()
+    except OSError as exc:
+        return {}, mtime, str(exc.strerror or exc)
+    return values, mtime, ""
+
+
+def write_menu_settings(edits: dict, repo: str = REPO) -> bool:
+    """Writes `edits` (NAME -> value; None takes the line out) into the F1 menu's file as menu.rs and play-nvidia.ps1
+    write it: each NAME=value line replaced where it stands (a later line of the same name dropped), new names at the
+    end, every other line (the # header, a setting the launcher does not know) kept as it was, in its order, with the
+    file's own line ending (CRLF, the menu's, for a new file) and byte order mark. Written to a file beside it and put
+    in place in one step (os.replace), so a reader never sees half of it. False when nothing had to change; raises
+    OSError when it cannot be read or written (the file is then left as it was)."""
+    path = menu_file(repo)
+    if os.path.islink(path) or (os.path.exists(path) and not os.path.isfile(path)):
+        raise OSError(f"{path} is not a file")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        raw = None
+    if raw is None:
+        if not any(v is not None for v in edits.values()):
+            return False
+        bom, newline, lines, ends = b"", "\r\n", [MENU_HEADER], True
+    else:
+        bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+        text = raw[len(bom):].decode("utf-8", errors="surrogateescape")
+        newline = "\r\n" if "\r\n" in text or "\n" not in text else "\n"
+        lines = text.splitlines()
+        ends = text.endswith(("\n", "\r")) or not text
+    wanted = {k.upper(): v for k, v in edits.items()}
+    out, done = [], set()
+    for line in lines:
+        match = MENU_LINE.match(line)
+        name = match.group(1).upper() if match else None
+        if name in wanted:
+            if name not in done:
+                done.add(name)
+                if wanted[name] is not None:
+                    out.append(f"{name}={wanted[name]}")
+            continue
+        out.append(line)
+    for name, value in wanted.items():
+        if name not in done and value is not None:
+            out.append(f"{name}={value}")
+    new = newline.join(out) + (newline if out and ends else "")
+    if raw is not None and new == text:
+        return False
+    folder = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=MENU_FILE + ".", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(bom + new.encode("utf-8", errors="surrogateescape"))
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+        raise
+    return True
+
+
+def sync_menu(settings: dict, repo: str = REPO, card: dict | None = None, changed: list[str] | None = None,
+              now: float | None = None) -> dict:
+    """One pass of THE RULE above on the menu file of `repo` (the copy in use: channel_repo). `changed`: the options
+    the launcher changed just now (Save, PLAY): their time is set to `now` first, so they win and are written. Returns
+    {"settings": the launcher's settings after it (taken over, times kept), "taken": options taken from the menu,
+    "written": options written into it, "menu": the file's values after it, "error": why the file could not be read
+    or written ("" when it was)}. Never raises for the file: a locked or broken one leaves both sides as they were."""
+    settings = dict(settings)
+    if changed:
+        times = menu_sync_times(settings)
+        stamp = time.time() if now is None else now
+        for option in changed:
+            times[option] = stamp
+        settings["menu_sync"] = menu_sync_store(times)
+    values, mtime, error = read_menu_file(repo)
+    if error:
+        return {"settings": settings, "taken": [], "written": [], "menu": values, "error": error}
+    new, writes, taken, written = decide_menu_sync(settings, values, mtime, card)
+    if changed:   # what the launcher changed now is written even where the file says nothing of it yet
+        for option in changed:
+            lines = launcher_to_menu(option, new, card)
+            if lines and option not in written:
+                writes.update(lines)
+                written.append(option)
+    if writes:
+        try:
+            write_menu_settings(writes, repo)
+        except OSError as exc:
+            return {"settings": new, "taken": taken, "written": [], "menu": values, "error": str(exc.strerror or exc)}
+        values = read_menu_file(repo)[0]
+    return {"settings": new, "taken": taken, "written": written, "menu": values, "error": ""}
 
 
 def ps_quote(text: str) -> str:
@@ -5526,6 +5870,7 @@ def run_gui() -> int:
             tk.Frame(row, bg=ROW_LINE, height=1).grid(row=1, column=0, columnspan=3, sticky="ew")
             row.paint = [row, body, line, row.title, row.meta, row.desc, control, row.switch, row.toggle, row.state]
             row.name = row.key = row.mode = None
+            row.meta_base = ""
             row.cut = False
             row.placed = False
             row.text_var.trace_add("write", lambda *_: self.typed(row))
@@ -5610,7 +5955,7 @@ def run_gui() -> int:
                     meta.append(t("set by the launcher script"))
                 if switch["findings"]:
                     meta.append(t("in findings.md"))
-                row.meta.configure(text="  ·  ".join(meta))
+                row.meta_base = "  ·  ".join(meta)
                 text, row.cut = self.fit(plain_description(switch["text"]) or t("No comment in the code."))
                 row.desc.configure(text=text)
                 mode = "switch" if switch["kind"] in (KIND_OFF_UNLESS_SET, KIND_ON_UNLESS_ZERO) else "entry"
@@ -5622,6 +5967,14 @@ def run_gui() -> int:
                     else:
                         row.switch.pack(side="right")
                     row.mode = mode
+            # A value only the F1 menu's file holds (no Settings control has it: menu_only), shown on its row; the
+            # menu file keeps it, the Advanced field does not take it.
+            held = menu_only(getattr(self.app, "menu_shown", None) or {})
+            meta = row.meta_base
+            if name in held:
+                meta += "  ·  " + t("F1 menu: {value}", value=menu_value(name, held[name]))
+            if row.meta.cget("text") != meta:
+                row.meta.configure(text=meta)
             if row.mode == "entry":
                 if row.text_var.get() != value:
                     row.text_var.set(value)
@@ -6250,12 +6603,20 @@ def run_gui() -> int:
 
         def render_menu_settings(self, force=False):
             """The Play card's "Saved in the F1 menu" section and the F1 notes of Settings, from the menu file as it
-            is now. Built again only when what the file says changed (the window's focus calls this often)."""
-            values = read_menu_settings(REPO)
-            if values == self.menu_shown and not force:
+            is now. Built again only when what the file says changed (the window's focus calls this often). The sync
+            runs first (sync_menu_now: what F1 saved taken into Settings, the launcher's changes written there)."""
+            synced = self.sync_menu_now()
+            values, _mtime, error = read_menu_file(REPO)
+            taken = bool(synced and synced["taken"])
+            if values == self.menu_shown and error == getattr(self, "menu_error", "") and not force and not taken:
                 return
             self.menu_shown = values
+            self.menu_error = error
             self.render_menu_notes(values)
+            window = getattr(self, "advanced_window", None)
+            if window is not None:
+                with contextlib.suppress(tk.TclError, AttributeError):
+                    window.render()   # its rows show what only the F1 menu holds (menu_only)
             # The F1 menu's console can be the one the next PLAY runs: Play's commit-limit line follows it, and so
             # does frame generation with ray tracing on Settings (apply_rules), as the menu's ray tracing and frame
             # generation do (launch_values).
@@ -6322,10 +6683,114 @@ def run_gui() -> int:
                 messagebox.showwarning(t("Clear F1 settings"), t("Could not delete it: {error}", error=exc))
             self.render_menu_settings()
 
+        def sync_card(self):
+            """The card the sync judges the masked settings by (card_facts of the saved Graphics card)."""
+            try:
+                if getattr(self, "card_read", None) is None:
+                    self.card_read = read_entries()
+                return card_facts(self.card_read, self.settings.get("adapter", ""))
+            except (AttributeError, OSError):
+                return {}
+
+        def sync_menu_now(self, force=False):
+            """The F1 sync (sync_menu, THE RULE there) for the window, on the menu file of the copy in use (REPO):
+            what the launcher changed since the last pass (Save, PLAY: menu_base) wins and is written; otherwise the
+            newer of the file and the launcher wins. What the menu wins goes into launcher.json (only those keys and
+            the times: other unsaved choices stay unsaved) and into the controls that hold no edit of the player's.
+            Skipped while neither the file (time, size) nor the launcher's settings changed. None when skipped."""
+            if not WINDOWS:
+                return None
+            base = getattr(self, "menu_base", None)
+            changed = menu_changed_options(base, self.settings) if base is not None else []
+            try:
+                info = os.stat(menu_file(REPO))
+                stamp = (info.st_mtime_ns, info.st_size)
+            except OSError:
+                stamp = None
+            if base is not None and not changed and not force and stamp == getattr(self, "menu_stamp", None):
+                return None
+            before = dict(self.settings)
+            result = sync_menu(self.settings, REPO, self.sync_card(), changed=changed)
+            new = result["settings"]
+            keys = {k for option in result["taken"] for k in MENU_SYNC_KEYS[option]}
+            if new.get("menu_sync") != before.get("menu_sync"):
+                keys.add("menu_sync")
+            if keys:
+                edited = self.edited_options(before) if result["taken"] else set()
+                update = {k: new[k] for k in keys}
+                self.settings.update(update)
+                try:
+                    saved = load_settings()
+                    saved.update(update)
+                    save_settings(saved)
+                except OSError as exc:
+                    self.append(t("Could not save: {error}", error=exc) + "\n")
+                for option in result["taken"]:
+                    if option not in edited:
+                        self.show_option(option)
+            if result["error"] and changed:
+                self.append(t("The F1 menu file was not updated: {error}", error=result["error"]) + "\n")
+            self.menu_base = {k: self.settings.get(k) for o, ks in MENU_SYNC_KEYS.items()
+                              for k in MENU_SYNC_DEPENDS.get(o, ks) + ks}
+            try:
+                info = os.stat(menu_file(REPO))
+                self.menu_stamp = (info.st_mtime_ns, info.st_size)
+            except OSError:
+                self.menu_stamp = None
+            return result
+
+        def edited_options(self, saved):
+            """The settings shared with F1 whose Settings control holds a value not saved yet (`saved`): the sync
+            leaves those controls as the player set them."""
+            if "rt" not in getattr(self, "vars", {}):
+                return set()
+            try:
+                now = self.settings_now()
+            except (tk.TclError, KeyError, ValueError):
+                return set(MENU_SYNC_KEYS)
+            return {o for o, keys in MENU_SYNC_KEYS.items() if any(now.get(k) != saved.get(k) for k in keys)}
+
+        def show_option(self, option):
+            """The Settings control of `option` set to the saved value (after the F1 sync took it over)."""
+            v, s = getattr(self, "vars", {}), self.settings
+            if option == "profile" and "profile" in v:
+                v["profile"].set(("s" if s["series_s"] else "x") if WINDOWS else ("x" if s["series_x"] else "s"))
+            elif option in ("dlss", "smooth_motion") and option in v:
+                v[option].set(bool(s[option]))
+            elif option == "fg_mode" and "fg_mode" in v:
+                v["fg_mode"].set(saved_fg_mode(s))
+                self.set_choice_value("frame_gen", str(s["frame_gen"]))
+            elif option == "rt" and "rt" in v:
+                v["rt"].set("hw" if s["hardware_rt"] else "off")
+            elif option in ("aspect", "present_scale"):
+                self.set_choice_value(option, s[option])
+
+        def set_choice_value(self, key, value):
+            """set_choice, adding `value` to the list when it is not one of its entries (a shape the menu saved);
+            the Fit button of Picture in the window stands for "" and "fit" alike."""
+            choices = self.choices.get(key)
+            if choices is None or key not in self.vars:
+                return
+            if value not in choices.values():
+                if key == "present_scale" and value in ("", "fit"):
+                    label = next((text for text, v in choices.items() if v in ("", "fit")), None)
+                    if label is not None:
+                        choices[label] = value
+                else:
+                    choices[value] = value
+                    control = self.controls.get(key)
+                    if isinstance(control, ttk.Combobox):
+                        control.configure(values=list(control.cget("values")) + [value])
+            self.set_choice(key, value)
+
         def render_menu_notes(self, values):
-            """The muted "F1 menu: <value>" under a Settings control whose setting the menu file also holds."""
+            """The muted "F1 menu: <value>" under a Settings control whose setting the menu file also holds, while
+            the two still disagree (menu_note with the launcher's settings); every one says so when the file is there
+            but could not be read."""
+            error = getattr(self, "menu_error", "")
             for key, label in getattr(self, "menu_notes", {}).items():
-                text = menu_note(key, values)
+                text = (t("F1 menu file not read: {error}", error=error) if error
+                        else menu_note(key, values, self.settings))
                 label.configure(text=text)
                 if text:
                     label.pack(fill="x")
@@ -6675,6 +7140,8 @@ def run_gui() -> int:
                 self.with_build_tools(lambda: self.play(diagnostic, checked=True))
                 return
             self.collect_settings()
+            # A change made in Settings without Save goes into the F1 menu's file before the script reads it.
+            self.render_menu_settings()
             if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
                 self.play_log_failed("no game folder holding " + EXPECTED_EXE + " was chosen")
                 return
@@ -8395,6 +8862,8 @@ def run_gui() -> int:
                                      else config_path()))
             except OSError as exc:
                 self.saved_var.set(t("Could not save: {error}", error=exc))
+            # What Save changed of the settings F1 has too goes into the F1 menu's file (sync_menu_now).
+            self.render_menu_settings()
             self.refresh_hint()
             if self.settings["language"] != self.language_shown:
                 if self.process is None:

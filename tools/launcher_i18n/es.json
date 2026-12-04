@@ -581,5 +581,7 @@
   "Agility SDK versions appear here once they pass an in-game run; go back to Windows if anything goes wrong.": "Las versiones del Agility SDK aparecen aquí cuando superan una prueba en el juego; vuelva a Windows si algo falla.",
   "Experimental: it stuttered on an RTX 3090. Go back if anything goes wrong.": "Experimental: dio tirones en una RTX 3090. Vuelva atrás si algo falla.",
   "Preview: may break anything. Go back if needed.": "Versión preliminar: puede romper cualquier cosa. Vuelva atrás si hace falta.",
-  "This preview needs Windows Developer Mode (Settings → System → For developers).": "Esta versión preliminar requiere el modo de desarrollador de Windows (Configuración → Sistema → Para programadores)."
+  "This preview needs Windows Developer Mode (Settings → System → For developers).": "Esta versión preliminar requiere el modo de desarrollador de Windows (Configuración → Sistema → Para programadores).",
+  "F1 menu file not read: {error}": "Archivo del menú F1 no leído: {error}",
+  "The F1 menu file was not updated: {error}": "El archivo del menú F1 no se actualizó: {error}"
 }
