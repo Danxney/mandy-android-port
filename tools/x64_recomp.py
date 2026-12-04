@@ -148,7 +148,7 @@ PRIMARY.update({
     0xD0: ("grp2", "Eb 1"), 0xD1: ("grp2", "Ev 1"), 0xD2: ("grp2", "Eb c"), 0xD3: ("grp2", "Ev c"),
     0xD4: ("aam", "invalid"), 0xD5: ("aad", "invalid"), 0xD6: ("salc", "invalid"), 0xD7: ("xlat", ""),
     0xE0: ("loopne", "Jb"), 0xE1: ("loope", "Jb"), 0xE2: ("loop", "Jb"), 0xE3: ("jcxz", "Jb"),
-    0xE4: ("in", "sys"), 0xE5: ("in", "sys"), 0xE6: ("out", "sys"), 0xE7: ("out", "sys"),
+    0xE4: ("in", "Ab Ib"), 0xE5: ("in", "Av Ib"), 0xE6: ("out", "Ib Ab"), 0xE7: ("out", "Ib Av"),
     0xE8: ("call", "Jz"), 0xE9: ("jmp", "Jz"), 0xEA: ("jmpf", "invalid"), 0xEB: ("jmp", "Jb"),
     0xEC: ("in", "sys"), 0xED: ("in", "sys"), 0xEE: ("out", "sys"), 0xEF: ("out", "sys"),
     0xF1: ("int1", ""), 0xF4: ("hlt", ""), 0xF5: ("cmc", ""),
@@ -181,6 +181,9 @@ OF = {
     0xA0: ("pushseg", "fs"), 0xA1: ("popseg", "fs"), 0xA8: ("pushseg", "gs"), 0xA9: ("popseg", "gs"),
     0xA2: ("cpuid", "sys"),
     0xA3: ("bt", "Ev Gv"), 0xAB: ("bts", "Ev Gv"), 0xB3: ("btr", "Ev Gv"), 0xBB: ("btc", "Ev Gv"),
+    # double-precision shifts: decoded for their length, no emitter yet (reported unhandled)
+    0xA4: ("shld", "Ev Gv Ib"), 0xA5: ("shld", "Ev Gv c"),
+    0xAC: ("shrd", "Ev Gv Ib"), 0xAD: ("shrd", "Ev Gv c"),
     0xAF: ("imul", "Gv Ev"), 0xBC: ("bsf", "Gv Ev"), 0xBD: ("bsr", "Gv Ev"),
     0xB0: ("cmpxchg", "Eb Gb"), 0xB1: ("cmpxchg", "Ev Gv"),
     0xB8: ("popcnt_jmpe", "Gv Ev"), 0xB9: ("ud1", "Ev"), 0xBA: ("grp8", "Ev Ib"),
@@ -203,10 +206,13 @@ for _i in range(8):
     OF[0xC8 + _i] = ("bswap", "Ov")
 
 _OF_SIMD_IMM8 = {0x70, 0x71, 0x72, 0x73, 0xC2, 0xC4, 0xC5, 0xC6}
+# 7C/7D (haddp*/hsubp*), D0 (addsubp*), D7 (pmovmskb), E6 (cvt*dq2pd/pd2dq), E7 (movntdq),
+# F0 (lddqu) and F7 (maskmovdqu) are ModRM forms the ranges below skip.
 _OF_SIMD_NORM = (list(range(0x10, 0x18)) + list(range(0x28, 0x30)) + [0x50] +
-                 list(range(0x51, 0x6E)) + [0x6E, 0x6F, 0x74, 0x75, 0x76, 0x7E, 0x7F, 0xD6] +
-                 list(range(0xD1, 0xD6)) + list(range(0xD8, 0xE0)) + list(range(0xE0, 0xE6)) +
-                 list(range(0xE8, 0xF0)) + list(range(0xF1, 0xF7)) + list(range(0xF8, 0xFF)))
+                 list(range(0x51, 0x6E)) + [0x6E, 0x6F, 0x74, 0x75, 0x76, 0x7C, 0x7D, 0x7E, 0x7F, 0xD6] +
+                 list(range(0xD1, 0xD6)) + [0xD0, 0xD7] + list(range(0xD8, 0xE0)) +
+                 list(range(0xE0, 0xE6)) + [0xE6, 0xE7] + list(range(0xE8, 0xF0)) +
+                 [0xF0] + list(range(0xF1, 0xF7)) + [0xF7] + list(range(0xF8, 0xFF)))
 for _op in _OF_SIMD_NORM:
     OF.setdefault(_op, ("simd", "V W"))
 for _op in _OF_SIMD_IMM8:
@@ -215,6 +221,11 @@ OF[0x6E] = ("movd", "V Ed")
 OF[0x7E] = ("movd", "Ed V")
 
 _VEX_IMM8_MAP1 = {0x70, 0x71, 0x72, 0x73, 0xC2, 0xC4, 0xC5, 0xC6}
+# VEX.128/256.0F.WIG 77 (vzeroupper / vzeroall) is the one map-1 VEX opcode with no ModRM byte
+# at all: the ModRM byte the other map-1 forms read is really the next instruction.
+# tools/gdk_runtime_calls.py makes the same exception for it (see its decoder), and
+# tests/test_gdk_runtime_calls.py pins the length of C5 F8 77 at 3.
+_VEX_NO_MODRM_MAP1 = {0x77}
 
 
 class Insn:
@@ -561,6 +572,9 @@ def decode_one(buf, pos, end, addr):
     if pos >= end:
         raise DecodeError("truncated prefixes")
 
+    # VEX and EVEX are prefixes, so the opcode they introduce is required: a buffer that ends inside
+    # one is a truncated instruction, like a lone REX byte below, and must raise DecodeError instead
+    # of reading the opcode past `end`.
     vex = None
     b0 = buf[pos]
     if b0 == 0x62 and pos + 3 < end:
@@ -570,6 +584,8 @@ def decode_one(buf, pos, end, addr):
                    "r": (~p0 >> 7) & 1, "x": (~p0 >> 6) & 1, "b": (~p0 >> 5) & 1,
                    "w": (p1 >> 7) & 1, "vvvv": (~p1 >> 3) & 0xF, "pp": p1 & 3}
             pos += 4
+            if pos >= end:
+                raise DecodeError("truncated after evex prefix")
             b0 = buf[pos]
     elif b0 in (0xC4, 0xC5) and pos + 1 < end:
         if b0 == 0xC5:
@@ -578,11 +594,17 @@ def decode_one(buf, pos, end, addr):
                    "w": 0, "vvvv": (~b1 >> 3) & 0xF, "pp": b1 & 3}
             pos += 2
         else:
+            # The three-byte VEX form reads two payload bytes, so the two-byte check above is not
+            # enough for it.
+            if pos + 2 >= end:
+                raise DecodeError("truncated after vex prefix")
             b1, b2 = buf[pos + 1], buf[pos + 2]
             vex = {"evex": False, "map": b1 & 0x1F, "r": (~b1 >> 7) & 1,
                    "x": (~b1 >> 6) & 1, "b": (~b1 >> 5) & 1,
                    "w": (b2 >> 7) & 1, "vvvv": (~b2 >> 3) & 0xF, "pp": b2 & 3}
             pos += 3
+        if pos >= end:
+            raise DecodeError("truncated after vex prefix")
         b0 = buf[pos]
 
     rex = 0
@@ -610,7 +632,10 @@ def decode_one(buf, pos, end, addr):
     if vex is not None:
         omap = vex["map"]
         if omap == 1:
-            spec = ("simd", "V W Ib") if op in _VEX_IMM8_MAP1 else ("simd", "V W")
+            if op in _VEX_NO_MODRM_MAP1:
+                spec = ("simd", "")
+            else:
+                spec = ("simd", "V W Ib") if op in _VEX_IMM8_MAP1 else ("simd", "V W")
         elif omap == 2:
             spec = ("simd", "V W")
         elif omap == 3:
@@ -665,6 +690,12 @@ def decode_one(buf, pos, end, addr):
                 ins.unknown, ins.mnem = True, f"op0f_{op:02x}"
                 ins.size = pos - start
                 return ins
+            if op == 0x78 and (rep == "f2" or opsize):
+                # SSE4a: F2 0F 78 /r ib ib (insertq) and 66 0F 78 /0 ib ib (extrq) each
+                # read two imm8 bytes, not the one the 0F entry gives.  Without a
+                # mandatory prefix 0F 78 is Intel VMREAD, which this decoder does not
+                # model anyway, so it keeps the entry.
+                spec = spec[0], "Ev Ib Ib"
         mnem, opspec = spec
     else:
         spec = PRIMARY.get(op)
@@ -689,6 +720,10 @@ def decode_one(buf, pos, end, addr):
         ins.mnem, ins.kind, ins.error = "invalid", "invalid", "invalid opcode"
         ins.size = pos - start
         return ins
+    if mnem == "xchg" and opspec in ("Oq Oq", "Oq Rq"):
+        opspec = "Ov Av"
+    elif mnem == "movnti":
+        opspec = "Eq Gq" if rexw else "Ed Gd"
     return _finish(buf, pos, end, ins, start, mnem, opspec, state, addr, opcode_byte)
 
 
@@ -1282,7 +1317,7 @@ class Asm:
         self._csel(0x9A800400, rd, rn, rm, cond, sf)
 
     def csinv(self, rd, rn, rm, cond, sf=1):
-        self._csel(0x9A808000, rd, rn, rm, cond, sf)
+        self._csel(0xDA800000, rd, rn, rm, cond, sf)
 
     def cset(self, rd, cond, sf=1):
         self.csinc(rd, 31, 31, INV[cond], sf)
@@ -2026,6 +2061,13 @@ class FunctionTranslator:
         a.movz(T0, kind, 0, sf=0)
         a.bl("rt_mkflags")
 
+    def _ensure_eflags(self, ins):
+        prod = self.arm_path.get(ins.addr)
+        if prod is None or prod.mnem in ("popf", "sahf") or prod.addr in self.mat:
+            return
+        kind = 2 if prod.mnem in LOGIC_KIND else (1 if prod.mnem in SUB_KIND else 0)
+        self._mkflags(kind)
+
     # -- condition emission ----------------------------------------------------
     # arm cond encodings for a cc given the producer mnemonic. Values:
     #   "eq"..  single arm cond, "al" always, None = never taken,
@@ -2210,7 +2252,7 @@ class FunctionTranslator:
                 a.bfi(T1, T0, 0, 8)                # low byte := ah flag bits
                 a.stur(T1, CTX_REG, CTX_EFLAGS, size=8)
             else:
-                self._mkflags(0)
+                self._ensure_eflags(ins)
                 a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
                 a.bfi(GMAP[0], T0, 8, 8)
             self.arm_path[ins.addr] = ins
@@ -2417,8 +2459,6 @@ class FunctionTranslator:
         m = ins.mnem
         dst, src = ins.ops
         sz = self._op_size(dst)
-        if sz < 4:
-            raise UnhandledInsn(ins, f"{m} size {sz}")
         sf = 1 if sz == 8 else 0
         # normalize arm C to the value adcs/sbcs needs:
         #   adc wants arm C = x86 CF, sbb wants arm C = !x86 CF (borrow).
@@ -2434,9 +2474,24 @@ class FunctionTranslator:
             if m == "sbb":
                 a.eor_i(T3, T3, 1, sf=0)
         a.cmp(T3, 1, sf=0)                      # arm C := prepared carry-in
-        self._load(ins, src, T1)
-        self._load(ins, dst, T0)
+        self._load(ins, src, T1, as_size=sz)
+        self._load(ins, dst, T0, as_size=sz)
+        need = self.needed.get(ins.addr, set())
+        if "A" in need or ins.addr in self.mat:
+            a.stur(T0, CTX_REG, CTX_A, size=8)
+            a.stur(T1, CTX_REG, CTX_B, size=8)
+        sh = (32 - sz * 8) if sz < 4 else 0
+        if sh:
+            a.lsl(T0, T0, sh, sf=0)
+            a.lsl(T1, T1, sh, sf=0)
+            # Fill low `sh` bits of T1 iff x86 CF=1 so ADCS/SBCS propagates carry/borrow into bit `sh`
+            # with exact 8/16-bit N, Z, C, V flags and zero low `sh` bits in the widened result.
+            a.csetm(T2, "cs" if m == "adc" else "cc", sf=0)
+            a.lsr(T2, T2, sz * 8, sf=0)
+            a.orr_r(T1, T1, T2, sf=0)
         (a.adcs if m == "adc" else a.sbcs)(T0, T0, T1, sf)
+        if sh:
+            a.lsr(T0, T0, sh, sf=0)
         self._store(ins, dst, T0)
         self._stash_res(ins, T0)
         self._maybe_mkflags(ins)
@@ -2477,6 +2532,11 @@ class FunctionTranslator:
             self._load(ins, src, T0)
             a.sxtw(T0, T0)
             self._store(ins, dst, T0)
+        elif m == "movnti":
+            if dst[0] != "m":
+                raise UnhandledInsn(ins, "movnti non-memory")
+            self._load(ins, src, T0)
+            self._store(ins, dst, T0)
         else:
             raise UnhandledInsn(ins, m)
 
@@ -2509,7 +2569,7 @@ class FunctionTranslator:
             else:
                 self._store(ins, op, T0)
         elif m == "pushf":
-            self._mkflags(0)
+            self._ensure_eflags(ins)
             a.ldur(T0, CTX_REG, CTX_EFLAGS, size=8)
             a.orr_i(T0, T0, 2, sf=0)
             a.ldr(T1, CTX_REG, CTX_DF, size=4)

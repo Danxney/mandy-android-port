@@ -57,7 +57,12 @@ const ITEMS: &[Item] = &[
     Item { var: "LEONIDA_UPSCALE", label: "UPSCALER", values: &[("dlss", "DLSS"), ("stretch", "STRETCH"), ("", "GAME OWN (S: FSR SLOW)")], live: false },
     // DLSS's mode is its render height: of the output's lines 2/3 (quality), 0.6 (balanced), 1/2 (performance), 1/3
     // (ultra performance). Unset: Series S renders its own 2/3; the launcher gives Series X 2/3 with DLSS.
-    Item { var: "LEONIDA_RENDER_SCALE", label: "RENDER SCALE (DLSS MODE)", values: &[("", "GAME"), ("0.6667", "0.667 QUALITY"), ("0.6", "0.6 BALANCED"), ("0.5", "0.5 PERFORMANCE"), ("0.3333", "0.333 ULTRA PERF."), ("0.75", "0.75")], live: false },
+    // 1 is what -Resolution makes at the output's own height (1440 on Series X). On Series S it ended the title at
+    // its own breakpoint on the loading screen (2026-12-01, RTX 3060), hence the note.
+    Item { var: "LEONIDA_RENDER_SCALE", label: "RENDER SCALE (DLSS MODE)", values: &[("", "GAME"), ("0.6667", "0.667 QUALITY"), ("0.6", "0.6 BALANCED"), ("0.5", "0.5 PERFORMANCE"), ("0.3333", "0.333 ULTRA PERF."), ("0.75", "0.75"), ("1", "1 NATIVE (SERIES X)")], live: false },
+    // The lowest scale of the title's own dynamic resolution (-Lowest; the loader's hooks.rs): it picks the scale
+    // above it by itself. The render scale above wins over it when both are set.
+    Item { var: "LEONIDA_RENDER_SCALE_MIN", label: "LOWEST SCALE (DYNAMIC RES)", values: &[("", "GAME"), ("0.75", "0.75 (1080 OF 1440)"), ("0.6667", "0.667"), ("0.5", "0.5")], live: false },
     // On Series X the launcher turns DLSS on with it: the generator's depth and motion vectors come from that upscale.
     Item { var: "LEONIDA_FRAME_GEN", label: "FRAME GEN (NOT WITH RAY TR.)", values: &[("", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // Leonida: AMD's FSR 3 frame generation (crate::fsr), 2X, for cards without DLSS frame generation (RTX 20 and 30).
@@ -73,6 +78,8 @@ const ITEMS: &[Item] = &[
     // The title's own pace is 60 with the loader's frame-rate patch (`leonida-loader`'s `vipatch.rs`), which is always on.
     Item { var: "LEONIDA_FPS_CAP", label: "FRAME RATE CAP", values: &[("", "GAME (60)"), ("30", "30"), ("60", "60"), ("120", "120"), ("0", "NONE")], live: true },
     Item { var: "LEONIDA_BVH_BUILDER", label: "RAY TRACING (REAL LIGHTING)", values: &[("", "OFF"), ("1", "ON")], live: false },
+    // A trial, off by default (`crate::hwrt`): the rays on the card's ray tracing cores, in place of the line above.
+    Item { var: "LEONIDA_HW_RT", label: "HARDWARE RAY TRACING (TRIAL)", values: &[("", "OFF"), ("1", "ON")], live: false },
     Item { var: "LEONIDA_DLSS_PRESET", label: "DLSS MODEL", values: &[("", "DEFAULT (K)"), ("K", "K TRANSFORMER"), ("J", "J TRANSFORMER"), ("M", "M TRANSFORMER"), ("L", "L TRANSFORMER")], live: false },
     Item { var: "LEONIDA_DLSS_SHARPNESS", label: "DLSS SHARPNESS", values: &[("0", "0"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1", "1")], live: true },
     Item { var: "LEONIDA_MENU_SMOOTH_MOTION", label: "SMOOTH MOTION", values: &[("1", "ON"), ("0", "OFF")], live: false },
@@ -445,17 +452,12 @@ impl Menu {
             self.note = "SAVED. RESTART PLAY.PS1 YOURSELF".to_owned();
             return;
         };
-        let play = play.to_string_lossy().replace('\'', "''");
         let args = get("LEONIDA_MENU_ARGS");
-        let command = format!("Start-Sleep 3; & '{play}' {args}");
         const CREATE_NEW_CONSOLE: u32 = 0x10;
-        match std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command])
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-        {
+        let mut restart = restart_process(&play, &args);
+        match restart.creation_flags(CREATE_NEW_CONSOLE).spawn() {
             Ok(_) => {
-                tracing::info!(command, "settings menu: restarting");
+                tracing::info!(?restart, "settings menu: restarting");
                 // Ended at once: std::process::exit runs the DLLs' unloading, and with Streamline
                 // loaded that never came back (11/26: a windowless leftover with one thread
                 // and 27 GB, which also kept the new build from being put in place).
@@ -595,6 +597,17 @@ impl Menu {
     }
 }
 
+fn restart_process(play: &std::ffi::OsStr, args: &str) -> std::process::Command {
+    // PowerShell reads several typographic apostrophes as quotes in source text.
+    // The call operator takes the exact script path from the child environment.
+    let command = format!("Start-Sleep 3; & $env:LEONIDA_MENU_PLAY {args}");
+    let mut restart = std::process::Command::new("powershell.exe");
+    restart
+        .env("LEONIDA_MENU_PLAY", play)
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command]);
+    restart
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -625,5 +638,58 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    #[test]
+    fn restart_passes_the_launcher_path_through_the_environment() {
+        use std::ffi::OsStr;
+
+        let path = OsStr::new("C:\\Mandy’s checkout\\play-nvidia.ps1");
+        let restart = restart_process(path, "-MenuRestart -NoDlss");
+        assert!(restart
+            .get_envs()
+            .any(|(name, value)| name == "LEONIDA_MENU_PLAY" && value == Some(path)));
+        assert_eq!(
+            restart.get_args().last(),
+            Some(OsStr::new("Start-Sleep 3; & $env:LEONIDA_MENU_PLAY -MenuRestart -NoDlss")),
+        );
+    }
+
+    #[test]
+    fn restart_runs_the_launcher_script_from_a_quoted_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = directory.path().join("Mandy’s checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        let script = checkout.join("play nvidia.ps1");
+        let result = directory.path().join("restart-result.txt");
+        std::fs::write(
+            &script,
+            r#"param([switch]$MenuRestart, [switch]$NoDlss)
+if (-not ($MenuRestart -and $NoDlss)) { exit 19 }
+[IO.File]::WriteAllText($env:RESTART_TEST_RESULT, $PSCommandPath)
+"#,
+        )
+        .unwrap();
+
+        let output = match restart_process(script.as_os_str(), "-MenuRestart -NoDlss")
+            .env("RESTART_TEST_RESULT", &result)
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("Windows PowerShell is unavailable; restart execution was skipped");
+                return;
+            }
+            Err(error) => panic!("could not start PowerShell: {error}"),
+        };
+        assert!(
+            output.status.success(),
+            "PowerShell: {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let ran = std::fs::read_to_string(result).expect("the launcher recorded its own path");
+        assert_eq!(std::fs::canonicalize(ran).unwrap(), std::fs::canonicalize(script).unwrap());
     }
 }

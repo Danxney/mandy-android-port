@@ -67,6 +67,31 @@ fn is_depth_companion(stencil: &View, depth: &View) -> bool {
         && s[7] == d[7]
 }
 
+/// The host topology a title's draws with `topology` go out with: the
+/// console's rectangles, fans, loops and quads as triangle lists.
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => 4,
+        t => t,
+    }
+}
+
+/// The device-local buffer mesh programs run as compute write to
+/// ([`leonida_shader::emit::MESH_OUT_BYTES`], made once; it starts and ends
+/// each use in the common state).
+fn mesh_buffer() -> Option<ID3D12Resource> {
+    static BUFFER: std::sync::Mutex<Option<ID3D12Resource>> = std::sync::Mutex::new(None);
+    let mut held = BUFFER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(b) = held.as_ref() {
+        return Some(b.clone());
+    }
+    let size = u64::from(leonida_shader::emit::MESH_OUT_BYTES);
+    let b = crate::host::host()?.uav_buffer(size)?;
+    tracing::info!(mib = size >> 20, "mesh buffer (mesh programs run as compute)");
+    *held = Some(b.clone());
+    Some(b)
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -861,14 +886,39 @@ fn batch_stale(mode: u8, wrote: bool, in_list: impl FnOnce() -> bool, since: imp
 /// an offset the program computes or past the first of a range; no until a thread of its own
 /// has looked). `builder`: it is the structure builder's, whose stores are not declared while it
 /// is quarantined.
+///
+/// With [`heap_reads_declared`] a stage that picks views from the heap is asked like any other:
+/// `stores_bound` already says no of every store through a view it did not find at a fixed place
+/// of a table or around a root view, a view picked from the heap among them, so what is left out
+/// of the rule is only a program that reads through such views (the 1,004 `CS_RaytracingResolve`
+/// hit programs, whose material data is bindless).
 fn stores_declared(p: &HostPipeline, builder: bool) -> bool {
+    let heap_reads = heap_reads_declared();
     !builder
         && p.stages.iter().all(|stage| {
             let t = stage.translated();
             !t.stores
-                || (!(t.stores_past_views || t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES))
+                || (!(t.stores_past_views
+                    || (!heap_reads && t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES)))
                     && crate::pipeline::stores_bound(&stage.shader, t))
         })
+}
+
+/// Whether a program that picks buffer views from the heap by an index it computes keeps a batch of
+/// indirect records open past it when every store it makes goes through views its bind declares
+/// ([`stores_declared`], `LEONIDA_INDIRECT_BATCH=4`): on unless `LEONIDA_BATCH_HEAP_READS=0`
+/// (nameable in `LEONIDA_AB`). Off, any such program ends the batch, as it did before.
+///
+/// Standing at the waterside save, Series X, 1,080 to 1,440 lines, no generated frames, RTX 4060 Ti
+/// 16 GB (2026-12-01): 175 to 186 batch passes a frame with it against 928 without (run d311
+/// against d275, `LEONIDA_BATCH_WHY`): what ended them, 793 a frame "views picked from the heap"
+/// (the meshlet culling passes and the 934 `CS_RaytracingResolve` dispatches a frame), is 8; the
+/// culling passes, which store through views their binds declare, end a batch for the records
+/// they wrote (44 to 47 a frame, 27 before). By turns of 4 s (run d310, 53 phases): the frame's
+/// median -2.11 +-0.69 ms, means -1.86 +-0.86, the card busy -3.67 +-0.43, the submitting thread
+/// +0.48 +-0.73.
+fn heap_reads_declared() -> bool {
+    crate::toggled!("LEONIDA_BATCH_HEAP_READS")
 }
 
 /// Diagnostics: why [`stores_declared`] says no of `p`, for the first stage that stores.
@@ -888,11 +938,16 @@ fn undeclared_why(p: &HostPipeline, builder: bool) -> &'static str {
         if t.stores_past_views {
             return "scalar stores or code not known";
         }
-        if t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES) {
+        let picks = t.host.root_srvs.contains(&leonida_shader::emit::SLOT_STRIDES);
+        if picks && !heap_reads_declared() {
             return "views picked from the heap";
         }
         if !crate::pipeline::stores_bound(&stage.shader, t) {
-            return "a view not declared at its bind, or not looked at yet";
+            return if picks {
+                "views picked from the heap, stores not all through declared views or not looked at yet"
+            } else {
+                "a view not declared at its bind, or not looked at yet"
+            };
         }
     }
     "?"
@@ -948,7 +1003,7 @@ pub(crate) fn batch_why_line(frames: f64) {
         "  shaders looked at since: {} store through bound views alone, {} not; ended for undeclared stores: {}",
         said[0],
         said[1],
-        undeclared.iter().take(8).map(|(name, n)| format!("{name} {:.1}", *n as f64 / frames)).collect::<Vec<_>>().join(", ")
+        undeclared.iter().take(16).map(|(name, n)| format!("{name} {:.1}", *n as f64 / frames)).collect::<Vec<_>>().join(", ")
     );
     let pairs = BATCH_PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
     let mut pairs: Vec<_> = pairs.into_iter().collect();
@@ -1080,6 +1135,10 @@ pub(crate) struct State {
     heaps: [usize; 2],
     graphics: Vec<Root>,
     compute: Vec<Root>,
+    /// While a mesh program runs as compute (`D3D12-MESH-COMPUTE-FALLBACK`):
+    /// its root arguments are the title's graphics ones, bound on the
+    /// compute side.
+    title_side_graphics: bool,
     vertex: [VertexView; 32],
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
@@ -2455,14 +2514,10 @@ impl State {
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         self.topology = topology;
         self.topology_set = true;
-        let host = match topology {
-            RECTANGLES => 4,
-            TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-                once!(topology, "console topology drawn as a triangle list");
-                4
-            }
-            t => t,
-        };
+        if matches!(topology, TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP) {
+            once!(topology, "console topology drawn as a triangle list");
+        }
+        let host = host_topology(topology);
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -3081,6 +3136,21 @@ impl State {
         self.views_untold = false;
         // (Clears the cache if the switch changed since the last call.)
         self.cache.sync();
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`). Primed before the textures picked
+        // by index are brought up to date: that pass reads a picked view of
+        // this target through `readable` too, and the state it leaves has to
+        // keep `SHADER_RESOURCE` (`State::prepare_for`).
+        // The bake list runs that same pass (`early_textures` → `heap_textures`
+        // on `bake_list`), so it can now record the combined-state barrier for
+        // this target too: the same state, tracked per list, and the draw's own
+        // list gets its transition in `prepare_for`.
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -3137,14 +3207,6 @@ impl State {
             self.host_roots = [0; 2];
             self.cache.heaps_changed();
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -3253,6 +3315,10 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for (at, &(slot, param)) in views.iter().enumerate() {
+                    if srv && slot == leonida_shader::emit::SLOT_MESH_IN {
+                        // Ours: the mesh buffer, bound by `mesh_as_compute`.
+                        continue;
+                    }
                     if srv && slot == leonida_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -3282,6 +3348,39 @@ impl State {
                             // heap the list holds.
                             Some(gpu) => self.put_view(l, compute, crate::rootcache::Kind::Srv, param, gpu),
                             None => once!("a shader inspects table view kinds without a view heap set"),
+                        }
+                        continue;
+                    }
+                    #[cfg(windows)]
+                    if srv
+                        && (leonida_shader::emit::SLOT_TLAS_BASE..=leonida_shader::emit::SLOT_TLAS_MAX)
+                            .contains(&slot)
+                    {
+                        // Ours (`LEONIDA_HW_RT=1`): the host structure of the
+                        // console structure whose address is in the buffer
+                        // descriptor the title's table holds there (an empty
+                        // structure until it is built: every ray misses).
+                        // (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 61e389e0.)
+                        let console_va = t
+                            .host
+                            .ray_queries
+                            .tlas_srvs
+                            .iter()
+                            .find(|&&(s, _, _)| s == slot)
+                            .map_or(0, |&(_, table, dword)| self.view_address(compute, table, dword));
+                        let gpu = crate::hwrt::tlas_gpu_va(list, console_va);
+                        if gpu == 0 {
+                            once!(slot, "a ray query without hardware ray tracing on: the dispatch is dropped");
+                            return false;
+                        }
+                        // SAFETY: an open list; `tlas_gpu_va` keeps the host
+                        // structure on it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootShaderResourceView(param, gpu);
+                            } else {
+                                l.SetGraphicsRootShaderResourceView(param, gpu);
+                            }
                         }
                         continue;
                     }
@@ -3322,6 +3421,10 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == leonida_shader::emit::SLOT_MESH_OUT {
+                    // Ours: the mesh buffer, bound by `mesh_as_compute`.
+                    continue;
+                }
                 if slot == leonida_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -4873,6 +4976,11 @@ impl State {
                 DISPATCH_SIZES[6].fetch_add(1, Ordering::Relaxed);
             }
         }
+        if crate::hwrt::active()
+            && let Some(s) = p.stages.first()
+        {
+            crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.dispatched(p);
@@ -5252,6 +5360,129 @@ impl State {
         )
     }
 
+    /// `D3D12-MESH-COMPUTE-FALLBACK`: `x` groups of a mesh pipeline on a host
+    /// without mesh shaders. The mesh program runs as compute with the
+    /// title's graphics root arguments, writing each group's outputs to the
+    /// mesh buffer; the pipeline then draws them as a triangle list of
+    /// `x * max_primitives * 3` vertices through its pass-through vertex
+    /// shader. The buffer starts and ends each use in the common state, so
+    /// every list finds it there.
+    fn mesh_as_compute(&mut self, list: &HostList, x: u32, p: &crate::pipeline::host::HostPipeline, mode: u8) -> bool {
+        let Some(mc) = p.mesh_compute.as_deref() else {
+            return false;
+        };
+        // Groups past the buffer's slots (`MeshOut::groups_cap`) draw nothing.
+        if x > mc.layout.groups_cap() {
+            once!(x, cap = mc.layout.groups_cap(), "a mesh dispatch of more groups than the mesh buffer holds: the rest draw nothing");
+        }
+        let n = x.min(65_535);
+        if n == 0 {
+            return true;
+        }
+        let Some(buffer) = mesh_buffer() else {
+            once!("no mesh buffer: the mesh draw is dropped");
+            return false;
+        };
+        self.title_side_graphics = true;
+        let bound = self.bind(list, &mc.cs, true);
+        self.title_side_graphics = false;
+        if !bound {
+            return false;
+        }
+        let run = self.mesh_run(list, &buffer, mc);
+        // SAFETY: an open list, a live buffer and the compute pipeline bound.
+        let drawn = unsafe {
+            run.direct(n, || {
+                // The compute pipeline took the list's pipeline slot.
+                self.host_pipeline = 0;
+                let drawn = self.prepare_for(list, false, true);
+                if drawn {
+                    self.mesh_scissor(list, true, mode);
+                }
+                drawn
+            })
+        };
+        if drawn {
+            self.mesh_scissor(list, false, mode);
+        }
+        list.keep(&buffer);
+        drawn
+    }
+
+    /// The recorder of a mesh run on `list` ([`crate::mesh_fallback`]): it
+    /// sets the title's topology again after its triangle list, for the
+    /// title's next draw.
+    fn mesh_run<'a>(
+        &self,
+        list: &'a HostList,
+        buffer: &'a ID3D12Resource,
+        mc: &crate::pipeline::host::MeshCompute,
+    ) -> crate::mesh_fallback::MeshRun<'a> {
+        crate::mesh_fallback::MeshRun {
+            list: &list.list,
+            buffer,
+            out_param: mc.out_param,
+            in_param: mc.in_param,
+            max_primitives: mc.layout.max_primitives,
+            groups_cap: mc.layout.groups_cap(),
+            restore: self
+                .topology_set
+                .then(|| windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(host_topology(self.topology) as i32)),
+        }
+    }
+
+    /// [`Self::mesh_as_compute`] for one indirect record: the record's
+    /// `(x, y, z)` is a dispatch's arguments as it stands (`stride` apart),
+    /// so the compute pipeline runs it as recorded; its groups raise the
+    /// buffer header's instance count, and the draw reads the header's
+    /// arguments (`3 * max_primitives` vertices, one instance a group).
+    fn mesh_indirect_as_compute(
+        &mut self,
+        list: &HostList,
+        p: &crate::pipeline::host::HostPipeline,
+        (arguments, at, stride): (&ID3D12Resource, u64, u32),
+        count: Option<(&ID3D12Resource, u64)>,
+        mode: u8,
+    ) -> bool {
+        let Some(mc) = p.mesh_compute.as_deref() else {
+            return false;
+        };
+        let (Some(dispatch), Some(draw)) = (host_signature(2, stride), host_signature(0, 16)) else {
+            return false;
+        };
+        let Some(buffer) = mesh_buffer() else {
+            once!("no mesh buffer: the mesh draw is dropped");
+            return false;
+        };
+        self.title_side_graphics = true;
+        let bound = self.bind(list, &mc.cs, true);
+        self.title_side_graphics = false;
+        if !bound {
+            return false;
+        }
+        let run = self.mesh_run(list, &buffer, mc);
+        // SAFETY: an open list, live buffers and the compute pipeline bound.
+        let drawn = unsafe {
+            run.indirect(&dispatch, &draw, (arguments, at), count, || {
+                self.host_pipeline = 0;
+                let drawn = self.prepare_for(list, false, true);
+                if drawn {
+                    self.mesh_scissor(list, true, mode);
+                }
+                drawn
+            })
+        };
+        let Some(drawn) = drawn else {
+            once!("a list without WriteBufferImmediate: the mesh draw is dropped");
+            return false;
+        };
+        if drawn {
+            self.mesh_scissor(list, false, mode);
+        }
+        list.keep(&buffer);
+        drawn
+    }
+
     /// A mesh draw under `LEONIDA_MESH_TEST=scissor` rasterises one pixel:
     /// the scissors before it (`on`), the title's after it. `mode`: [`mesh_test`] as it was
     /// for the draw (taken once, so that the title's scissors come back whatever a switch by
@@ -5280,6 +5511,20 @@ impl State {
         if held {
             crate::drops::begin();
             crate::drops::note(Why::SkipList);
+        }
+        // Without mesh shaders: the program as compute, its output drawn.
+        let fallback = crate::pipeline::host_pipeline_for(self.pipeline as This, &self.target_formats)
+            .filter(|p| p.mesh_compute.is_some());
+        if let Some(p) = fallback {
+            let ran = !held && self.mesh_as_compute(list, x, p, mode);
+            if ran {
+                self.drew_mesh_as_compute(p);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                crate::drops::count_noted(Kind::Draw, Why::Other);
+            }
+            return;
         }
         let ran = !held
             && self.prepare_for(list, false, true)
@@ -5383,7 +5628,7 @@ impl State {
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
+        if compute && !self.title_side_graphics {
             &self.compute
         } else {
             &self.graphics
@@ -6270,6 +6515,16 @@ impl State {
         }
     }
 
+    /// [`Self::drew`] for a mesh pipeline run as compute and a draw: the
+    /// mesh program's own stores (to title buffers; its outputs to the mesh
+    /// buffer are not counted) as well as the draw's.
+    fn drew_mesh_as_compute(&mut self, p: &HostPipeline) {
+        self.drew(Some(p));
+        if let Some(mc) = p.mesh_compute.as_deref() {
+            self.drew(Some(&mc.cs));
+        }
+    }
+
     /// A draw with the pipeline `p` was recorded (as [`State::buffers_written`]
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
@@ -6616,6 +6871,19 @@ impl State {
             ));
             return false;
         }
+        // `D3D12-MESH-COMPUTE-FALLBACK`: the pipeline is a compute and a
+        // graphics one, not a mesh pipeline, so the title's indirect mesh
+        // dispatch cannot run as recorded (the host loses the device when it
+        // is: 2026-11-28, GTX 1050 Ti).
+        // So it runs as compute and a draw (`mesh_indirect_as_compute`), one
+        // record at a time.
+        // shortcut: several records a call (each would fill the same slots)
+        // are left out.
+        if kind == MESH && p.mesh_compute.is_some() && max != 1 {
+            once!(max, "an indirect mesh dispatch of several records without mesh shaders is left out");
+            why("an indirect mesh dispatch of several records without mesh shaders");
+            return false;
+        }
         // A program run several console groups to a host group takes the console's grid from
         // root constants the records carry (`crate::indirect::bound_packed`).
         if kind == DISPATCH && pack_broken(p) {
@@ -6639,16 +6907,20 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+        // A mesh program run as compute needs no host signature of its own
+        // (`mesh_indirect_as_compute` makes its own of a dispatch and a
+        // draw), and a host without mesh shaders may refuse a mesh one.
+        let as_compute = kind == MESH && p.mesh_compute.is_some();
+        let signature = (matches!(kind, DRAW | INDEXED | DISPATCH | MESH) && !as_compute)
             .then(|| match pack {
                 Some(pack) => pack_signature(&p.root, pack),
                 None => host_signature(kind, stride),
             })
-            .flatten()
-        else {
+            .flatten();
+        if signature.is_none() && !as_compute {
             why("no host signature");
             return false;
-        };
+        }
         let mode = if kind == MESH { mesh_test() } else { 0 };
         if kind == MESH && (mode == 1 || !mesh_kept(self.pipeline)) {
             crate::drops::note(Why::SkipList);
@@ -6772,6 +7044,22 @@ impl State {
                 });
                 (bounded, 0)
             }
+        };
+        if as_compute {
+            let counted = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+            let ran = self.mesh_indirect_as_compute(list, p, (&bounded, at, stride), counted, mode);
+            if ran {
+                self.drew_mesh_as_compute(p);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::drops::note(Why::BindFailed);
+                why("the mesh program as compute did not run");
+            }
+            return ran;
+        }
+        // (Made above for every kind but a mesh program run as compute.)
+        let Some(signature) = signature else {
+            return false;
         };
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),

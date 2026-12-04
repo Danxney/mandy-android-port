@@ -193,6 +193,74 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    /// `D3D12-MESH-COMPUTE-FALLBACK`, on a host without mesh shaders: this
+    /// mesh program seen as a compute stage (its translation there is the
+    /// compute variant, which writes its outputs to
+    /// [`leonida_shader::emit::SLOT_MESH_OUT`]), and the pass-through vertex
+    /// shader that draws what it wrote in front of the pixel shader `ps`,
+    /// with the layout both use. None when the program did not translate
+    /// as compute or the vertex shader cannot be made (logged).
+    pub(crate) fn mesh_fallback(
+        &self,
+        ps: Option<&Shader>,
+    ) -> Option<(Arc<Shader>, Arc<Shader>, leonida_shader::emit::MeshOut)> {
+        let layout = self.translated()?.host.mesh_out.clone()?;
+        let cs = Arc::new(Shader {
+            stage: "compute",
+            hash: self.hash.clone(),
+            container: self.container.clone(),
+            ambient: None,
+            translated: OnceLock::new(),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
+        });
+        let ps_dxil = ps.and_then(Shader::translated).map(|t| t.host.dxil.as_slice());
+        let dxil = match leonida_shader::emit::mesh_vs(&layout, ps_dxil) {
+            Ok(dxil) => dxil,
+            Err(e) => {
+                tracing::warn!(error = %e, shader = %self.hash, "no pass-through vertex shader for a mesh program");
+                return None;
+            }
+        };
+        let host = leonida_shader::emit::HostShader {
+            stage: leonida_shader::HwStage::Vs,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![leonida_shader::emit::SLOT_MESH_IN],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            mesh_out: None,
+            ray_queries: Default::default(),
+        };
+        let vs = Arc::new(Shader {
+            stage: "vertex",
+            hash: format!("{}.vs", self.hash),
+            container: Vec::new(),
+            ambient: None,
+            translated: OnceLock::from(Some(Translated {
+                host,
+                threads: None,
+                used: Vec::new(),
+                tables: crate::draw::TablePlan::new(&[], &[]),
+                stores: false,
+                stores_by_address: false,
+                stores_past_views: false,
+                writes: false,
+                pack: None,
+                pack_logged: Default::default(),
+                picks: Default::default(),
+                bound: Default::default(),
+            })),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
+        });
+        Some((cs, vs, layout))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -316,6 +384,7 @@ fn translate(container: &[u8], mask: Option<leonida_shader::emit::PixelMask>) ->
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    crate::hwrt::note_program(container, &host.ray_queries);
     let pack = crate::draw::pack_in(&host.user_data);
     // A program that carries any of the console grid's words but not all of them (or no packing),
     // would have every thread leave at once: it does not translate.
@@ -434,12 +503,30 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// `LEONIDA_BVH_BUILDER=1`, and hardware ray tracing not running in its place
+/// (`crate::hwrt::active`, whose `XboxBvhBuilder.dll` the title then calls).
+#[cfg(windows)]
+pub(crate) fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1") && !crate::hwrt::active()
+    })
+}
+
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`LEONIDA_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-ins for traced light
+/// (`crate::ambient`, `crate::mirror`) stand aside then.
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1244,6 +1331,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+#[cfg(windows)]
+mod guard;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]

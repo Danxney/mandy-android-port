@@ -88,7 +88,8 @@ pub fn run(
         HostPolicy::default()
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = package_dir(exe);
+    let title_dir = title_dir.as_path();
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -160,6 +161,10 @@ pub fn run(
         inner: &resolver,
         dlls: &dlls,
     };
+    // `LEONIDA_SKIP_BINK=1|all`: the title's Bink exports go through the
+    // movie skipper (`leonida_hle::modules::bink`); unset, they are bound as
+    // before. Beneath `TakeDispatch`, which only looks at the FidelityFX DLL.
+    let with_dlls = leonida_hle::modules::bink::SkipMovies { inner: &with_dlls };
     let show = |name: &str, report: BindReport| {
         println!(
             "bound          {name}: {} hle, {} host, {} title, {} missing",
@@ -258,7 +263,11 @@ pub fn run(
         return Ok(());
     }
     leonida_loader::report_crashes();
-    leonida_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    let crash_log = crash_log_file(&temp);
+    // Named in the session's own output: a report that keeps only its last lines (a crash reporter's upload refused,
+    // an exit code) still says where the crash and the title's last debug output were written (#3008, #3147, #2909).
+    println!("crash log      {}", crash_log.display());
+    leonida_loader::log_crashes_to(crash_log);
     leonida_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -333,13 +342,23 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("Leonida: title+{rva:#x} = {value:#x}");
+                    report_watch(rva, value);
                     *seen = Some(value);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     });
+}
+
+/// Writes a watched-value change to stderr without panicking if stderr fails
+/// (e.g. a closed pipe at shutdown on this detached polling thread); failed
+/// writes are silently dropped.
+#[cfg(all(windows, any(feature = "diagnostics", test)))]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn report_watch(rva: usize, value: u32) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "Leonida: title+{rva:#x} = {value:#x}");
 }
 
 /// Debugging aid: `LEONIDA_POKE=<rva>:<byte>,...` (hex) writes the byte at
@@ -368,6 +387,22 @@ fn poke(base: usize, size: usize) {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
     });
+}
+
+/// Where crashes and host GPU failures are appended, with the title's last debug output: beside the title's
+/// `temp` folder, `<data>\<title id>\crashes.log`.
+#[cfg(any(windows, test))]
+fn crash_log_file(temp: &Path) -> std::path::PathBuf {
+    temp.with_file_name("crashes.log")
+}
+
+/// The folder the title's files are looked for in: the executable's own, whole. `Path::parent` of a bare
+/// `game.exe` is `Some("")`, not `None`, which stayed empty here and made the report of a missing DLL read
+/// "not in ," (#2971: no folder named, nothing to check).
+#[cfg(any(windows, test))]
+fn package_dir(exe: &Path) -> std::path::PathBuf {
+    let dir = exe.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
@@ -444,6 +479,9 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                // As at startup: the Bink imports of DLLs loaded later go
+                // through the movie skipper too (`LEONIDA_SKIP_BINK`).
+                let resolver = leonida_hle::modules::bink::SkipMovies { inner: &resolver };
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
@@ -521,7 +559,26 @@ impl LoaderLock {
 
 #[cfg(test)]
 mod absent_tests {
-    use super::absent_title_dlls;
+    use super::{absent_title_dlls, crash_log_file, package_dir};
+    use std::path::Path;
+
+    #[test]
+    fn the_crash_log_sits_beside_the_title_temp_folder() {
+        let temp = Path::new("data").join("0000ABCD").join("temp");
+        assert_eq!(crash_log_file(&temp), Path::new("data").join("0000ABCD").join("crashes.log"));
+    }
+
+    #[test]
+    fn the_package_folder_of_a_bare_file_name_is_the_current_folder_whole() {
+        // The premise: the parent of a bare name is an empty path, not None, so `unwrap_or(".")` never applied.
+        assert_eq!(Path::new("game.exe").parent(), Some(Path::new("")));
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(package_dir(Path::new("game.exe")), here);
+        assert_eq!(package_dir(Path::new("./game.exe")), here);
+        assert!(package_dir(Path::new("game.exe")).is_absolute());
+        let elsewhere = here.join("pkg").join("game.exe");
+        assert_eq!(package_dir(&elsewhere), here.join("pkg"));
+    }
 
     #[test]
     fn title_dlls_missing_from_the_folder_are_named_once() {
@@ -586,6 +643,46 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         let expected_ok = true;
         assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+
+    #[test]
+    fn watch_report_does_not_panic_when_stderr_pipe_is_closed() {
+        use std::io::Write as _;
+        const CHILD_ENV: &str = "RUN_WATCH_CLOSED_STDERR_TEST";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut buf);
+            assert!(
+                writeln!(std::io::stderr(), "probe").is_err(),
+                "expected writing to a closed stderr pipe to fail"
+            );
+            for value in 0..3 {
+                super::report_watch(0x1234, value);
+            }
+            return;
+        }
+        let exe = std::env::current_exe().expect("current test executable");
+        let mut child = std::process::Command::new(exe)
+            .env(CHILD_ENV, "1")
+            .args([
+                "--exact",
+                "run::tests::watch_report_does_not_panic_when_stderr_pipe_is_closed",
+                "--nocapture",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn closed-stderr child");
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        let output = child.wait_with_output().expect("wait for child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "run::report_watch failed on closed stderr (status={:?}, stdout={stdout})",
+            output.status,
+        );
     }
 }
 

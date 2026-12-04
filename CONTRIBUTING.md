@@ -75,6 +75,8 @@ output independently:
 
 ## Pull requests
 
+- **Never push directly to `main`.** Nobody (human or agent) pushes directly to `main` — always create a separate
+  branch and open a pull request so every change goes through CI and review.
 - One topic per pull request, based on current `main`. Follow-up work goes in a new pull request, not into an open
   one.
 - Fill in the [template](.github/pull_request_template.md): the claim, `Depends on:`, `Fixes: #N` for an issue it
@@ -111,8 +113,17 @@ How maintainers review and merge pull requests.
 - Not ready: comment with each blocker, one line each.
 - A duplicate, or already in `main`: close it with a kind comment that links what landed.
 
+**The beta branch**
+
+- `beta` is `main` plus pull requests under test, for players to try. How it is filled, checked and kept in step
+  with `main`: [docs/beta.md](docs/beta.md).
+
 **Don't**
 
+- Push directly to `main`; every change lands through a branch and pull request.
+- Merge a pull request that changes the launcher (`tools/leonida_launcher.py`, `tools/launcher_i18n/`,
+  `Launcher.bat`, `docs/launcher.md`, `launcher/`, the launcher workflow and tests) without
+  @OreoFR's review or written OK.
 - Merge your own pull request (exceptions: a fix for a regression a merge just caused, or something important).
 - Post game content (logs, screenshots, shader dumps).
 - Forget to say you used AI.

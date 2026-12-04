@@ -4,8 +4,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use leonida_menu::model::Value as MenuValue;
@@ -16,7 +18,7 @@ use mlua::{Function, IntoLua, Lua, LuaString, MultiValue, Result, Table, Value, 
 
 use crate::input::BUTTONS;
 use crate::keys;
-use crate::manifest::safe_relative;
+use crate::manifest;
 use crate::memory::{self, Pattern};
 use crate::platform::Platform;
 use crate::runtime::{Event, Handler, ItemDef, MAX_HANDLERS, PageDef, Shared};
@@ -80,14 +82,23 @@ fn require(lua: &Lua, env: &Table, folder: &Path) -> Result<Function> {
             return Err(err(format!("loop while requiring `{name}`")));
         }
         let path = name.replace('.', "/");
+        // A module is a file of the mod's own folder: a link that leads out
+        // of it is refused, like the files the mod reads.
+        let mut refusal = None;
         let found = [format!("{path}.lua"), format!("{path}/init.lua")]
             .into_iter()
-            .filter_map(|rel| safe_relative(&rel).ok())
-            .map(|rel| folder.join(rel))
+            .filter_map(|rel| match manifest::inside(&folder, &rel) {
+                Ok(p) => Some(p),
+                Err(why) => {
+                    refusal.get_or_insert(why);
+                    None
+                }
+            })
             .find(|p| p.is_file());
         let result = (|| {
-            let file = found
-                .ok_or_else(|| err(format!("module `{name}` not found in the mod's folder")))?;
+            let file = found.ok_or_else(|| {
+                err(refusal.unwrap_or_else(|| format!("module `{name}` not found in the mod's folder")))
+            })?;
             let size = std::fs::metadata(&file).map_err(err)?.len();
             if size > crate::manifest::MAX_SCRIPT {
                 return Err(err(format!("module `{name}` is too large")));
@@ -479,25 +490,8 @@ fn leonida(lua: &Lua, shared: &Rc_<Shared>, idx: usize, folder: &Path) -> Result
     Ok(t)
 }
 
-/// `root` joined with a plain relative `name`, checked not to leave it.
-fn inside(root: &Path, name: &str) -> std::result::Result<PathBuf, String> {
-    let rel = safe_relative(name)?;
-    let path = root.join(rel);
-    // A link or junction inside the folder must not lead out of it.
-    let canon_root = std::fs::canonicalize(root).map_err(|e| format!("the mod's folder: {e}"))?;
-    let mut probe = path.as_path();
-    while !probe.exists() {
-        probe = probe.parent().ok_or("no such folder")?;
-    }
-    let canon = std::fs::canonicalize(probe).map_err(|e| e.to_string())?;
-    if !canon.starts_with(&canon_root) {
-        return Err(format!("`{name}` leads out of the mod's folder"));
-    }
-    Ok(path)
-}
-
 fn read_file(root: &Path, name: &str) -> std::result::Result<Vec<u8>, String> {
-    let path = inside(root, name)?;
+    let path = manifest::inside(root, name)?;
     let meta = std::fs::metadata(&path).map_err(|e| format!("{name}: {e}"))?;
     if !meta.is_file() || meta.len() > MAX_READ {
         return Err(format!("{name} is not a file of at most {MAX_READ} bytes"));
@@ -505,28 +499,99 @@ fn read_file(root: &Path, name: &str) -> std::result::Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("{name}: {e}"))
 }
 
-fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {
-    if data.len() > MAX_WRITE {
-        return Err(format!("a write is at most {MAX_WRITE} bytes"));
-    }
-    let lower = name.to_ascii_lowercase();
+/// Whether a mod may not write the file at `rel`, a path relative to its
+/// folder: its manifest, or a file a system would run.
+fn not_writable(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
     let extension = lower.rsplit_once('.').map_or("", |(_, e)| e);
-    if lower == "mod.json"
+    lower == "mod.json"
         || [
             "exe", "dll", "bat", "cmd", "com", "ps1", "vbs", "msi", "scr", "lnk", "sys", "reg",
             "hta", "jar",
         ]
         .contains(&extension)
-    {
+}
+
+fn write_file(root: &Path, name: &str, data: &[u8]) -> std::result::Result<(), String> {
+    if data.len() > MAX_WRITE {
+        return Err(format!("a write is at most {MAX_WRITE} bytes"));
+    }
+    if not_writable(name) {
         return Err(format!("`{name}` cannot be written by a mod"));
     }
-    let path = inside(root, name)?;
+    let path = manifest::inside(root, name)?;
+    // A name can lead to a file of another name: on a volume with 8.3 short
+    // names, `MOD~1.JSO` is `mod.json`. A file that is there is also checked
+    // by the name it has.
+    if path.exists() {
+        let real = std::fs::canonicalize(&path).map_err(|e| format!("{name}: {e}"))?;
+        let canon_root =
+            std::fs::canonicalize(root).map_err(|e| format!("the mod's folder: {e}"))?;
+        let rel = real
+            .strip_prefix(&canon_root)
+            .map_err(|_| format!("`{name}` leads out of the mod's folder"))?;
+        let rel: Vec<_> = rel.iter().map(|part| part.to_string_lossy()).collect();
+        if not_writable(&rel.join("/")) {
+            return Err(format!("`{name}` cannot be written by a mod"));
+        }
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{name}: {e}"))?;
     }
     // Again, now that the folders exist.
-    let path = inside(root, name)?;
-    std::fs::write(&path, data).map_err(|e| format!("{name}: {e}"))
+    let path = manifest::inside(root, name)?;
+    write_replacing(&path, data).map_err(|e| format!("{name}: {e}"))
+}
+
+/// Write `data` to a fresh temporary file beside `path` and rename it over
+/// `path`. Replacing the directory entry breaks any pre-existing hard link so
+/// a write cannot mutate a file outside the mod's folder, and avoids leaving a
+/// half-written file on error. On Windows, replacing an existing file fails
+/// cleanly (leaving the previous contents intact and removing the temporary
+/// file) if another handle holds `path` open without `FILE_SHARE_DELETE`.
+fn write_replacing(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target has no parent folder",
+        )
+    })?;
+    let pid = std::process::id();
+    let mut created = None;
+    for _ in 0..64 {
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".leonida-write-{pid}-{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                created = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let (tmp, mut file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create temporary file",
+        )
+    })?;
+    let written = file.write_all(data);
+    drop(file);
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Digits after the point `step` has, up to three: the menu's number display.
@@ -888,21 +953,42 @@ fn memory_table(lua: &Lua, shared: &Rc_<Shared>, platform: &Rc<dyn Platform>) ->
                 Ok(p) => p,
                 Err(why) => return fail(format!("bad pattern: {why}")),
             };
-            let get = |k: &str| -> Result<Option<i64>> {
-                opts.as_ref().map_or(Ok(None), |o| o.get::<Option<i64>>(k))
+            let get = |k: &str| -> std::result::Result<Option<i64>, String> {
+                match opts.as_ref() {
+                    None => Ok(None),
+                    Some(o) => o
+                        .get::<Option<i64>>(k)
+                        .map_err(|_| format!("`{k}` is not a whole number")),
+                }
+            };
+            // An option's number, or its default: a negative one is refused.
+            let bytes = |k: &str, default: usize| -> std::result::Result<usize, String> {
+                match get(k)? {
+                    None => Ok(default),
+                    Some(v) => usize::try_from(v).map_err(|_| format!("`{k}` is negative")),
+                }
             };
             let Some((base, size)) = p.image() else {
                 return fail("the title's image is not known".to_owned());
             };
-            let start = get("start")?.map_or(base, |v| usize::try_from(v).unwrap_or(base));
-            let len = get("size")?.map_or(size.saturating_sub(start.saturating_sub(base)), |v| {
-                usize::try_from(v).unwrap_or(0)
-            });
-            let max = get("max")?
-                .map_or(100, |v| usize::try_from(v).unwrap_or(0))
-                .min(memory::MAX_MATCHES);
+            let (start, len, max) = match (|| {
+                let start = bytes("start", base)?;
+                // Without a size, the range reaches the end of the image.
+                let len = bytes("size", base.saturating_add(size).saturating_sub(start))?;
+                let max = bytes("max", 100)?.min(memory::MAX_MATCHES);
+                Ok::<_, String>((start, len, max))
+            })() {
+                Ok(v) => v,
+                Err(why) => return fail(why),
+            };
             if start < memory::LOWEST || start.saturating_add(len) > memory::HIGHEST {
                 return fail("the range is not in the title's memory".to_owned());
+            }
+            // A scan reads its range once: it may not cover the whole address
+            // space, or the mods' thread would be busy for hours.
+            let cap = memory::MAX_SCAN.max(size);
+            if len > cap {
+                return fail(format!("a scan covers at most {cap} bytes"));
             }
             let began = Instant::now();
             let found = memory::scan(&|at, out| p.read(at, out), start, len, &pattern, max);
