@@ -307,7 +307,8 @@ def channel_repo(settings: dict, home: str, is_repo=None) -> str:
 # REPO as it was at the start).
 HOME_REPO = REPO
 CHANNEL = "main"
-if __name__ == "__main__":
+RUN_AS_PROGRAM = __name__ == "__main__"   # not a test importing this file (the frozen app runs it as __main__ too)
+if RUN_AS_PROGRAM:
     _saved = load_settings()
     CHANNEL = active_channel(_saved, HOME_REPO)
     REPO = channel_repo(_saved, HOME_REPO)
