@@ -1842,6 +1842,64 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   reservation); only for a reservation refused without commit. Which
   library takes the room is not measured yet: it needs a log of an affected run.
 
+## The 32-bit window [2 GiB, 4 GiB) held for the title (2026-12-04, #3337)
+
+- **What changes** (`title_range::keep_low_window`, called by `title_range::keep` at the same place as the title's range,
+  before Streamline, DLSS and the drivers load): the free places of [2 GiB, 4 GiB) are reserved with no access, in pieces
+  of 1 GiB at most, and `XMemVirtualAlloc` places a 32-bit request (flags bit 0x4, no base) in them, the lowest place
+  that fits, as it does for the title's range above 4 GiB. Per console behaviour a request of this kind gets an address in
+  that window, and nothing else of the process lies there. A request the window cannot place (full, or the part held is
+  too small) is made of the host as before, anywhere below 4 GiB, and the warning says so (a power-of-two count of
+  them); the first refusal there still lists what fills the low window (`log_low_window_once`).
+- **What is held is what was free.** If something loaded before `keep` lies in the window, the rest is held and one
+  line says how many MiB of 2048 (`32-bit window: only part of [2 GiB, 4 GiB) was free to hold`). The window is held as
+  plain reservations (like the title's range, whose header says why placeholders do not fit write-watched memory), not
+  as one placeholder: a 32-bit request is still a placeholder (kind 0x42000) once the host makes it inside a released piece.
+- **Switch:** `LEONIDA_XMEM_LOW_WINDOW=0` holds nothing there (32-bit requests go to [0, 4 GiB) as before).
+- **Predictions (not measured, no run was made for this change):** on the RX 7800 XT of #3337 the title's 185 MB
+  `flags 0x7` reservation is no longer refused at the start (the log has no `XMemVirtualAlloc refused` with `flags 0x7`
+  and no `low window:` lines) and the address it gets lies in 0x80000000-0xffffffff. Unknown: whether a library that
+  loads with the process and needs an address below 4 GiB (a 64-bit image without high-entropy ASLR) fails to load
+  with the window held; if a start fails right after this change, run once with `LEONIDA_XMEM_LOW_WINDOW=0`.
+- **Test in a game run (not done here):** the log has `32-bit window held ... 2048` (or the one line of shortfall) near
+  the start; `XMemVirtualAlloc` at debug level shows the 32-bit reservations at 0x8xxxxxxx-0xfxxxxxxx. Series X and
+  Series S profiles, on an 8 GB NVIDIA card and on an AMD card, 300 s in the game without a device loss, once with and
+  once with `=0`.
+
+## XMem: the 2 MiB commit error and the working-set statistics (2026-12-04)
+
+- **A refused commit of 2 MiB pages is told as "not enough system resources" (1450).** `XMemVirtualAlloc` with
+  `MEM_COMMIT` and 2 MiB pages (no 64 KiB bit) that the host refuses for lack of memory (8, 14, 1816) now ends with
+  error 1450; 1455 (commit limit) is already one the console's allocator retries on, a bad parameter (87) is a different
+  answer and stays. Per console behaviour its allocator then goes from 2 MiB to 64 KiB pages and asks again; any other
+  code is a failed allocation, which is where the title's `0x8007000E` came from (hypothesis, from the console's
+  documented behaviour; no run yet). The host's own error is also kept for every refused request now: the logging after
+  it asked the host for more and the title read whatever was left (a test saw 0). `LEONIDA_XMEM_FALLBACK_ERROR=0`: as before.
+- **`XMemGetWorkingSetStatistics` writes the console's 0x78 bytes to a caller that passes a partition mask** (first
+  argument with 0x20000000 set); a caller without the mark gets the 0x50 older titles knew. `LEONIDA_XMEM_STATS_V2=0`:
+  0x50 bytes for all, the first argument ignored, the whole process's commit as the use, and nothing counted. The first argument is
+  a mask of partitions (0x20000001 is the title's, at all seven FSR call sites; 0x2 tools, 0x4 stacks, 0x8 kernel pool,
+  0x10 page tables); a partition not asked for stays zero, and so does what we cannot tell (stacks, DirectStorage, page
+  tables, tools). New fields: kernel pool (4 MiB used, 16 MiB of margin above, as the console gives), the peak, the
+  number of 64 KiB pages `XMemAllocatePhysicalPages` has given.
+- **The use is the title's own now:** the bytes it committed through `XMemVirtualAlloc`, its own `VirtualAlloc` and the
+  host heap behind `XMemAlloc` (an estimate: committed address ranges, so a recommit counts once; a decommit or release
+  takes exactly what lay in its range, a size of 0 being the whole allocation), plus
+  its physical pages at 64 KiB each, never more than the limit. Images, stacks and the Win32 heaps are not counted
+  (ASSUMED small beside the rest). The bandwidth-optimal limit is the console's; its use is the title's up to that
+  limit (use is not told apart by class here); both are zero in standard mode.
+  The log line at the first asking and every 1,024th now has the mask, the peak, the pages and the process's commit.
+- **Predictions (not measured, no run made):** the log's `used_mb` falls from about 27 GB (the process's commit, run 60)
+  to the title's few GB, always under `limit_mb`; no 185 MB refusal at the
+  start (the window above) and, where the host cannot commit 2 MiB pages, a retry with 64 KiB pages instead of
+  `0x8007000E`. If the title still frees about 406 MB of pages and stops, the budget was not the trigger.
+- **Freeing pages that views still show is not changed**, only said once (`XMemFreePhysicalPages: pages freed while
+  views still show them`): the console documents the order unmap, free; what it does otherwise is not documented.
+- **Test in a game run (not done here):** Series X and Series S profiles, on an 8 GB NVIDIA card and on an AMD card, 300 s
+  in the game without a device loss, once with the defaults and once with `LEONIDA_XMEM_STATS_V2=0` and
+  `LEONIDA_XMEM_FALLBACK_ERROR=0` together; compare `used_mb` of the statistics line, the count of `0x8007000E`, and whether
+  the title's streaming frees or refuses less.
+
 ## The driver's background shader work off by default on NVIDIA (2026-12-04)
 
 `LEONIDA_D3D12_BACKGROUND` (`host.rs`, `background_work`): unset, the host switches the runtime's background shader work
