@@ -3710,7 +3710,8 @@ mod tests {
         }
     }
 
-    /// What a list's wait keeps of the call's own arguments (`wait_for`), and
+    /// What a list's wait keeps of the call's own arguments, through the two
+    /// entry points a list's table holds (`wait_value`, `wait_value64`), and
     /// what it keeps with `LEONIDA_LIST_VALUE_PRODUCERS=0`: as before #3439,
     /// no mask and no engine.
     ///
@@ -3750,19 +3751,18 @@ mod tests {
             false
         }
 
-        /// The wait the call kept, from the waits of no list: `wait_for` takes
-        /// it back as it stands.
-        fn the_kept_wait() -> ValueWait {
+        /// The waits the calls kept, from the waits of no list:
+        /// `waits_by_list` takes them back as they stand, in order.
+        fn the_kept_waits() -> Vec<ValueWait> {
             let mut lists = waits_by_list(&[std::ptr::null()]);
             assert_eq!(lists.len(), 1);
-            let mut kept = lists.remove(0);
-            assert_eq!(kept.len(), 1, "the call kept one wait");
-            kept.remove(0)
+            lists.remove(0)
         }
 
         /// A 32-bit wait masks the value it reads and compares it with the
         /// reference as the call gives it (`3`, equal here): the bytes above
-        /// the mask do not count.
+        /// the mask do not count. The call's engine is kept, up to the fourth;
+        /// one past it is the fourth.
         #[test]
         fn a_narrow_wait_compares_the_value_through_the_calls_mask() {
             if !in_a_child(
@@ -3772,31 +3772,25 @@ mod tests {
                 return;
             }
             let value = 0u32;
-            wait_for(
-                std::ptr::null(),
-                ValueWaitCall {
-                    address: std::ptr::from_ref(&value) as usize as u64,
-                    comparison: 3,
-                    reference: 0x34,
-                    wide: false,
-                    mask: 0xff,
-                    engine: 2,
-                    entry: 0,
-                },
-            );
-            let wait = the_kept_wait();
-            assert_eq!(wait.mask, 0xff, "the call's mask is kept");
+            let at = std::ptr::from_ref(&value) as usize;
+            wait_value(std::ptr::null(), at as u64, 3, 0x34, 0xff, 2);
+            wait_value(std::ptr::null(), at as u64, 3, 0x34, 0xff, 9);
+            let waits = the_kept_waits();
+            assert_eq!(waits.len(), 2, "both waits were kept");
+            let wait = waits[0];
+            assert_eq!(wait.place(), (at, 4), "the wait reads the call's address, four bytes");
             assert_eq!(wait.engine, 2, "the call's engine is kept");
+            assert_eq!(wait.mask, 0xff, "the call's mask is kept");
             assert!(wait.holds_for(0x34), "the value itself meets the wait");
             assert!(wait.holds_for(0x134), "0x134 under a 0xff mask is 0x34");
             assert!(wait.holds_for(0x1000_0134), "the bytes above 32 bits are not read");
             assert!(!wait.holds_for(0x135), "0x135 under a 0xff mask is 0x35");
+            assert_eq!(waits[1].engine, 3, "an engine past the last known one is 'other'");
         }
 
-        /// A 64-bit wait reads no mask (the `0xff` passed here is not applied)
-        /// and compares unsigned: `0xffff_ffff_ffff_ffff` is above
-        /// `0xffff_ffff_ffff_fffe`; an engine past the four known ones is the
-        /// fourth, `other`.
+        /// A 64-bit wait is given no mask (`wait_value64` passes all ones) and
+        /// compares unsigned: `0xffff_ffff_ffff_ffff` is above
+        /// `0xffff_ffff_ffff_fffe`; the engine at the last known one is kept.
         #[test]
         fn a_wide_wait_reads_no_mask_and_compares_unsigned() {
             if !in_a_child(
@@ -3806,27 +3800,21 @@ mod tests {
                 return;
             }
             let value = 0u64;
-            wait_for(
-                std::ptr::null(),
-                ValueWaitCall {
-                    address: std::ptr::from_ref(&value) as usize as u64,
-                    comparison: 7,
-                    reference: 0xFFFF_FFFF_FFFF_FFFE,
-                    wide: true,
-                    mask: 0xff,
-                    engine: 9,
-                    entry: 0,
-                },
-            );
-            let wait = the_kept_wait();
-            assert_eq!(wait.engine, 3, "an engine past the last known one is 'other'");
-            assert!(wait.holds_for(0xFFFF_FFFF_FFFF_FFFE), "the mask is not applied to a 64-bit wait");
+            let at = std::ptr::from_ref(&value) as usize;
+            wait_value64(std::ptr::null(), at as u64, 7, 0xFFFF_FFFF_FFFF_FFFE, 3);
+            let waits = the_kept_waits();
+            assert_eq!(waits.len(), 1, "one wait was kept");
+            let wait = waits[0];
+            assert_eq!(wait.place(), (at, 8), "the wait reads the call's address, eight bytes");
+            assert_eq!(wait.mask, u32::MAX, "a 64-bit wait is given no mask");
+            assert_eq!(wait.engine, 3, "the engine at the last known one is kept");
+            assert!(wait.holds_for(0xFFFF_FFFF_FFFF_FFFE), "all ones meets it, so no mask was applied");
             assert!(wait.holds_for(u64::MAX), "0xffff_ffff_ffff_ffff is above the reference, unsigned");
             assert!(!wait.holds_for(0xFFFF_FFFF_FFFF_FFFD), "0xfffd is below it");
         }
 
-        /// With `LEONIDA_LIST_VALUE_PRODUCERS=0`, a wait takes neither the
-        /// call's mask nor its engine: all ones and the fourth engine, as
+        /// With `LEONIDA_LIST_VALUE_PRODUCERS=0`, a 32-bit wait takes neither
+        /// the call's mask nor its engine: all ones and the fourth engine, as
         /// before #3439, so the value is looked at whole.
         #[test]
         fn with_the_switch_off_a_wait_keeps_no_mask_and_no_engine() {
@@ -3837,19 +3825,12 @@ mod tests {
                 return;
             }
             let value = 0u32;
-            wait_for(
-                std::ptr::null(),
-                ValueWaitCall {
-                    address: std::ptr::from_ref(&value) as usize as u64,
-                    comparison: 3,
-                    reference: 0x34,
-                    wide: false,
-                    mask: 0xff,
-                    engine: 2,
-                    entry: 0,
-                },
-            );
-            let wait = the_kept_wait();
+            let at = std::ptr::from_ref(&value) as usize;
+            wait_value(std::ptr::null(), at as u64, 3, 0x34, 0xff, 2);
+            let waits = the_kept_waits();
+            assert_eq!(waits.len(), 1, "one wait was kept");
+            let wait = waits[0];
+            assert_eq!(wait.place(), (at, 4), "the wait reads the call's address, four bytes");
             assert_eq!(wait.mask, u32::MAX, "the mask is not read");
             assert_eq!(wait.engine, 3, "the engine is not read");
             assert!(wait.holds_for(0x34), "the value itself meets the wait");
