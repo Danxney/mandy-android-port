@@ -1016,16 +1016,19 @@ class ControlsTests(unittest.TestCase):
     """The Controls page's binds: LEONIDA_KBM_BINDS in kbm.rs's syntax, read back into rows, keys from Tk's events."""
 
     def test_round_trip(self):
-        text = "both:R=none;both:G=Square;foot:V=RB;vehicle:Up=RT;foot:Numpad0=LeftY+;both:MouseRight=LT"
+        text = "both:R=none;both:G=X;foot:V=RB;vehicle:Up=RT;foot:Numpad0=LeftY+;both:MouseRight=LT"
         rows = launcher.parse_kbm_binds(text)
-        self.assertEqual(rows[:3], [("both", "R", "none"), ("both", "G", "Square"), ("foot", "V", "RB")])
+        self.assertEqual(rows[:3], [("both", "R", "none"), ("both", "G", "X"), ("foot", "V", "RB")])
         self.assertEqual(launcher.kbm_binds_text(rows), text)
         # Any case, spaces, kbm.rs's other names: read into the page's spelling.
         self.assertEqual(launcher.parse_kbm_binds(" Both : g = x ; FOOT:num3=a; vehicle:return=y;foot:escape=b"),
-                         [("both", "G", "Square"), ("foot", "Numpad3", "Cross"), ("vehicle", "Enter", "Triangle"),
-                          ("foot", "Esc", "Circle")])
+                         [("both", "G", "X"), ("foot", "Numpad3", "A"), ("vehicle", "Enter", "Y"),
+                          ("foot", "Esc", "B")])
+        # PlayStation's names, as an older launcher wrote them, read into kbm.rs's first ones.
+        self.assertEqual(launcher.parse_kbm_binds("both:G=Square;foot:H=cross;foot:J=Circle;foot:K=TRIANGLE"),
+                         [("both", "G", "X"), ("foot", "H", "A"), ("foot", "J", "B"), ("foot", "K", "Y")])
         self.assertEqual(launcher.parse_kbm_binds(""), [])
-        self.assertEqual(launcher.kbm_binds_text([("both", "", "Square"), ("foot", "Q", "RB")]), "foot:Q=RB")
+        self.assertEqual(launcher.kbm_binds_text([("both", "", "X"), ("foot", "Q", "RB")]), "foot:Q=RB")
         # Unreadable or reserved: None, so the page keeps the text instead.
         for bad in ("G=Square", "feet:G=RT", "foot:F13=RT", "foot:G=Jump", "both:F1=A", "both:CapsLock=LT",
                     "foot:Numpad10=RT", "foot:G"):
@@ -1095,7 +1098,13 @@ class ControlsTests(unittest.TestCase):
             if name != "none":
                 self.assertIn(name.lower(), actions, name)
         self.assertIn('eq_ignore_ascii_case("none")', text)
-        self.assertEqual(set(launcher.KBM_ACTION_ALIASES), {"a", "b", "x", "y"} & actions)
+        self.assertEqual(set(launcher.KBM_ACTION_ALIASES), {"cross", "circle", "square", "triangle"} & actions)
+        # The page's actions are exactly action_named's, by their first name.
+        body = text[text.index("fn action_named("):]
+        body = body[:body.index("\n}\n")]
+        firsts = set(re.findall(r'^\s*"([^"]+)"[^=\n]*=>', body, re.M))
+        self.assertEqual({n.lower() for n in launcher.KBM_PAD}, firsts)
+        self.assertEqual(len(launcher.KBM_PAD), len(firsts))
         for scope in launcher.KBM_SCOPES:
             self.assertIn(f'"{scope}" => Scope::', text)
         reserved = text[text.index("const RESERVED"):]
@@ -1103,6 +1112,177 @@ class ControlsTests(unittest.TestCase):
         for word in ("F1 opens", "F3 shows", "F4 opens", "F8 is", "F9 is", "VK_LMENU", "VK_RMENU", "VK_CAPITAL"):
             self.assertIn(word, reserved)
         self.assertEqual(reserved.count("(VK_"), 8)
+
+
+class KeyBindingPageTests(unittest.TestCase):
+    """The Controls page's layout: kbm.rs's default tables, LEONIDA_KBM_BINDS read and written back, conflicts, Undo
+    and the default layout."""
+
+    KBM_RS = ROOT / "d3d12" / "crates" / "leonida-hle" / "src" / "modules" / "gameinput" / "kbm.rs"
+    # The default layout written as LEONIDA_KBM_BINDS entries (kbm.rs's SHARED, FOOT_ONLY and VEHICLE_ONLY).
+    DEFAULTS = ("both:A=LeftX-;both:D=LeftX+;both:Space=A;both:F=Y;both:R=X;both:Tab=LB;both:C=RS;both:Esc=Menu;"
+                "both:P=Menu;both:M=View;both:Up=DpadUp;both:Down=DpadDown;both:Left=DpadLeft;both:Right=DpadRight;"
+                "both:Enter=A;both:Backspace=B;both:Z=DpadDown;both:Y=Y;both:I=RightY+;both:K=RightY-;both:J=RightX-;"
+                "both:L=RightX+;foot:W=LeftY+;foot:S=LeftY-;foot:MouseLeft=RT;foot:MouseRight=LT;foot:LShift=LS;"
+                "foot:LCtrl=B;foot:Q=RB;foot:E=Y;vehicle:W=RT;vehicle:S=LT;vehicle:LShift=LeftY+;"
+                "vehicle:Numpad8=LeftY+;vehicle:LCtrl=LeftY-;vehicle:Numpad5=LeftY-;vehicle:Numpad4=LeftX-;"
+                "vehicle:Numpad6=LeftX+;vehicle:E=LS;vehicle:MouseLeft=RB;vehicle:X=B;vehicle:H=B;vehicle:Q=DpadLeft")
+
+    def test_the_defaults_parse_from_a_fixture_string(self):
+        empty = {"foot": [], "vehicle": []}
+        layout, kept = launcher.kbm_apply(self.DEFAULTS, empty)
+        self.assertEqual(kept, [])
+        self.assertTrue(launcher.kbm_same(layout, launcher.kbm_default_layout()))
+        self.assertEqual(launcher.kbm_layout_text(launcher.kbm_default_layout()), "")
+
+    def test_the_defaults_are_kbm_rs_tables(self):
+        """KBM_DEFAULT_* are kbm.rs's SHARED, FOOT_ONLY and VEHICLE_ONLY, read from its text, in its order."""
+        import re
+        text = self.KBM_RS.read_text(encoding="utf-8") if self.KBM_RS.is_file() else ""
+        if "const VEHICLE_ONLY" not in text:
+            self.skipTest("kbm.rs has no default tables here")
+        keys = {"VK_SPACE": "Space", "VK_ENTER_EXIT": "F", "VK_TAB": "Tab", "VK_ESCAPE": "Esc", "VK_UP": "Up",
+                "VK_DOWN": "Down", "VK_LEFT": "Left", "VK_RIGHT": "Right", "VK_RETURN": "Enter",
+                "VK_BACK": "Backspace", "VK_MOUSE_LEFT": "MouseLeft", "VK_MOUSE_RIGHT": "MouseRight",
+                "VK_LSHIFT": "LShift", "VK_LCONTROL": "LCtrl", "VK_NUMPAD4": "Numpad4", "VK_NUMPAD5": "Numpad5",
+                "VK_NUMPAD6": "Numpad6", "VK_NUMPAD8": "Numpad8"}
+        buttons = {"A": "A", "B": "B", "X": "X", "Y": "Y", "LEFT_SHOULDER": "LB", "RIGHT_SHOULDER": "RB",
+                   "LEFT_STICK": "LS", "RIGHT_STICK": "RS", "MENU": "Menu", "VIEW": "View", "UP": "DpadUp",
+                   "DOWN": "DpadDown", "LEFT": "DpadLeft", "RIGHT": "DpadRight"}
+
+        def table(name):
+            body = text[text.index(f"const {name}: &[Bind] = &["):]
+            body = body[:body.index("\n];")]
+            binds = []
+            for key, to in re.findall(r"^\s*\((b'.'|VK_\w+),\s*To::(\w+(?:\([^)]*\))?)\),", body, re.M):
+                key = key[2] if key.startswith("b'") else keys[key]
+                if to.startswith("Button("):
+                    action = buttons[to[7:-1]]
+                elif to in ("LeftTrigger", "RightTrigger"):
+                    action = "LT" if to == "LeftTrigger" else "RT"
+                else:
+                    axis, push = re.match(r"(\w+)\((-?[\d.]+)\)", to).groups()
+                    action = axis + ("+" if float(push) > 0 else "-")
+                binds.append((key, action))
+            return tuple(binds)
+        self.assertEqual(table("SHARED"), launcher.KBM_DEFAULT_SHARED)
+        self.assertEqual(table("FOOT_ONLY"), launcher.KBM_DEFAULT_FOOT)
+        self.assertEqual(table("VEHICLE_ONLY"), launcher.KBM_DEFAULT_VEHICLE)
+
+    def test_every_action_has_one_meaning_in_each_table(self):
+        for table in launcher.KBM_TABLES:
+            names = [m[0] for m in launcher.KBM_MEANINGS[table]]
+            self.assertEqual(sorted(names), sorted(launcher.KBM_PAD), table)
+            for _action, short, group, icon in launcher.KBM_MEANINGS[table]:
+                self.assertIn(group, launcher.KBM_GROUPS)
+                self.assertTrue(short and icon)
+        # Every default key's action is shown in its table.
+        for table, binds in launcher.kbm_default_layout().items():
+            for _key, action in binds:
+                self.assertIsNotNone(launcher.kbm_meaning(table, action), (table, action))
+
+    def test_round_trip(self):
+        editor = launcher.KbmEditor("")
+        editor.bind("foot", "X", "G")                        # a second key for reload
+        editor.bind("vehicle", "LS", "Numpad0", "E")         # the horn on Num 0, E freed
+        editor.bind("foot", "RT", "V", "MouseLeft")          # shoot on V, the left button freed
+        editor.unbind("foot", "View", "M")
+        text = editor.text()
+        # In the tables' order, a replaced key's entry where the key was.
+        self.assertEqual(text, "foot:V=RT;foot:G=X;foot:M=none;foot:MouseLeft=none;vehicle:Numpad0=LS;"
+                               "vehicle:E=none")
+        layout, kept = launcher.kbm_apply(text)
+        self.assertEqual(kept, [])
+        self.assertTrue(launcher.kbm_same(layout, editor.layout))
+        self.assertEqual(launcher.kbm_apply(launcher.kbm_layout_text(layout))[0], layout)
+        # The same change in both tables is one `both:` entry; a key with two actions writes both.
+        editor = launcher.KbmEditor("")
+        editor.bind("foot", "View", "N", "M")
+        editor.bind("vehicle", "View", "N", "M")
+        self.assertEqual(editor.text(), "both:N=View;both:M=none")
+        layout = launcher.kbm_default_layout()
+        layout["foot"].append(("G", "X"))
+        layout["foot"].append(("G", "Y"))
+        self.assertEqual(launcher.kbm_layout_text(layout), "foot:G=X;foot:G=Y")
+        self.assertTrue(launcher.kbm_same(launcher.kbm_apply("foot:G=X;foot:G=Y")[0], layout))
+
+    def test_conflicts(self):
+        editor = launcher.KbmEditor("")
+        # Q is Cover on foot: replacing reload's R by Q swaps, cover gets R.
+        done = editor.bind("foot", "X", "Q", "R")
+        self.assertEqual(done, {"changed": True, "taken": [], "swapped": ["RB"]})
+        self.assertEqual(launcher.kbm_keys(editor.layout, "foot", "X"), ["Q"])
+        self.assertEqual(launcher.kbm_keys(editor.layout, "foot", "RB"), ["R"])
+        # Added beside its keys, a key is taken from the action that had it.
+        done = editor.bind("foot", "LS", "C")
+        self.assertEqual(done, {"changed": True, "taken": ["RS"], "swapped": []})
+        self.assertEqual(launcher.kbm_keys(editor.layout, "foot", "RS"), [])
+        self.assertEqual(launcher.kbm_keys(editor.layout, "foot", "LS"), ["LShift", "C"])
+        # The vehicle's table is its own: C is still look behind there.
+        self.assertEqual(launcher.kbm_keys(editor.layout, "vehicle", "RS"), ["C"])
+        # A key it already has: nothing.
+        self.assertEqual(editor.bind("foot", "LS", "C")["changed"], False)
+        # Replacing a key by one it already has drops the replaced one.
+        self.assertEqual(editor.bind("foot", "LS", "C", "LShift")["changed"], True)
+        self.assertEqual(launcher.kbm_keys(editor.layout, "foot", "LS"), ["C"])
+        layout, _kept = launcher.kbm_apply(editor.text())
+        self.assertTrue(launcher.kbm_same(layout, editor.layout))
+
+    def test_undo_and_reset(self):
+        editor = launcher.KbmEditor("foot:G=X")
+        self.assertFalse(editor.undo())
+        editor.bind("foot", "RB", "T", "Q")
+        editor.bind("vehicle", "RT", "Up", "W")
+        self.assertTrue(editor.undo())
+        self.assertEqual(editor.text(), "foot:T=RB;foot:G=X;foot:Q=none")
+        self.assertTrue(editor.undo())
+        self.assertEqual(editor.text(), "foot:G=X")
+        self.assertTrue(editor.reset())
+        self.assertEqual(editor.text(), "")
+        self.assertFalse(editor.reset())
+        self.assertTrue(editor.undo())
+        self.assertEqual(editor.text(), "foot:G=X")
+
+    def test_unknown_and_reserved_keys(self):
+        editor = launcher.KbmEditor("")
+        for key in ("F1", "F3", "F4", "F8", "F9", "LAlt", "RAlt", "CapsLock", "F13", "MouseMiddle", "Wheel", "",
+                    "semicolon"):
+            with self.assertRaises(ValueError, msg=key):
+                editor.bind("foot", "X", key)
+        with self.assertRaises(ValueError):
+            editor.bind("foot", "Jump", "G")
+        with self.assertRaises(ValueError):
+            editor.bind("both", "X", "G")
+        self.assertEqual(editor.history, [])
+        # Entries the page cannot read are kept as they are, after its own.
+        editor = launcher.KbmEditor("foot:F1=A;vehicle:N=FutureAction;foot:G=X")
+        self.assertEqual(editor.kept, ["foot:F1=A", "vehicle:N=FutureAction"])
+        self.assertEqual(editor.text(), "foot:G=X;foot:F1=A;vehicle:N=FutureAction")
+
+    def test_mouse_speed(self):
+        self.assertEqual(launcher.mouse_speed_value(""), 1.0)
+        self.assertEqual(launcher.mouse_speed_value("1.35"), 1.35)
+        self.assertEqual(launcher.mouse_speed_value("abc"), 1.0)
+        self.assertEqual(launcher.mouse_speed_value("50"), 10.0)
+        self.assertEqual(launcher.mouse_speed_text(1.0), "")
+        self.assertEqual(launcher.mouse_speed_text(1.349), "1.35")
+        self.assertEqual(launcher.mouse_speed_text(2.0), "2")
+        s = launcher.normalise({"mouse_speed": "1.5", "mouse_invert_y": True})
+        self.assertEqual(launcher.extra_variables(s)["LEONIDA_MOUSE_SENSITIVITY"], "1.5")
+        self.assertEqual(launcher.extra_variables(s)["LEONIDA_MOUSE_INVERT_Y"], "1")
+        self.assertEqual(launcher.normalise({"mouse_speed": "fast"})["mouse_speed"], "")
+        default = launcher.extra_variables(launcher.normalise({}))
+        self.assertNotIn("LEONIDA_MOUSE_SENSITIVITY", default)
+        self.assertNotIn("LEONIDA_MOUSE_INVERT_Y", default)
+        # Advanced's value wins.
+        s["advanced"] = "LEONIDA_MOUSE_SENSITIVITY=3"
+        self.assertEqual(launcher.extra_variables(s)["LEONIDA_MOUSE_SENSITIVITY"], "3")
+        # The runtime reads these names, with these bounds.
+        source = ROOT / "d3d12" / "crates" / "leonida-hle" / "src" / "modules" / "gameinput.rs"
+        if source.is_file():
+            text = source.read_text(encoding="utf-8")
+            self.assertIn('num("LEONIDA_MOUSE_SENSITIVITY", 1.0, 0.1, 10.0)', text)
+            self.assertIn('"LEONIDA_MOUSE_INVERT_Y"', text)
 
 
 class LinuxPlayTests(unittest.TestCase):
@@ -1157,7 +1337,7 @@ class SplitBindsTests(unittest.TestCase):
 
     def test_readable_and_kept(self):
         rows, kept = launcher.split_kbm_binds("both:G=Square;vehicle:N=FutureAction; foot:F1=A ;foot:V=RB")
-        self.assertEqual(rows, [("both", "G", "Square"), ("foot", "V", "RB")])
+        self.assertEqual(rows, [("both", "G", "X"), ("foot", "V", "RB")])
         self.assertEqual(kept, ["vehicle:N=FutureAction", "foot:F1=A"])
         self.assertEqual(launcher.split_kbm_binds(""), ([], []))
 
@@ -2296,9 +2476,9 @@ class LanguageTests(unittest.TestCase):
         found |= {ast.literal_eval(named["DEPS_REASON"]), ast.literal_eval(named["GIT_ONLY_NOTE"])}
         found |= set(ast.literal_eval(named["STATE_TEXTS"]))
         found |= set(ast.literal_eval(named["MENU_LABELS"]).values())
-        # The Controls page's action labels and its default keys' lines.
-        found |= {label for _name, label in ast.literal_eval(named["KBM_ACTIONS"])}
-        found |= {does for _keys, does in ast.literal_eval(named["KBM_DEFAULTS"])}
+        # The Controls page's actions and groups.
+        found |= {m[1] for table in ast.literal_eval(named["KBM_MEANINGS"]).values() for m in table}
+        found |= set(ast.literal_eval(named["KBM_GROUP_NAMES"]).values())
         return found
 
     def test_every_language_translates_every_text(self):
