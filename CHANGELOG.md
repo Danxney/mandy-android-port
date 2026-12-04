@@ -1,8 +1,9 @@
 # Changelog
 
 What changed for players, day by day. Everything merged into `main` reaches players at their next **Update Mandy**
-in the launcher, so this file goes by day (UTC), newest first, one section per day. Whoever merges a pull request adds its line here
-([CONTRIBUTING.md](CONTRIBUTING.md#maintainer-quick-guide)). Setup installer versions are noted where they were made.
+in the launcher, so this file goes by day (UTC), newest first, one section per day. Whoever merges a pull request
+adds its line here ([CONTRIBUTING.md](CONTRIBUTING.md#maintainer-quick-guide)). Setup installer versions are noted
+on the day they were made.
 
 ## December 4, 2026
 
