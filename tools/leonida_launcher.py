@@ -3546,7 +3546,8 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     values = launch_values(settings, menu, windows)
     variables = {k: v for k, v in values.items() if k not in ("console", "from")}
     variables.update(extra_variables(settings))
-    path = info.newest_play_log(logs if logs is not None else logs_dir())
+    folder = logs if logs is not None else logs_dir()
+    path = info.newest_play_log(folder)
     head, tail = info.read_log_ends(path) if path else (None, None)
     if path and head == "" and tail == "":
         head = tail = None
@@ -3555,7 +3556,8 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
         system or f"{platform.system()} {platform.release()} ({platform.version()})",
         values["console"], switch_args(for_card(settings, card or {})), variables, head, tail,
         nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
-        beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None)
+        beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None,
+        launch=info.launch_result(info.newest_logs(folder)[1]))
 
 
 def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
@@ -4057,16 +4059,146 @@ def windows_build_number() -> int:
 
 
 def newest_play_log(folder: str) -> str:
-    """The start of the newest play-*.log (leonida.exe writes the runtime line first thing), "" without one."""
+    """The start of the newest play log (leonida.exe writes the runtime line first thing), "" without one: the
+    runtime's own -Log file of the last start when it wrote one, else the launcher's log of it (bug_report_info's
+    newest_play_log, the same choice as Copy info)."""
     try:
-        logs = [os.path.join(folder, n) for n in os.listdir(folder) if n.startswith("play-") and n.endswith(".log")]
-        newest = max(logs, key=os.path.getmtime) if logs else ""
+        newest = _bug_report_module().newest_play_log(folder)
         if not newest:
             return ""
         with open(newest, "rb") as f:
             return f.read(256 * 1024).decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+# ---------------------------------------------------------------- the launcher's play log (LAUNCHER-PLAY-LOG)
+
+# Every PLAY writes %LOCALAPPDATA%\Leonida\logs\play-launcher-<date>-<time>-<pid>.log from its first step, before the
+# scripts run: the time, the copy (channel, branch, commit), the switches and LEONIDA_* values, the command, the
+# scripts' and the game's output (the runtime's stderr when -Log is off) and how it ended ("Result:" lines: the exit
+# code, or why it never started). A start that fails before the runtime logs anything (no game folder, a missing
+# build, a script error, a fetch that cannot start) still leaves a file for Copy info. The idea, a log written for a
+# start that fails while it is prepared, is Darner's (apps/darner/src/play.rs record_startup_error and log_file:
+# the process id in the name, the newest ten kept); written again here for the Python launcher and its scripts.
+LAUNCH_LOG_PREFIX = "play-launcher-"
+LAUNCH_LOGS_KEPT = 10
+LAUNCH_LOG_OUTPUT_BYTES = 32 * 1024 * 1024   # the output copied in at most; the Result line always comes after
+
+
+def launch_log_name(now: float | None = None, pid: int | None = None) -> str:
+    """play-launcher-<YYYYMMDD-HHMMSS>-<pid>.log in local time (bug_report_info.LAUNCH_LOG reads the time back): two
+    starts in one second (a launcher beside another) get two files."""
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() if now is None else now))
+    return f"{LAUNCH_LOG_PREFIX}{stamp}-{os.getpid() if pid is None else pid}.log"
+
+
+def launch_log_header(settings: dict, repo: str = REPO, git=_git, channel: str | None = None,
+                      extra: dict | None = None, now: float | None = None) -> list[str]:
+    """The first lines of a launcher play log: when, which copy (channel, branch, commit), the switches PLAY passes
+    and the LEONIDA_* values it sets (extra_variables, with beta's saves folder). Home folders are scrubbed when the
+    lines are written (LaunchLog)."""
+    now = time.time() if now is None else now
+    channel = CHANNEL if channel is None else channel
+    variables = {**beta_saves_variable(settings, channel), **extra_variables(settings, extra)}
+    return [
+        "Mandy launcher play log",
+        "Started: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+        + time.strftime(" (UTC %Y-%m-%dT%H:%M:%SZ)", time.gmtime(now)),
+        f"Channel: {channel}",
+        f"Branch: {head_branch(repo, git) or '(none)'}",
+        f"Commit: {leonida_version(repo, git)}",
+        f"System: {platform.system()} {platform.release()} ({platform.version()})",
+        "Options: " + (" ".join(switch_args(settings)) or "(defaults)"),
+        "Variables: " + ("; ".join(f"{k}={v}" for k, v in variables.items()) or "(none)"),
+    ]
+
+
+class LaunchLog:
+    """One PLAY's launcher log (LAUNCHER-PLAY-LOG). Every write goes to the file at once (flushed), with home folders
+    as %USERPROFILE%; the reader thread copies the output in while the window's thread notes the steps, hence the
+    lock. After `fail` or `exited` the file is closed and further writes do nothing."""
+
+    def __init__(self, path: str, handle):
+        self.path = path
+        self._file = handle
+        self._lock = threading.Lock()
+        self._copied = 0
+        self._cut = False
+        self._home = _bug_report_module()
+
+    @classmethod
+    def start(cls, folder: str, lines: list[str], now: float | None = None, pid: int | None = None):
+        """Makes `folder`, removes our older logs beyond LAUNCH_LOGS_KEPT (the runtime's play-*.log are
+        play-nvidia.ps1's to prune) and opens a new one with `lines`; None when the folder cannot be written."""
+        try:
+            os.makedirs(folder, exist_ok=True)
+            ours = sorted(n for n in os.listdir(folder) if n.startswith(LAUNCH_LOG_PREFIX) and n.endswith(".log"))
+            for gone in ours[:max(0, len(ours) - (LAUNCH_LOGS_KEPT - 1))]:
+                try:
+                    os.remove(os.path.join(folder, gone))
+                except OSError:
+                    pass
+            path = os.path.join(folder, launch_log_name(now, pid))
+            handle = open(path, "a", encoding="utf-8", newline="\n")
+        except OSError:
+            return None
+        log = cls(path, handle)
+        for line in lines:
+            log.note(line)
+        return log
+
+    @property
+    def closed(self) -> bool:
+        return self._file is None
+
+    def _write(self, text: str) -> None:
+        with self._lock:
+            if self._file is None:
+                return
+            try:
+                self._file.write(self._home.HOME_FOLDER.sub(self._home.HOME, text))
+                self._file.flush()
+            except (OSError, ValueError):
+                pass
+
+    def note(self, line: str) -> None:
+        """A line of the launcher's own (a step, the command)."""
+        self._write(line.rstrip("\r\n") + "\n")
+
+    def output(self, text: str) -> None:
+        """A line of the scripts' or the game's output, up to LAUNCH_LOG_OUTPUT_BYTES in all."""
+        if self._cut:
+            return
+        self._copied += len(text)
+        if self._copied > LAUNCH_LOG_OUTPUT_BYTES:
+            self._cut = True
+            self.note(f"(output cut here: more than {LAUNCH_LOG_OUTPUT_BYTES // (1024 * 1024)} MB)")
+            return
+        self._write(text if text.endswith("\n") else text + "\n")
+
+    def close(self) -> None:
+        with self._lock:
+            if self._file is not None:
+                try:
+                    self._file.close()
+                except OSError:
+                    pass
+                self._file = None
+
+    def fail(self, reason: str) -> None:
+        """The start ended before the game ran: why, then the file is closed."""
+        self.note(f"Result: error: the game did not start: {reason}")
+        self.close()
+
+    def exited(self, code: int) -> None:
+        """The game's script ended with `code`: 0 is a normal end; any other is an error (with its hex form, an
+        NTSTATUS such as 0xC0000409 reads there)."""
+        if code == 0:
+            self.note("Result: exit code 0")
+        else:
+            self.note(f"Result: error: exit code {code} (0x{code & 0xFFFFFFFF:08X})")
+        self.close()
 
 
 # ---------------------------------------------------------------- mods
@@ -5652,6 +5784,7 @@ def run_gui() -> int:
             self.root = root
             self.settings = settings
             self.process: subprocess.Popen | None = None
+            self.play_log: LaunchLog | None = None   # this PLAY's launcher log, from its first step to its end
             self.kind = ""          # what runs: "game", "update" or "tool"
             self.what = ""          # the same, as the dialogs name it (translated)
             self.diagnostic = False
@@ -6538,10 +6671,12 @@ def run_gui() -> int:
             if self.process is not None:
                 return
             if not checked:   # the build tools first (with_build_tools), then this start
+                self.open_play_log(diagnostic)
                 self.with_build_tools(lambda: self.play(diagnostic, checked=True))
                 return
             self.collect_settings()
             if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
+                self.play_log_failed("no game folder holding " + EXPECTED_EXE + " was chosen")
                 return
             card = self.card_now()
             settings, extra = for_card(dict(self.settings), card), None
@@ -6555,8 +6690,11 @@ def run_gui() -> int:
                 command = play_command(settings, extra=extra, mask=card_mask(card),
                                        chosen=chosen_switches(switch_args(own), self.settings["last_switches"]))
             except ValueError as exc:
+                self.play_log_failed(str(exc))
                 messagebox.showwarning(t("Play"), str(exc))
                 return
+            if self.play_log is not None:
+                self.play_log.note("Command: " + " ".join(f'"{c}"' if " " in c else c for c in command))
             snapshot = launch_snapshot(dict(self.settings))   # the player's switches at this start, recorded once it runs
             # The files the card needs and lacks are always fetched first (no switch: needed_files is empty once
             # they are there); fetch_chain names the step in the Output panel.
@@ -6567,6 +6705,28 @@ def run_gui() -> int:
                 self.fetch_chain(fetches, lambda: self.start_game(command, card, diagnostic, snapshot, clear=False))
                 return
             self.start_game(command, card, diagnostic, snapshot)
+
+        def open_play_log(self, diagnostic):
+            """The launcher's log of this PLAY (LaunchLog), opened before anything else is checked; a log a start
+            before left open (a fetch stopped before the game) is closed first."""
+            if self.play_log is not None:
+                self.play_log.fail("a new start began before this one ended")
+            self.collect_settings()
+            extra = {"LEONIDA_D3D12_DRED": "1"} if diagnostic else None
+            settings = dict(self.settings, log=True) if diagnostic else dict(self.settings)
+            try:
+                lines = launch_log_header(settings, extra=extra)
+            except Exception as exc:   # git or the settings must not stop PLAY: the log says what it could not read
+                lines = ["Mandy launcher play log", f"(header not read: {type(exc).__name__})"]
+            if diagnostic:
+                lines.append("Run in diagnostic mode")
+            self.play_log = LaunchLog.start(logs_dir(), lines)
+
+        def play_log_failed(self, reason):
+            """The start ended before the game ran: the reason goes into the launcher's log, which is closed."""
+            if self.play_log is not None:
+                self.play_log.fail(reason)
+                self.play_log = None
 
         def offer_shortcut(self):
             """From source, once: "Add a Mandy shortcut to your desktop?" (never made without asking)."""
@@ -6651,6 +6811,7 @@ def run_gui() -> int:
             """PLAY or Update Mandy cannot run: the banner names what is missing, the Output panel and the status say
             why, and the install is offered (one question first)."""
             self.show_deps(missing)
+            self.play_log_failed(DEPS_REASON + " (missing: " + ", ".join(missing) + ")")
             self.append(t(DEPS_REASON) + "\n")
             self.status_var.set(t(DEPS_REASON))
             self.install_deps()
@@ -6788,12 +6949,19 @@ def run_gui() -> int:
                     self.update_before = launcher_fingerprint(REPO)
                 except Exception:   # a broken git must not stop the update: the printed line still counts
                     self.update_before = None
+            log = self.play_log if kind in ("game", "fetch") else None
             try:
                 self.process = spawn(command, REPO)
             except OSError as exc:
                 self.append(t("Could not start: {error}", error=exc) + "\n")
                 self.set_state("Could not start")
+                if kind == "game":
+                    self.play_log_failed(f"could not start the script: {exc}")
+                elif log is not None:
+                    log.note(f"{what}: could not start: {exc}")
                 return
+            if kind == "game":   # the log is the reader thread's from here: it writes the exit code and closes it
+                self.play_log = None
             self.kind, self.what = kind, what
             self.started = time.monotonic()
             self.diagnostic = False
@@ -6802,12 +6970,22 @@ def run_gui() -> int:
             self.draw_button()
             self.hint_var.set("")
             process = self.process
-            threading.Thread(target=self.read_output, args=(process,), daemon=True).start()
+            threading.Thread(target=self.read_output, args=(process, log, kind, what), daemon=True).start()
 
-        def read_output(self, process):
+        def read_output(self, process, log=None, kind="", what=""):
+            """The run's output into the window's queue, and into PLAY's launcher log (`log`) when it is a fetch or
+            the game: then the game's exit code ends the log."""
             for raw in iter(process.stdout.readline, b""):
-                self.lines.put(("line", process, raw.decode("utf-8", errors="replace")))
+                text = raw.decode("utf-8", errors="replace")
+                if log is not None:
+                    log.output(text)
+                self.lines.put(("line", process, text))
             code = process.wait()
+            if log is not None:
+                if kind == "game":
+                    log.exited(code)
+                else:
+                    log.note(f"{what}: exit code {code}")
             self.lines.put(("exit", process, code))
 
         def pump(self):
@@ -7517,6 +7695,8 @@ def run_gui() -> int:
                 return
             if messagebox.askyesno(t("Stop"), t("Stop {what}? Everything it started is ended.", what=self.what)):
                 self.chain = None   # a fetch PLAY started: the game does not start after it either
+                if self.kind == "fetch":
+                    self.play_log_failed("stopped by the player during the downloads")
                 stop_tree(self.process)
                 self.append("\n" + t("Stopping ...") + "\n")
 

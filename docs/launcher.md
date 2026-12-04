@@ -164,10 +164,19 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   short lines of plain text on the clipboard, to paste in Discord or in a GitHub issue: the commit and date, Windows'
   version, the card the newest `%LOCALAPPDATA%\Leonida\logs\play-*.log` names (the runtime logs no driver version,
   and the video memory only with `LEONIDA_ADAPTER`: those read "not in the log"), the profile, resolution, upscaler,
-  frame generation, switches and `LEONIDA_*` values PLAY runs with, and up to 10 error lines of that log. Each log
+  frame generation, switches and `LEONIDA_*` values PLAY runs with, how the last start ended (`Last start:`, from the
+  launcher's play log below) and up to 10 error lines of that log. Each log
   line is scrubbed: home folders become `%USERPROFILE%`, hex runs of 8 digits or more, `0x` values, hex-like names
   after a shader stage word and the values of `program=`, `shader=`, `pipeline=`, `pso=` and `hash=` are removed,
   and lines are cut at 200 characters. It holds no game data and no paths; read it before pasting anyway.
+- **The launcher's play log** (every PLAY, `LaunchLog`): `%LOCALAPPDATA%\Leonida\logs\play-launcher-<date>-<time>-<pid>.log`
+  is opened at PLAY's first step, before the build tools, the game folder and the scripts are checked, and holds the
+  time, the channel, branch and commit, the switches and `LEONIDA_*` values, the command, the scripts' and the game's
+  output (the runtime's stderr when `-Log` is off; at most 32 MB) and a `Result:` line: the exit code, or why the game
+  never started (no game folder, missing build tools, a script that could not start, downloads stopped). Home folders
+  are written as `%USERPROFILE%`; the newest ten are kept (`play-nvidia.ps1` prunes only its own `play-*.log`). Copy info
+  reads the runtime's `-Log` file when it was written for the same start, else this one. The idea is Darner's
+  (`record_startup_error`, a log for a start that fails while it is prepared), written again for this launcher.
 - **Direct3D 12 runtime** (Settings, under Graphics card; applied at once, for the copy in use): **Windows (built
   in)** on Windows 11 (no `D3D12\` folder beside `leonida.exe`, so it asks Windows for its own runtime), or an Agility
   SDK version, which runs `d3d12\scripts\get-d3d12.ps1 -Version <v>` (nuget.org, package and DLL SHA-256 and
