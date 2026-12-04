@@ -165,6 +165,8 @@ DEFAULTS: dict = {
     "repo_dir": "",          # the installed app's repository (first start: chosen, or downloaded); unused from source
     "shortcut_offered": False,   # from source: the "Mandy" desktop shortcut was offered once (Add or No thanks)
                              # while a runtime is built (without one, PLAY always says what is missing)
+    "auto_offered": False,   # the Auto preset was applied once at the first start (auto_first_start); a file
+                             # from before it counts as done (load_settings), so a player's own choices stay
 }
 # The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
@@ -216,9 +218,14 @@ def normalise(data: object) -> dict:
 def load_settings(path: str | None = None) -> dict:
     try:
         with open(path or config_path(), encoding="utf-8") as f:
-            return normalise(json.load(f))
+            data = json.load(f)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return normalise(None)
+    settings = normalise(data)
+    if isinstance(data, dict) and "auto_offered" not in data:
+        # Saved by a launcher from before the Auto preset: the player's own choices, never replaced by it.
+        settings["auto_offered"] = True
+    return settings
 
 
 def save_settings(settings: dict, path: str | None = None) -> None:
@@ -2643,6 +2650,131 @@ def gb(n: int | None, digits: int = 0) -> str:
     return "?" if n is None else f"{n / GIB:.{digits}f}"
 
 
+# ---------------------------------------------------------------- the Auto preset (LAUNCHER-AUTO-DETECT)
+
+# Tiers after Darner (TrustNo1/Darner, GPL-3.0-or-later) rig.rs, commits fa6e1e1..cb4bc0d; adjusted to Mandy's own
+# measurements. Darner cuts on the DXGI local budget (about 93 % of the card's memory); the launcher reads the card's
+# own memory (qwMemorySize, as play-nvidia.ps1), and the same cut-offs fall between the sizes cards are sold in, so a
+# 6 or 8 GB card is tier 1 either way, a 10 or 12 GB one tier 2, a 16 GB one tier 3, a 24 GB one tier 4.
+#
+# - tier 0, under 5.5 GB: Series S, DLSS Ultra performance (no DLSS: 540 lines), no frame generation. Basis: Darner's
+#   player reports (4-6 GB laptops); NOT measured by Mandy.
+# - tier 1, 5.5 to 9 GB: Series S, DLSS as the profile has it (720 lines to 1080), frame generation Auto (2x on RTX
+#   40/50). Basis: measured by Mandy on an RTX 4070 Laptop 8 GB, 15-18 fps, 2x shows about 30 (2026-11-28, one PC);
+#   Darner leaves frame generation off here.
+# - tier 2, 9 to 14 GB: as tier 1. Basis: Mandy runs Series S on an RTX 3080 10 GB and an RTX 5070 12 GB
+#   (d3d12/docs/findings.md); Series X crashed at boot on a 12 GB card (Darner's player reports).
+# - tier 3, 14 to 20 GB: Series X with its defaults (the game's own upscaler, 1080 to 1440 lines), frame generation
+#   Auto. Basis: measured by Mandy on an RTX 4060 Ti 16 GB, 16-18 fps (README), and an RX 6800 16 GB, 14-16 fps.
+# - tier 4, 20 GB and more: Series X; with DLSS, DLSS Quality. Basis: measured by Mandy on an RTX 3090 24 GB, Series X
+#   DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines (issue #3312, comment 8164); an RX 7900 XTX 24 GB
+#   plays Series X (d3d12/docs/findings.md).
+#
+# Caps: 16 GB of RAM or less -> at most tier 1 (Darner's player reports: those PCs crashed in the city; here the
+# Series X profile alone commits about 59 GB, memory_note); a laptop card -> at most tier 1 (Darner's player reports;
+# not measured by Mandy). Darner also caps RTX 20/30 at tier 2; Mandy's RTX 3090 run above plays Series X, so here
+# RTX 20/30 only lose DLSS frame generation, which they do not have. Cards without DLSS (AMD, Intel, a GTX): DLSS off
+# and no frame generation (FSR 3 stays a choice in Settings; not measured as a default). Unknown memory: tier 1.
+AUTO_TIER_LIMITS = (int(5.5 * GIB), 9 * GIB, 14 * GIB, 20 * GIB)   # the first memory of tiers 1, 2, 3 and 4
+AUTO_RAM_CAP = 16 * GIB + GIB // 2   # "16 GB" PCs show a little under 16 GiB
+AUTO_KEYS = ("series_s", "series_x", "dlss", "dlss_mode", "resolution", "frame_gen", "no_frame_gen", "fsr_frame_gen")
+RTX_SERIES = re.compile(r"RTX\s*(\d\d)\d\d", re.I)   # RTX 2070 -> 20, RTX 4090 -> 40, RTX 5070 Ti -> 50
+
+
+def auto_tier(vram: int) -> int:
+    """The tier of a card's memory in bytes (AUTO_TIER_LIMITS): 0 under 5.5 GB up to 4 at 20 GB and more; 1 when the
+    memory is unknown (0), the tier measured on the most PCs."""
+    if vram <= 0:
+        return 1
+    return sum(1 for limit in AUTO_TIER_LIMITS if vram >= limit)
+
+
+def auto_card(entries: list, adapter: str = "") -> tuple[str, int]:
+    """(name, memory in bytes) of the card the Auto preset judges, from the display class `entries` (read_entries):
+    among the cards the Graphics card list's `adapter` names (all when it is empty or names none, as card_facts), the
+    one with the most memory, an NVIDIA one first on a tie. ("", 0) when no card is read."""
+    cards = card_entries(entries)
+    wanted = adapter.strip().lower()
+    judged = [c for c in cards if wanted and wanted in c["name"].lower()] or cards
+    if not judged:
+        return "", 0
+    best = max(judged, key=lambda c: (c["memory"], card_vendor(c["name"]) == "nvidia"))
+    return best["name"], best["memory"]
+
+
+def auto_pick(vram: int, ram: int | None, name: str) -> dict:
+    """The Auto preset for a card with `vram` bytes of its own memory (0: unknown) named `name` ("" when none was
+    read) on a PC with `ram` bytes of RAM (None or 0: unknown), as the table above: {"tier", "memory_tier" (before the
+    caps), "cap" ("ram", "laptop" or ""), "vram", "ram", "name"} and the settings of AUTO_KEYS but series_x (Windows:
+    apply_auto). Pure: nothing is read here."""
+    memory_tier = auto_tier(vram)
+    tier, cap = memory_tier, ""
+    if ram and ram <= AUTO_RAM_CAP and tier > 1:
+        tier, cap = 1, "ram"
+    if "laptop" in name.lower() and tier > 1:
+        tier, cap = 1, cap or "laptop"
+    vendor = card_vendor(name)
+    rtx = vendor == "nvidia" and "rtx" in name.lower()
+    dlss = rtx or not name.strip()   # nothing read: the script's own defaults, as card_facts assumes NVIDIA
+    series = RTX_SERIES.search(name)
+    series = int(series.group(1)) if series and rtx else None
+    # DLSS frame generation: RTX 40 and later (or an RTX the name does not date, where the script decides), never at
+    # tier 0. Auto passes nothing, so play-nvidia.ps1's own rule (2x on RTX 40/50 with NVIDIA's files) still holds.
+    frame_gen = dlss and tier > 0 and (series is None or series >= 40)
+    return {"tier": tier, "memory_tier": memory_tier, "cap": cap, "vram": vram, "ram": ram or 0, "name": name,
+            "series_s": tier <= 2, "dlss": dlss,
+            "dlss_mode": "ultra" if dlss and tier == 0 else ("quality" if dlss and tier == 4 else ""),
+            "resolution": "540" if tier == 0 and not dlss else "",
+            "frame_gen": 0, "no_frame_gen": not frame_gen, "fsr_frame_gen": False}
+
+
+def apply_auto(settings: dict, pick: dict, windows: bool = WINDOWS) -> dict:
+    """`settings` with the picture and frame generation settings of `pick` (auto_pick), the others as they are. On
+    Windows Series X is the script's default (series_x stays off, no -SeriesX); on Linux it is --series-x."""
+    out = dict(settings)
+    for key in AUTO_KEYS:
+        if key in pick:
+            out[key] = pick[key]
+    out["series_x"] = not pick["series_s"] and not windows
+    return normalise(out)
+
+
+def auto_summary(pick: dict) -> str:
+    """What the Auto preset picks, in one line: "Series S, DLSS, frame generation Auto (8 GB card, 32 GB of RAM)"."""
+    parts = ["Series S" if pick["series_s"] else "Series X"]
+    modes = {"quality": t("Quality"), "balanced": t("Balanced"), "performance": t("Performance"),
+             "ultra": t("Ultra performance")}
+    if pick["dlss"]:
+        parts.append(t("DLSS {mode}", mode=modes[pick["dlss_mode"]]) if pick["dlss_mode"] else "DLSS")
+    else:
+        parts.append(t("no DLSS"))
+    if pick["resolution"]:
+        parts.append(t("{lines} lines", lines=pick["resolution"]))
+    parts.append(t("no frame generation") if pick["no_frame_gen"] else t("frame generation Auto"))
+    card = t("{gb} GB card", gb=gb(pick["vram"])) if pick["vram"] else t("card memory not read")
+    where = card + (", " + t("{gb} GB of RAM", gb=gb(pick["ram"])) if pick["ram"] else "")
+    return ", ".join(parts) + f" ({where})"
+
+
+def auto_first_start(settings: dict, entries: list, ram: int | None, path: str | None = None,
+                     windows: bool = WINDOWS) -> tuple[dict, dict | None]:
+    """At the first start (settings["auto_offered"] off: no settings file yet, or one the installed app's first start
+    wrote with only its repository), the Auto preset applied once and saved, with auto_offered on so it never runs
+    again: (settings, the pick). Otherwise, and off Windows, (settings, None) unchanged: settings a player saved are
+    never replaced."""
+    if settings.get("auto_offered") or not windows:
+        return settings, None
+    name, vram = auto_card(entries, settings.get("adapter", ""))
+    pick = auto_pick(vram, ram, name)
+    settings = apply_auto(settings, pick, windows)
+    settings["auto_offered"] = True
+    try:
+        save_settings(settings, path)
+    except OSError:
+        pass
+    return settings, pick
+
+
 def memory_note(series_x: bool, commit_limit: int | None, total_phys: int | None, short: bool = False) -> str | None:
     """The warning for a commit limit too low for the Series X profile: the long one under Settings' Profile, the
     `short` one on the Play card. None with Series S, a limit of SERIES_X_COMMIT_BYTES or more, or an unknown limit.
@@ -4088,6 +4220,7 @@ def run_gui() -> int:
             root.minsize(min(self.px(900), width), min(self.px(600), height))
             root.protocol("WM_DELETE_WINDOW", self.close)
             root.report_callback_exception = self.callback_failed
+            self.auto_shown = None   # the first start's Auto preset (auto_first_start), shown on the Play card
             root.columnconfigure(1, weight=1)
             root.rowconfigure(0, weight=1)
             self.build_all("Play")
@@ -4354,6 +4487,21 @@ def run_gui() -> int:
             self.memory_line.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(160), e.width - 4)))
             Tip([self.memory_line], page_file_steps(self.memory[1]), self.k)
             play.next_row += 1
+            # After the first start applied the Auto preset (auto_first_start): what it picked, in one line, and
+            # Change, which opens Settings. Hidden otherwise (render_auto).
+            self.auto_box = tk.Frame(play, bg=PANEL)
+            self.auto_box.grid(row=play.next_row, column=0, columnspan=2, sticky="ew", padx=px(16), pady=(px(4), 0))
+            self.auto_box.columnconfigure(0, weight=1)
+            self.auto_label = tk.Label(self.auto_box, text="", bg=PANEL, fg=MUTED, font=("Segoe UI", 8), anchor="w",
+                                       justify="left", wraplength=px(360), padx=0)
+            self.auto_label.grid(row=0, column=0, sticky="ew")
+            self.auto_label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(px(140), e.width - 4)))
+            change = tk.Label(self.auto_box, text=t("Change"), bg=PANEL, fg=TEXT, font=("Segoe UI", 8, "underline"),
+                              cursor="hand2", padx=0)
+            change.grid(row=0, column=1, sticky="ne", padx=(px(8), 0))
+            change.bind("<Button-1>", lambda _e: self.show("Settings"))
+            play.next_row += 1
+            self.render_auto()
             # What PLAY passes, so a player sees the options before starting (Settings changes them).
             self.options_var = tk.StringVar()
             options = tk.Label(play, textvariable=self.options_var, bg=PANEL, fg=MUTED, font=("Consolas", 8),
@@ -4707,6 +4855,22 @@ def run_gui() -> int:
                 self.options_var.set(t("Options: {switches}", switches=" ".join(args) or t("the defaults")))
             except (AttributeError, tk.TclError):
                 pass
+
+        def show_auto(self, pick):
+            """The Play card's line for the Auto preset the first start applied (`pick`: auto_pick)."""
+            self.auto_shown = pick
+            self.render_auto()
+
+        def render_auto(self):
+            box = getattr(self, "auto_box", None)
+            if box is None:
+                return
+            pick = getattr(self, "auto_shown", None)
+            if pick:
+                self.auto_label.configure(text=t("Settings picked for this PC: {what}", what=auto_summary(pick)))
+                box.grid()
+            else:
+                box.grid_remove()
 
         def refresh_memory(self):
             """The commit-limit warnings: Play's line from the profile the next PLAY runs (effective_console: the saved
@@ -5533,6 +5697,15 @@ def run_gui() -> int:
             picture = self.card(inner, 1, 0, t("Picture"), t("How the game is drawn and scaled"))
             # Windows: Series X is the script's default and -SeriesS the choice; Linux: play-linux.sh is Series S
             # unless --series-x.
+            # The Auto preset (auto_pick): fills Picture's and Frame generation's controls for this PC's card and
+            # RAM; Save keeps them, as any other change.
+            self.option(picture, t("Preset"), t("This PC: {what}", what=auto_summary(self.auto_now())),
+                        lambda parent: QuietButton(parent, t("Auto (recommended)"), self.apply_auto_preset, self.k),
+                        tip=t("Picks the profile, DLSS and frame generation from the card's memory and the PC's "
+                              "RAM: Series S under 14 GB of video memory, with 16 GB of RAM or less or on a laptop "
+                              "card; Series X from 14 GB; DLSS Quality from 20 GB. Press Save to keep it. Tiers "
+                              "after Darner's, set from Mandy's own runs."))
+            self.auto_note = self.rule_note(picture)
             profile = ("s" if s["series_s"] else "x") if WINDOWS else ("x" if s["series_x"] else "s")
             self.segmented(picture, "profile", profile, t("Profile"),
                            [("s", "Series S"), ("x", "Series X")],
@@ -5753,6 +5926,37 @@ def run_gui() -> int:
             note.grid_remove()
             card.next_row += 1
             return note
+
+        def auto_now(self):
+            """auto_pick for the card chosen in the Graphics card list (Default: this PC's card with the most memory)
+            and this PC's RAM, from the registry read once per window."""
+            if getattr(self, "card_read", None) is None:
+                self.card_read = read_entries()
+            adapter = self.settings.get("adapter", "")
+            if "adapter" in self.vars:
+                adapter = self.choices.get("adapter", {}).get(self.vars["adapter"].get(), "")
+            name, vram = auto_card(self.card_read, adapter)
+            return auto_pick(vram, self.memory[1], name)
+
+        def set_choice(self, key, value):
+            """A drop-down's or a row of buttons' control set to the entry of `value` (its label in the variable)."""
+            labels = {v: text for text, v in self.choices.get(key, {}).items()}
+            if key in self.vars and value in labels:
+                self.vars[key].set(labels[value])
+
+        def apply_auto_preset(self):
+            """Settings' Auto (recommended): the controls set to auto_pick's choices; nothing is saved before Save."""
+            pick = self.auto_now()
+            self.vars["profile"].set("s" if pick["series_s"] else "x")
+            self.vars["dlss"].set(pick["dlss"])
+            self.set_choice("dlss_mode", pick["dlss_mode"])
+            self.set_choice("resolution", pick["resolution"])
+            self.vars["fg_mode"].set("off" if pick["no_frame_gen"] else "dlss")
+            self.set_choice("frame_gen", "0")
+            note = getattr(self, "auto_note", None)
+            if note is not None:
+                note.configure(text=t("Auto set: {what}. Press Save to keep it.", what=auto_summary(pick)), fg=OK)
+                note.grid()
 
         def card_now(self):
             """card_facts of the card chosen in the Graphics card list (Default: this PC's cards; "vram" is always the
@@ -6935,8 +7139,12 @@ def run_gui() -> int:
     if not settings["game_dir"].strip():
         # A repository made with make_game.py names the game in game_path.txt: the installed app starts from it.
         settings["game_dir"] = game_dir_from_repo(REPO)
+    # The first start (no settings saved yet): the Auto preset once, said on the Play card. Never over saved ones.
+    settings, auto = auto_first_start(settings, read_entries(), physical_memory_bytes())
     try:
         app = Launcher(root, settings)
+        if auto:
+            app.show_auto(auto)
         if BOOTSTRAP_NOTE.get("setup"):
             app.append(t("Mandy Setup {version} or newer is needed for this update: download it from {url}",
                          version=BOOTSTRAP_NOTE["setup"], url=releases_url(settings)) + "\n")

@@ -156,6 +156,27 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
 - **Settings**: the page of the launcher mockup OreoFR chose: cards in two columns
   with switches, segmented choices and lists, a short line under some options and the longer text when the pointer
   rests on one; saved with **Save** (PLAY saves too):
+  - *Preset* (top of Picture): **Auto (recommended)** sets the profile, DLSS, its mode, the resolution and frame
+    generation for this PC (`auto_pick`), from the memory of the card chosen in Graphics card (Default: the card with
+    the most, `qwMemorySize` as `play-nvidia.ps1` reads it) and the PC's RAM; the line under it says what Auto picks
+    here, and nothing is saved before **Save**. At the **first start** (no settings saved yet, or only the installed
+    app's repository) the launcher applies it once, saves it with `auto_offered`, and the Play card says what it
+    picked in one line, with **Change** to open Settings. A settings file from before the preset counts as the
+    player's own and is never replaced. Tiers after Darner (TrustNo1/Darner, GPL-3.0-or-later) `rig.rs`, commits
+    `fa6e1e1`..`cb4bc0d`, adjusted to Mandy's own measurements:
+
+    | Card memory | Pick | Basis |
+    |---|---|---|
+    | under 5.5 GB | Series S, DLSS Ultra performance (no DLSS: 540 lines), no frame generation | Darner's player reports; not measured by Mandy |
+    | 5.5 to 9 GB | Series S, DLSS as the profile has it, frame generation Auto | measured by Mandy: RTX 4070 Laptop 8 GB, 15-18 fps, 2x shows about 30 (one PC) |
+    | 9 to 14 GB | the same | Mandy runs Series S on an RTX 3080 10 GB and an RTX 5070 12 GB (`d3d12/docs/findings.md`); Series X crashed at boot on a 12 GB card in Darner's player reports |
+    | 14 to 20 GB | Series X, its defaults, frame generation Auto | measured by Mandy: RTX 4060 Ti 16 GB (README), RX 6800 16 GB |
+    | 20 GB and more | Series X, with DLSS: DLSS Quality | measured by Mandy: RTX 3090 24 GB, Series X DLSS Quality 26.5-32.8 fps against 20.6-24.5 at 1440 lines |
+
+    16 GB of RAM or less, or a laptop card, keeps Series S (Darner's player reports; the Series X profile alone
+    commits about 59 GB). Cards without DLSS (AMD, Intel, a GTX) get DLSS off and no frame generation; RTX 20 and 30
+    keep their tier (Darner caps them, Mandy's RTX 3090 run does not need it) without DLSS frame generation, which
+    they lack. Unknown memory counts as 5.5 to 9 GB.
   - *Picture*: the profile (Series S is `-SeriesS`; Series X is the script's default), DLSS (off is `-NoDlss`), the
     DLSS mode (`-Dlss quality|balanced|performance|ultra`, Auto = none; on Series X DLSS makes the picture only with
     one), the resolution (`-Resolution`, Default = none, left out with a DLSS mode), the window shape (`-Aspect`:
@@ -387,7 +408,9 @@ options and their quoting, the Advanced mode window's reading of `switches.md` a
 options (unknown pairs kept, `"` and `;` refused), the F1 menu's file (reading it and deleting only that file), which
 console the warning follows, Settings' greying (`settings_rules`: frame generation with hardware ray tracing over
 Series S / X, 8 / 16 / 24 GB and `LEONIDA_FG_WITH_RT` unset / 1 / 0, and the NVIDIA-only controls on NVIDIA, AMD,
-Intel or a chosen card, the registry stubbed), the output pump's batches (`take_output`: 10 001 lines are one insert a turn), the
+Intel or a chosen card, the registry stubbed), the Auto preset (`AutoPresetTests`: the 5.5 / 9 / 14 / 20 GB
+edges, the 16 GB RAM and laptop caps, AMD, Intel and GTX without DLSS, RTX 20 / 30, an unknown card, and the first
+start applied once and never over saved settings), the output pump's batches (`take_output`: 10 001 lines are one insert a turn), the
 translations (every text of the window in every language), the language choice, the driver number, Copy my info, the
 mod list, what is new upstream (the pull requests' titles) and the Python offer of `Launcher.bat`.
 

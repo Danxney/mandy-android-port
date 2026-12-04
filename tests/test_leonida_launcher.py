@@ -3624,5 +3624,147 @@ class NewDefaultSourceTests(unittest.TestCase):
         self.assertEqual(launcher.stored_branch("", "main"), "")
 
 
+class AutoPresetTests(unittest.TestCase):
+    """The Auto preset (LAUNCHER-AUTO-DETECT): the tier of the card's memory and the PC's RAM, and the first start."""
+
+    G = 1 << 30
+
+    def pick(self, vram_gb, ram_gb=32, name="NVIDIA GeForce RTX 4070"):
+        return launcher.auto_pick(int(vram_gb * self.G), int(ram_gb * self.G) if ram_gb else None, name)
+
+    def test_tier_edges(self):
+        for vram, tier in ((4, 0), (5.49, 0), (5.5, 1), (8, 1), (8.99, 1), (9, 2), (12, 2), (13.99, 2), (14, 3),
+                           (16, 3), (19.99, 3), (20, 4), (24, 4), (32, 4)):
+            self.assertEqual(self.pick(vram, ram_gb=64)["tier"], tier, vram)
+        self.assertEqual(launcher.auto_tier(0), 1)   # memory unknown: the tier measured on the most PCs
+
+    def test_picks_by_tier_on_an_rtx_40(self):
+        p = self.pick(4, name="NVIDIA GeForce RTX 4050 Laptop GPU")
+        self.assertEqual((p["series_s"], p["dlss"], p["dlss_mode"], p["no_frame_gen"]), (True, True, "ultra", True))
+        for vram in (8, 12):
+            p = self.pick(vram)
+            self.assertEqual((p["series_s"], p["dlss"], p["dlss_mode"], p["resolution"], p["no_frame_gen"]),
+                             (True, True, "", "", False), vram)
+        p = self.pick(16, name="NVIDIA GeForce RTX 4060 Ti")
+        self.assertEqual((p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (False, "", False))
+        p = self.pick(24, name="NVIDIA GeForce RTX 4090")
+        self.assertEqual((p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (False, "quality", False))
+        self.assertEqual(p["frame_gen"], 0)   # Auto: the script's own 2x rule decides
+
+    def test_16_gb_of_ram_caps_at_series_s(self):
+        for ram in (8, 15.8, 16, 16.4):
+            p = self.pick(24, ram_gb=ram, name="NVIDIA GeForce RTX 4090")
+            self.assertEqual((p["tier"], p["memory_tier"], p["cap"], p["series_s"]), (1, 4, "ram", True), ram)
+        p = self.pick(24, ram_gb=31.8, name="NVIDIA GeForce RTX 4090")
+        self.assertEqual((p["tier"], p["cap"], p["series_s"]), (4, "", False))
+        # RAM unknown: no cap; the cap never raises a tier.
+        self.assertEqual(self.pick(16, ram_gb=None)["tier"], 3)
+        self.assertEqual(self.pick(4, ram_gb=8)["tier"], 0)
+
+    def test_laptop_cards_stay_on_series_s(self):
+        p = self.pick(16, ram_gb=64, name="NVIDIA GeForce RTX 4090 Laptop GPU")
+        self.assertEqual((p["tier"], p["cap"], p["series_s"]), (1, "laptop", True))
+
+    def test_amd_and_intel_get_no_dlss_and_no_frame_generation(self):
+        for name in ("AMD Radeon RX 6800", "Intel(R) Arc(TM) A770 Graphics", "NVIDIA GeForce GTX 1660 SUPER"):
+            for vram in (4, 8, 16, 24):
+                p = self.pick(vram, name=name)
+                self.assertFalse(p["dlss"], name)
+                self.assertEqual(p["dlss_mode"], "", name)
+                self.assertTrue(p["no_frame_gen"], name)
+                self.assertFalse(p["fsr_frame_gen"], name)
+            self.assertEqual(self.pick(4, name=name)["resolution"], "540")   # tier 0 without DLSS
+            self.assertEqual(self.pick(16, name=name)["series_s"], False)    # RX 6800 16 GB: Series X, measured
+
+    def test_rtx_20_30_keep_their_tier_without_dlss_frame_generation(self):
+        p = self.pick(24, ram_gb=64, name="NVIDIA GeForce RTX 3090")
+        self.assertEqual((p["tier"], p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (4, False, "quality", True))
+        p = self.pick(8, name="NVIDIA GeForce RTX 2070 SUPER")
+        self.assertEqual((p["tier"], p["dlss"], p["no_frame_gen"]), (1, True, True))
+        # An RTX the name does not date: frame generation left to the script.
+        self.assertFalse(self.pick(16, name="NVIDIA RTX A4000")["no_frame_gen"])
+        self.assertFalse(self.pick(8, name="NVIDIA GeForce RTX 5070")["no_frame_gen"])
+
+    def test_unknown_card(self):
+        p = launcher.auto_pick(0, None, "")
+        self.assertEqual((p["tier"], p["series_s"], p["dlss"], p["no_frame_gen"]), (1, True, True, False))
+        self.assertIn("card memory not read", launcher.auto_summary(p))
+        # A card read without its memory: tier 1, judged by its name.
+        p = launcher.auto_pick(0, 32 * self.G, "AMD Radeon RX 7900 XTX")
+        self.assertEqual((p["tier"], p["dlss"]), (1, False))
+
+    def test_auto_card_takes_the_largest_of_the_chosen(self):
+        entries = card_class(("Intel(R) UHD Graphics", 1), ("NVIDIA GeForce RTX 4070 Laptop GPU", 8))
+        self.assertEqual(launcher.auto_card(entries), ("NVIDIA GeForce RTX 4070 Laptop GPU", 8 * self.G))
+        self.assertEqual(launcher.auto_card(entries, "UHD"), ("Intel(R) UHD Graphics", 1 * self.G))
+        self.assertEqual(launcher.auto_card(entries, "#1")[0], "NVIDIA GeForce RTX 4070 Laptop GPU")
+        self.assertEqual(launcher.auto_card([]), ("", 0))
+
+    def test_summary_and_apply(self):
+        p = self.pick(8, ram_gb=32)
+        self.assertEqual(launcher.auto_summary(p), "Series S, DLSS, frame generation Auto (8 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(24, ram_gb=64, name="NVIDIA GeForce RTX 3090")),
+                         "Series X, DLSS Quality, no frame generation (24 GB card, 64 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(4, ram_gb=16, name="AMD Radeon RX 6500 XT")),
+                         "Series S, no DLSS, 540 lines, no frame generation (4 GB card, 16 GB of RAM)")
+        old = settings(series_s=False, dlss_mode="balanced", hardware_rt=True, log=True)
+        got = launcher.apply_auto(old, self.pick(4, name="AMD Radeon RX 6500 XT"), windows=True)
+        self.assertEqual(launcher.switch_args(got)[:3], ["-SeriesS", "-NoDlss", "-NoFrameGen"])
+        self.assertIn("-Resolution", launcher.switch_args(got))
+        self.assertTrue(got["hardware_rt"] and got["log"])            # what Auto does not pick stays
+        self.assertEqual(got["game_dir"], "D:/Games/TheGame")
+        x = launcher.apply_auto(settings(series_s=True), self.pick(16), windows=True)
+        self.assertNotIn("-SeriesX", launcher.switch_args(x))          # Windows: Series X is the script's default
+        self.assertNotIn("-SeriesS", launcher.switch_args(x))
+        self.assertTrue(launcher.apply_auto(settings(), self.pick(16), windows=False)["series_x"])   # Linux
+
+    def test_first_start_applies_once(self):
+        entries = card_class(("NVIDIA GeForce RTX 4070 Laptop GPU", 8))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            first = launcher.load_settings(path)                        # no file yet
+            self.assertFalse(first["auto_offered"])
+            got, pick = launcher.auto_first_start(first, entries, 32 * self.G, path, windows=True)
+            self.assertEqual(pick["tier"], 1)
+            self.assertTrue(got["series_s"] and got["auto_offered"])
+            saved = launcher.load_settings(path)
+            self.assertTrue(saved["series_s"] and saved["auto_offered"])
+            # The player picks Series X and saves: the next starts leave it.
+            saved["series_s"] = False
+            launcher.save_settings(saved, path)
+            again = launcher.load_settings(path)
+            got, pick = launcher.auto_first_start(again, entries, 32 * self.G, path, windows=True)
+            self.assertIsNone(pick)
+            self.assertFalse(got["series_s"])
+            self.assertFalse(launcher.load_settings(path)["series_s"])
+
+    def test_never_over_saved_settings(self):
+        entries = card_class(("NVIDIA GeForce RTX 4090", 24))
+        with tempfile.TemporaryDirectory() as tmp:
+            # A file from before the Auto preset (no auto_offered): the player's own, never replaced.
+            path = os.path.join(tmp, "launcher.json")
+            Path(path).write_text(json.dumps({"series_s": True, "dlss_mode": "performance"}), encoding="utf-8")
+            loaded = launcher.load_settings(path)
+            self.assertTrue(loaded["auto_offered"])
+            got, pick = launcher.auto_first_start(loaded, entries, 64 * self.G, path, windows=True)
+            self.assertIsNone(pick)
+            self.assertEqual((got["series_s"], got["dlss_mode"]), (True, "performance"))
+            # Saved again by this launcher, it stays the player's.
+            launcher.save_settings(got, path)
+            self.assertTrue(launcher.load_settings(path)["auto_offered"])
+            # The installed app's first start wrote only its repository: Auto still runs, the repository stays.
+            fresh = os.path.join(tmp, "fresh.json")
+            launcher.remember_repo(tmp, fresh)
+            loaded = launcher.load_settings(fresh)
+            got, pick = launcher.auto_first_start(loaded, entries, 64 * self.G, fresh, windows=True)
+            self.assertEqual(pick["tier"], 4)
+            self.assertEqual(launcher.load_settings(fresh)["repo_dir"], os.path.abspath(tmp))
+            # Off Windows nothing is applied.
+            none = os.path.join(tmp, "linux.json")
+            got, pick = launcher.auto_first_start(launcher.load_settings(none), entries, None, none, windows=False)
+            self.assertIsNone(pick)
+            self.assertFalse(os.path.exists(none))
+
+
 if __name__ == "__main__":
     unittest.main()

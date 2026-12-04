@@ -485,5 +485,20 @@
   "Try again, or download a zip instead.": "Versuche es erneut oder lade stattdessen ein Zip herunter.",
   "Yes": "Ja",
   "No": "Nein",
-  "OK": "OK"
+  "OK": "OK",
+  "DLSS {mode}": "DLSS {mode}",
+  "no DLSS": "kein DLSS",
+  "{lines} lines": "{lines} Zeilen",
+  "no frame generation": "keine Frame-Generierung",
+  "frame generation Auto": "Frame-Generierung Auto",
+  "{gb} GB card": "{gb}-GB-Karte",
+  "card memory not read": "Kartenspeicher nicht gelesen",
+  "{gb} GB of RAM": "{gb} GB RAM",
+  "Change": "Ändern",
+  "Settings picked for this PC: {what}": "Für diesen PC gewählte Einstellungen: {what}",
+  "Preset": "Voreinstellung",
+  "This PC: {what}": "Dieser PC: {what}",
+  "Auto (recommended)": "Auto (empfohlen)",
+  "Auto set: {what}. Press Save to keep it.": "Auto gesetzt: {what}. Mit Speichern behalten.",
+  "Picks the profile, DLSS and frame generation from the card's memory and the PC's RAM: Series S under 14 GB of video memory, with 16 GB of RAM or less or on a laptop card; Series X from 14 GB; DLSS Quality from 20 GB. Press Save to keep it. Tiers after Darner's, set from Mandy's own runs.": "Wählt Profil, DLSS und Frame-Generierung nach dem Speicher der Karte und dem RAM des PCs: Series S unter 14 GB Videospeicher, mit 16 GB RAM oder weniger oder auf einer Laptop-Karte; Series X ab 14 GB; DLSS Qualität ab 20 GB. Mit Speichern behalten. Stufen nach Darner, an Mandys eigene Messungen angepasst."
 }
