@@ -782,24 +782,26 @@ pub(crate) mod stream_log {
 /// when the first queue is made: the pool is not resized afterwards, so an
 /// A/B of this takes two runs, not `LEONIDA_AB` slices.
 ///
-/// Unset (or anything else that is not understood): one per processor, as
-/// before. `quarter`: a quarter of the processors, 2 at least and 8 at most.
-/// A number: that many (at least 1).
+/// Unset, 0 or unreadable: one per processor, as before. `quarter`: a
+/// quarter of the processors, 2 at least and 8 at most. A number: that many,
+/// at most 4 times the processors.
 ///
 /// Ported from Darner `crates/darner-hle/src/modules/dstorage.rs`
-/// (`shared_workers`, Upstream-Commit: 02c8969). Darner measured, driving in
-/// traffic, 26-31 % of the frames over 60 ms with a worker per processor
-/// against 20-21 % with a quarter of them: the workers take one lock among
-/// themselves and the threads a frame waits for, and one that loses its
-/// processor holds it up. Not measured on Mandy yet. Darner also lowers the
-/// workers' priority when the process does not share the frame's cores; Mandy
-/// has no such split and its workers already run at normal priority, which is
-/// the priority Darner uses on a shared machine.
+/// (`shared_workers`, Upstream-Commit: 02c8969). What Darner measured,
+/// driving in traffic: 16 workers at priority -1 (below normal) against 4
+/// workers at normal priority, 26-31 % of the frames over 60 ms against
+/// 20-21 %. Darner blames a worker that loses its processor while it holds a
+/// lock shared with the threads a frame waits for, and the low priority
+/// makes that worse; its two variables were never measured apart. Mandy's
+/// workers already run at normal priority, so the gain of fewer workers
+/// alone is a hypothesis here, not measured: that is what the two runs are
+/// for. Darner lowers the priority only when the process does not share the
+/// frame's cores; Mandy has no such split, so no priority is set.
 fn worker_count(setting: Option<&str>, processors: usize) -> (usize, &'static str) {
     match setting.map(str::trim) {
         Some("quarter") => ((processors / 4).clamp(2, 8), "quarter of the processors"),
         Some(v) => match v.parse::<usize>() {
-            Ok(n) if n > 0 => (n, "the number asked for"),
+            Ok(n) if n > 0 => (n.min(processors.saturating_mul(4)), "the number asked for (4 times the processors at most)"),
             _ => (processors, "one per processor (setting not understood)"),
         },
         None => (processors, "one per processor"),
@@ -1868,6 +1870,7 @@ mod worker_count_tests {
     #[test]
     fn a_number_is_taken_and_junk_falls_back() {
         assert_eq!(worker_count(Some(" 6 "), 32).0, 6);
+        assert_eq!(worker_count(Some("1000"), 8).0, 32);
         assert_eq!(worker_count(Some("0"), 16).0, 16);
         assert_eq!(worker_count(Some("many"), 16).0, 16);
         assert_eq!(worker_count(Some(""), 8).0, 8);
