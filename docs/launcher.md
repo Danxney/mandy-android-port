@@ -200,7 +200,10 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
     (`-FrameGen n`, the range `play-nvidia.ps1` takes), passed with the DLSS mode only (Off wins over FSR 3, FSR 3 over
     the multiplier). 3x and up are marked RTX 50: the scripts pass any of them whatever the card, and the runtime
     makes no more than the card does (`fg.rs` asks Streamline for its most), so an RTX 40 makes 2x and logs that it
-    was asked for more; a card without DLSS frame generation starts none. On Series X a multiplier also brings DLSS
+    was asked for more; a card without DLSS frame generation starts none. A DLSS multiplier of 4x or more on a
+    card of 8 GB of video memory or less (the `qwMemorySize` of the chosen card, as the Auto preset reads it;
+    unknown memory gives nothing) gets a warning-coloured line under the multiplier and on the Play page: it can
+    freeze the game, 2x is safer. The choice is not blocked. On Series X a multiplier also brings DLSS
     in (`-Dlss quality` unless a mode is chosen), where Auto leaves the title's own path. A multiplier saved by the
     older launcher shows as chosen and can be set back to Auto. Then the frame limit, Auto (nothing passed: the
     runtime's followed limit), 30, 40, 60 or No limit (`LEONIDA_FG_LIMIT_FPS` through `-More`); `-SmoothMotion`.

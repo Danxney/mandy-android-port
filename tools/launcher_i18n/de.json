@@ -510,5 +510,6 @@
   "Beta could not be downloaded: you stay on main.": "Beta konnte nicht heruntergeladen werden: du bleibst auf main.",
   "{folder} already exists and is not a Mandy copy: move or delete it, then pick beta again.": "{folder} existiert bereits und ist keine Mandy-Kopie: verschiebe oder lösche den Ordner und wähle dann erneut beta.",
   "In use: the beta copy in {folder} (branch beta). The branch above is the main copy's; switch in the window's bottom-left corner.": "In Verwendung: die Beta-Kopie in {folder} (Branch beta). Der Branch oben gehört zur main-Kopie; gewechselt wird unten links im Fenster.",
-  "changes under test": "Änderungen im Test"
+  "changes under test": "Änderungen im Test",
+  "Frame generation {n}x on a card of 8 GB or less can freeze the game: 2x is safer": "Bildgenerierung {n}x auf einer Karte mit 8 GB oder weniger kann das Spiel einfrieren: 2x ist sicherer"
 }
