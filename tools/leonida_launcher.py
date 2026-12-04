@@ -172,6 +172,8 @@ DEFAULTS: dict = {
                              # while a runtime is built (without one, PLAY always says what is missing)
     "auto_offered": False,   # the Auto preset was applied once at the first start (auto_first_start); a file
                              # from before it counts as done (load_settings), so a player's own choices stay
+    "whats_new": "",         # the What's new page per copy, as JSON (news_state): the commit last seen, the
+                             # update shown, the rail's badge and the "Mandy updated" banner still to show
 }
 # The remembered answer to "Install the build tools?".
 # The frame limits Settings offers (LEONIDA_FG_LIMIT_FPS); "" leaves the runtime's own, which follows the PC.
@@ -3564,6 +3566,269 @@ def enable_dpi_awareness(windows: bool = WINDOWS) -> None:
         pass
 
 
+# ---------------------------------------------------------------- What's new (CHANGELOG.md, LAUNCHER-WHATS-NEW)
+
+# CHANGELOG.md (docs: CHANGELOG-BY-DAY): one "## <Month D, YYYY>" section per UTC day, newest first, "### <category>"
+# subsections, "- " lines with their pull requests at the end, "  - " lines under one of them. The page shows the lines
+# an update brought: the file at the commit before it against the file after it, entry by entry (a rewrapped line is
+# the same entry; one moved to another day is not new). Nothing is fetched: the copy is already up to date.
+CHANGELOG_FILE = "CHANGELOG.md"
+KNOWN_ISSUES = "known issues"   # the category shown in the warning colour (compared lower-case)
+WHATS_NEW_KEY = "whats_new"     # the settings key: JSON, one record per copy ("main", "beta"), see news_state
+_REFS = re.compile(r"\s*\(([^()]*#\d+[^()]*)\)[.;:,]?\s*$")
+
+
+def changelog_plain(text: str) -> str:
+    """A changelog line as the page shows it: no Markdown marks (bold, code spans, links), spaces collapsed."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def changelog_item(raw: str) -> dict:
+    """One bullet's text (its wrapped lines joined) as {"text", "refs"}: the pull requests of a closing "(#N, ...)"
+    apart, to show them on the side."""
+    text = changelog_plain(raw)
+    m = _REFS.search(text)
+    if m and m.start() > 0:
+        return {"text": text[:m.start()].rstrip(" ;,"), "refs": m.group(1).strip()}
+    return {"text": text, "refs": ""}
+
+
+def parse_changelog(text: str) -> list[dict]:
+    """CHANGELOG.md as days, newest first as written: [{"day": "December 4, 2026", "categories": [{"name": "Graphics"
+    (or "" for lines before any ###), "entries": [{"text", "refs", "subs": [{"text", "refs"}], "key"}]}]}]. A day
+    heading is kept as written; "key" (the entry's Markdown with its sub-lines, spaces collapsed) is what
+    changelog_news compares. Text before the first day (the intro) is not an entry."""
+    days: list[dict] = []
+    entry = sub = None
+    raw_entry: list[str] = []
+
+    def close():
+        nonlocal entry, sub
+        if entry is not None:
+            entry["key"] = re.sub(r"\s+", " ", "\n".join(raw_entry)).strip()
+            first = changelog_item(entry.pop("_raw"))
+            entry.update(first)
+            entry["subs"] = [changelog_item(s) for s in entry["subs"]]
+        entry = sub = None
+
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if line.startswith("## "):
+            close()
+            days.append({"day": stripped[3:].strip(), "categories": []})
+            continue
+        if not days:
+            continue
+        day = days[-1]
+        if line.startswith("### "):
+            close()
+            day["categories"].append({"name": stripped[4:].strip(), "entries": []})
+            continue
+        if line.startswith("#"):
+            close()
+            continue
+        if not stripped:
+            continue   # a blank line inside a list: the next "- " starts the next entry
+        indent = len(line) - len(line.lstrip())
+        if indent == 0 and re.match(r"^[-*+] ", line):
+            close()
+            if not day["categories"]:
+                day["categories"].append({"name": "", "entries": []})
+            entry = {"_raw": stripped[2:], "subs": []}
+            raw_entry[:] = [stripped]
+            day["categories"][-1]["entries"].append(entry)
+            continue
+        if entry is None:
+            continue   # a paragraph under a day: not a change
+        raw_entry.append(stripped)
+        if re.match(r"^[-*+] ", stripped):
+            entry["subs"].append(stripped[2:])
+            sub = len(entry["subs"]) - 1
+        elif sub is not None:
+            entry["subs"][sub] += " " + stripped
+        else:
+            entry["_raw"] += " " + stripped
+    close()
+    for day in days:
+        day["categories"] = [c for c in day["categories"] if c["entries"]]
+    return days
+
+
+def changelog_count(days: list[dict]) -> int:
+    """How many changes `days` hold (an entry with its sub-lines counts once)."""
+    return sum(len(c["entries"]) for d in days for c in d["categories"])
+
+
+def changelog_categories(days: list[dict]) -> list[str]:
+    """The categories present in `days`, in their first order, once each (the page's filter row)."""
+    seen: list[str] = []
+    for day in days:
+        for category in day["categories"]:
+            if category["name"] and category["name"] not in seen:
+                seen.append(category["name"])
+    return seen
+
+
+def is_known_issues(name: str) -> bool:
+    return (name or "").strip().lower() == KNOWN_ISSUES
+
+
+def changelog_news(old_text: str | None, new_text: str) -> list[dict]:
+    """The entries of `new_text` that `old_text` (the file before the update) did not have, in parse_changelog's
+    shape, days and categories without new entries left out. Entries are compared whole (a rewrapped line is not new;
+    the same entry twice counts twice). Without a previous file (`old_text` None or without any day: a first start,
+    a copy from before CHANGELOG.md), the latest day."""
+    new = parse_changelog(new_text)
+    old = parse_changelog(old_text) if old_text else []
+    if not old:
+        return new[:1]
+    from collections import Counter
+    left = Counter(e["key"] for d in old for c in d["categories"] for e in c["entries"])
+    out = []
+    for day in new:
+        categories = []
+        for category in day["categories"]:
+            fresh = []
+            for entry in category["entries"]:
+                if left[entry["key"]] > 0:
+                    left[entry["key"]] -= 1
+                else:
+                    fresh.append(entry)
+            if fresh:
+                categories.append({"name": category["name"], "entries": fresh})
+        if categories:
+            out.append({"day": day["day"], "categories": categories})
+    return out
+
+
+def changelog_filter(days: list[dict], category: str) -> list[dict]:
+    """`days` with only `category` ("" = all of them)."""
+    if not category:
+        return days
+    out = []
+    for day in days:
+        kept = [c for c in day["categories"] if c["name"] == category]
+        if kept:
+            out.append({"day": day["day"], "categories": kept})
+    return out
+
+
+def read_changelog(repo: str) -> str | None:
+    """The copy's CHANGELOG.md as it is on disk; None when it has none (an old copy)."""
+    try:
+        with open(os.path.join(repo, CHANGELOG_FILE), encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def changelog_at(repo: str, commit: str, git=_git) -> str | None:
+    """CHANGELOG.md as it was at `commit` (git show); None when git cannot say (no such commit, no file then)."""
+    if not commit or not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
+        return None
+    try:
+        done = git(repo, "show", f"{commit}:{CHANGELOG_FILE}")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def repo_head(repo: str, git=_git) -> str:
+    """The copy's HEAD as a full hash; "" for a zip copy or when git does not run."""
+    if not os.path.exists(os.path.join(repo, ".git")):
+        return ""
+    try:
+        done = git(repo, "rev-parse", "HEAD")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    head = done.stdout.strip() if done.returncode == 0 else ""
+    return head if re.fullmatch(r"[0-9a-f]{40,64}", head) else ""
+
+
+NEWS_BLANK = {"head": "", "from": "", "to": "", "unseen": 0, "toast": False}
+
+
+def news_state(settings: dict, channel: str) -> dict:
+    """The copy's What's new record from the settings: "head" (the commit the launcher last saw the copy at), "from"
+    and "to" (the update the page shows; "from" "" = the latest day), "unseen" (the rail's badge, 0 once the page was
+    opened) and "toast" (the "Mandy updated" banner still to show, after a restart too)."""
+    try:
+        data = json.loads(settings.get(WHATS_NEW_KEY) or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    record = data.get(channel) if isinstance(data, dict) else None
+    state = dict(NEWS_BLANK)
+    if isinstance(record, dict):
+        for key, default in NEWS_BLANK.items():
+            value = record.get(key, default)
+            if type(value) is type(default):
+                state[key] = value
+    state["unseen"] = max(0, state["unseen"])
+    return state
+
+
+def news_store(settings: dict, channel: str, state: dict) -> str:
+    """The settings' WHATS_NEW_KEY value with `channel`'s record set to `state` (the other copy's kept)."""
+    try:
+        data = json.loads(settings.get(WHATS_NEW_KEY) or "{}")
+    except (TypeError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data[channel] = {key: state.get(key, default) for key, default in NEWS_BLANK.items()}
+    return json.dumps(data, sort_keys=True, separators=(",", ":"))
+
+
+def news_after(state: dict, head: str, changelog: str | None, old_changelog=None) -> dict:
+    """The record once the copy is at `head` (after Update Mandy, or found moved at a start). `changelog` is the file
+    now (None: the copy has none: no badge, no banner); old_changelog(commit) reads it at an earlier commit. The first
+    time (no "head" noted) only notes it. When HEAD moved, the update's new entries are counted from the commit before
+    it, or from the one before the update whose news the player has not opened yet (two updates, one page); entries
+    found -> the badge and the banner, none -> the record of the last news is left as it was."""
+    state = dict(state)
+    if not head:
+        return state
+    if changelog is None:
+        state.update(head=head, unseen=0, toast=False)
+        return state
+    before = state["head"]
+    state["head"] = head
+    if not before or before == head:
+        return state
+    base = state["from"] if state["unseen"] and state["from"] else before
+    old = old_changelog(base) if old_changelog else None
+    count = changelog_count(changelog_news(old, changelog)) if old is not None else 0
+    if count:
+        state.update({"from": base, "to": head, "unseen": count, "toast": True})
+    return state
+
+
+def news_page(state: dict, changelog: str | None, old_changelog=None) -> dict:
+    """What the What's new page shows: {"missing": no CHANGELOG.md, "days": the update's new entries (the latest day
+    without an update noted, or when the file before it cannot be read), "first": no update to compare,
+    "from"/"to": the update's commits}."""
+    if changelog is None:
+        return {"missing": True, "days": [], "first": True, "from": "", "to": ""}
+    old = old_changelog(state["from"]) if (old_changelog and state["from"]) else None
+    days = changelog_news(old, changelog)
+    first = old is None or not parse_changelog(old)
+    return {"missing": False, "days": days, "first": first, "from": "" if first else state["from"],
+            "to": "" if first else state["to"]}
+
+
+def news_toast_text(days: list[dict]) -> str:
+    """The banner's second line: the first new entry, and how many more."""
+    entries = [e for d in days for c in d["categories"] for e in c["entries"]]
+    if not entries:
+        return ""
+    first = entries[0]["text"].rstrip(":;,. ")
+    if len(first) > 90:
+        first = first[:87].rstrip() + "…"
+    return t("{first}, and {n} more.", first=first, n=len(entries) - 1) if len(entries) > 1 else first + "."
+
+
 # ---------------------------------------------------------------- mods
 
 def _mods_module():
@@ -5141,7 +5406,7 @@ def run_gui() -> int:
                 self.tip_window = None
 
     class Launcher:
-        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "Help", "About")
+        PAGES = ("Play", "Settings", "Controls", "Mods", "Saves", "Tools", "News", "Help", "About")
 
         def __init__(self, root, settings):
             self.root = root
@@ -5156,6 +5421,10 @@ def run_gui() -> int:
             self.checking = False            # an update check is running
             self.last_check: float | None = None
             self.rail_seen = ""
+            self.news = None        # the What's new record (news_state) and page (news_page), read off the thread
+            self.news_shown: dict | None = None
+            self.news_all = False   # the page shows the whole CHANGELOG.md ("Earlier changes")
+            self.news_filter = ""   # the category the page shows, "" = all
             # Tk sizes fonts in points, which follow the screen's scale; sizes in pixels go through px().
             self.k = max(1.0, root.winfo_fpixels("1i") / 96.0)
             root.title("Mandy Launcher")
@@ -5177,6 +5446,7 @@ def run_gui() -> int:
             self.read_rail()
             self.deps_missing, self.deps_prompted = [], False
             self.check_deps()   # from source too: Launcher.bat players and old zip copies never ran Mandy Setup
+            self.read_news()   # What's new: the copy's CHANGELOG.md, and whether an update brought new lines
             self.root.after(1500, self.offer_shortcut)
             self.pump()
             # At every start, whatever an older launcher saved: players with the old "Check for updates at start"
@@ -5233,10 +5503,12 @@ def run_gui() -> int:
             self.build_mods()
             self.build_saves()
             self.build_tools()
+            self.build_news()
             self.build_help()
             self.build_about()
             self.render_updates()
             self.show(page)
+            self.render_news()
 
         # ---- look
         def style(self):
@@ -5288,7 +5560,8 @@ def run_gui() -> int:
             tk.Label(nav, text=t("Launcher"), bg=NAV, fg=MUTED, font=("Segoe UI", 9),
                      anchor="w").pack(fill="x", padx=px(16), pady=(0, px(16)))
             names = {"Play": t("Play"), "Settings": t("Settings"), "Controls": t("Controls"), "Mods": t("Mods"),
-                     "Saves": t("Saves"), "Tools": t("Tools"), "Help": t("Help"), "About": t("About")}
+                     "Saves": t("Saves"), "Tools": t("Tools"), "News": t("What's new"), "Help": t("Help"),
+                     "About": t("About")}
             for name in self.PAGES:
                 row = tk.Frame(nav, bg=NAV, cursor="hand2")
                 row.pack(fill="x", pady=(0, px(2)))
@@ -5297,6 +5570,11 @@ def run_gui() -> int:
                 label = tk.Label(row, text=names[name], bg=NAV, fg=MUTED, font=("Segoe UI", 10), anchor="w",
                                  padx=px(13), pady=px(6), cursor="hand2")
                 label.pack(side="left", fill="x", expand=True)
+                if name == "News":
+                    # The count of changes the last update brought and the page has not shown yet (news_state).
+                    self.news_badge = tk.Label(row, text="", bg=PINK, fg=ON_ACCENT, font=("Segoe UI Semibold", 8),
+                                               padx=px(6), pady=0, cursor="hand2")
+                    self.news_badge.bind("<Button-1>", lambda _e: self.show("News"))
                 for widget in (row, label):
                     widget.bind("<Button-1>", lambda _e, n=name: self.show(n))
                     widget.bind("<Enter>", lambda _e, n=name: self.nav_hover(n, True))
@@ -5442,6 +5720,8 @@ def run_gui() -> int:
                 self.refresh_saves()
             if name == "Controls":
                 self.refresh_controls_note()
+            if name == "News":
+                self.news_opened()
 
         def title(self, parent, text, row=0, note=None):
             ttk.Label(parent, text=text, font=("Segoe UI Semibold", 20)).grid(row=row, column=0, columnspan=3,
@@ -6308,6 +6588,9 @@ def run_gui() -> int:
                 if kind == "deps":
                     self.show_deps(value)
                     continue
+                if kind == "news":
+                    self.apply_news(*value)
+                    continue
                 if kind in ("rail", "rail_version"):
                     # read_rail: (version, card); read_rail_version: the version alone, the card kept.
                     version, card = value if kind == "rail" else (value, getattr(self, "rail_card", ""))
@@ -6389,7 +6672,12 @@ def run_gui() -> int:
             except Exception:   # a broken git must not take the launcher down: the printed line still counts
                 pass
             self.launcher_updated = False
+            before = getattr(self, "update_before", None) or {}
             self.update_before = None
+            try:   # What's new: noted now, so a restart below finds the banner to show (news_after)
+                self.note_news(before.get("head", ""))
+            except Exception:
+                pass
             if not updated:
                 return ""
             need = needed_bootstrap(os.path.join(REPO, "tools", "leonida_launcher.py"))
@@ -6429,6 +6717,273 @@ def run_gui() -> int:
                 self.restart_launcher()
             else:
                 self.append(t("The launcher's files are new: close it and start it again to use them.") + "\n")
+
+        # ---- What's new (CHANGELOG.md): the page, the rail's badge and the banner after Update Mandy
+        def news_compute(self, before_head=""):
+            """The record and the page from the copy as it is now (git and the file; no network). `before_head`: the
+            commit Update Mandy started from, when the launcher had none noted (its first start was this one)."""
+            saved = news_state(load_settings(), CHANNEL)
+            if before_head and not saved["head"]:
+                saved["head"] = before_head
+            changelog = read_changelog(REPO)
+            older = lambda commit: changelog_at(REPO, commit)   # noqa: E731
+            state = news_after(saved, repo_head(REPO), changelog, older)
+            return state, news_page(state, changelog, older), saved
+
+        def read_news(self):
+            """At the start, off the window's thread: the copy may have moved since the last start (an update that
+            restarted the launcher, a git pull of the player's own)."""
+            def work():
+                try:
+                    state, page, saved = self.news_compute()
+                except Exception:
+                    return
+                self.lines.put(("news", None, (state, page, saved)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def note_news(self, before_head=""):
+            """The end of Update Mandy, on the window's thread so the record is saved before a restart."""
+            self.apply_news(*self.news_compute(before_head))
+
+        def apply_news(self, state, page, saved=None):
+            if state != saved:
+                self.write_news(state)
+            self.news = {"state": state, "page": page}
+            self.render_news()
+            if state["toast"] and state["unseen"] and not getattr(self, "restart_pending", False):
+                self.show_news_toast()
+
+        def write_news(self, state):
+            """The record into the saved settings (this key only, as write_channel: an unsaved edit on the Settings page
+            stays unsaved) and into the window's own."""
+            saved = load_settings()
+            value = news_store(saved, CHANNEL, state)
+            saved[WHATS_NEW_KEY] = self.settings[WHATS_NEW_KEY] = value
+            try:
+                save_settings(saved)
+            except OSError:
+                pass
+
+        def news_opened(self):
+            """The page was shown: the badge and the banner go."""
+            self.hide_news_toast()
+            news = self.news
+            if not news or not (news["state"]["unseen"] or news["state"]["toast"]):
+                return
+            news["state"] = dict(news["state"], unseen=0, toast=False)
+            self.write_news(news["state"])
+            self.render_news_badge()
+
+        def build_news(self):
+            px = self.px
+            page = self.pages["News"]
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(0, weight=1)
+            inner = ttk.Frame(page, padding=(px(28), px(22)))
+            inner.grid(row=0, column=0, sticky="nsew")
+            inner.columnconfigure(0, weight=1)
+            inner.rowconfigure(3, weight=1)
+            self.news_title = tk.StringVar(value=t("What's new"))
+            ttk.Label(inner, textvariable=self.news_title, font=("Segoe UI Semibold", 20)).grid(row=0, column=0,
+                                                                                               sticky="w")
+            self.news_lead = tk.StringVar(value="")
+            ttk.Label(inner, textvariable=self.news_lead, style="Muted.TLabel", wraplength=px(760),
+                      justify="left").grid(row=1, column=0, sticky="w", pady=(px(2), px(12)))
+            self.news_chips = tk.Frame(inner, bg=BG)
+            self.news_chips.grid(row=2, column=0, sticky="w", pady=(0, px(12)))
+            box = tk.Frame(inner, bg=BG)
+            box.grid(row=3, column=0, sticky="nsew")
+            box.columnconfigure(0, weight=1)
+            box.rowconfigure(0, weight=1)
+            text = tk.Text(box, bg=PANEL, fg=TEXT, relief="flat", wrap="word", font=("Segoe UI", 10),
+                           highlightthickness=1, highlightbackground=LINE, padx=px(18), pady=px(14), cursor="arrow",
+                           spacing1=px(2), spacing3=px(2), height=8, state="disabled", takefocus=0)
+            scroll = ttk.Scrollbar(box, orient="vertical", command=text.yview)
+            text.configure(yscrollcommand=scroll.set)
+            text.grid(row=0, column=0, sticky="nsew")
+            scroll.grid(row=0, column=1, sticky="ns")
+            indent, sub = px(18), px(36)
+            text.tag_configure("day", font=("Segoe UI Semibold", 12), foreground=TEXT, spacing1=px(10),
+                               spacing3=px(4))
+            text.tag_configure("cat", font=("Segoe UI Semibold", 9), foreground=blend(VIOLET, "#ffffff", 0.35),
+                               spacing1=px(8))
+            text.tag_configure("known", font=("Segoe UI Semibold", 9), foreground=WARN, spacing1=px(8))
+            text.tag_configure("entry", lmargin1=0, lmargin2=indent)
+            text.tag_configure("sub", lmargin1=indent, lmargin2=sub, foreground=MUTED)
+            text.tag_configure("dot", foreground=PINK)
+            text.tag_configure("warn_dot", foreground=WARN)
+            text.tag_configure("refs", foreground=FAINT, font=("Segoe UI", 9))
+            text.tag_configure("note", foreground=MUTED)
+            self.news_text = text
+            foot = tk.Frame(inner, bg=BG)
+            foot.grid(row=4, column=0, sticky="ew", pady=(px(10), 0))
+            self.news_more = tk.Label(foot, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9), cursor="hand2")
+            self.news_more.pack(side="left")
+            self.news_more.bind("<Button-1>", lambda _e: self.toggle_news_all())
+            self.news_more.bind("<Enter>", lambda _e: self.news_more.configure(fg=TEXT))
+            self.news_more.bind("<Leave>", lambda _e: self.news_more.configure(fg=MUTED))
+            self.news_beta = None
+            if CHANNEL == BETA_BRANCH:
+                # The beta copy reads its own CHANGELOG.md; what beta adds over main is in BETA.md.
+                self.news_beta = tk.Label(foot, text=t("Beta copy: the changes under test are listed in BETA.md ›"),
+                                          bg=BG, fg=BETA_TEXT, font=("Segoe UI", 9), cursor="hand2")
+                self.news_beta.pack(side="right")
+                self.news_beta.bind("<Button-1>", lambda _e: self.open_file(os.path.join(REPO, BETA_FILE)))
+
+        def open_file(self, path):
+            try:
+                if WINDOWS:
+                    os.startfile(path)  # noqa: S606 (a file of the player's copy they asked to read)
+                else:
+                    subprocess.Popen(["xdg-open", path])
+            except OSError as exc:
+                messagebox.showerror("Mandy", t("Could not open {path}: {error}", path=path, error=exc))
+
+        def toggle_news_all(self):
+            self.news_all = not self.news_all
+            self.news_filter = ""
+            self.render_news()
+
+        def pick_news_filter(self, name):
+            self.news_filter = name
+            self.render_news()
+
+        def render_news_badge(self):
+            badge = getattr(self, "news_badge", None)
+            if badge is None:
+                return
+            news = self.news
+            count = news["state"]["unseen"] if news and not news["page"]["missing"] else 0
+            if count and self.current != "News":
+                badge.configure(text=str(count) if count < 100 else "99+")
+                badge.pack(side="right", padx=(0, self.px(12)))
+            else:
+                badge.pack_forget()
+
+        def render_news(self):
+            """The What's new page from self.news: the update's new entries (or the latest day), or the whole file."""
+            if getattr(self, "news_text", None) is None:
+                return
+            self.render_news_badge()
+            news = self.news
+            text = self.news_text
+            for child in self.news_chips.winfo_children():
+                child.destroy()
+            text.configure(state="normal")
+            text.delete("1.0", "end")
+            if news is None:
+                self.news_lead.set(t("Reading the changelog…"))
+                self.news_more.configure(text="")
+                text.configure(state="disabled")
+                return
+            page, state = news["page"], news["state"]
+            if page["missing"]:
+                self.news_title.set(t("What's new"))
+                self.news_lead.set(t("This copy has no CHANGELOG.md yet: Update Mandy brings it."))
+                self.news_more.configure(text="")
+                text.configure(state="disabled")
+                return
+            if self.news_all:
+                days = parse_changelog(read_changelog(REPO) or "")
+                self.news_title.set(t("What's new"))
+                self.news_lead.set(t("Every change, newest first."))
+                self.news_more.configure(text=t("‹ Back to the latest changes"))
+            else:
+                days = page["days"]
+                count = changelog_count(days)
+                if page["first"]:
+                    self.news_title.set(t("What's new"))
+                    self.news_lead.set(t("The latest day of the changelog. After your next Update Mandy, this page "
+                                         "shows what it brought."))
+                else:
+                    self.news_title.set(t("What's new since your last update"))
+                    self.news_lead.set(t("You were on {old}, you're now on {new}: {n} change(s).",
+                                         old=page["from"][:9], new=page["to"][:9], n=count))
+                self.news_more.configure(text=t("Earlier changes ›"))
+            categories = changelog_categories(days)
+            if self.news_filter not in categories:
+                self.news_filter = ""
+            if len(categories) > 1:
+                for name in [""] + categories:
+                    chosen = name == self.news_filter
+                    known = is_known_issues(name)
+                    chip = tk.Label(self.news_chips, text=name or t("All"), font=("Segoe UI", 9), cursor="hand2",
+                                    bg=VIOLET_DEEP if chosen else RAISED,
+                                    fg=ON_ACCENT if chosen else (WARN if known else TEXT),
+                                    padx=self.px(12), pady=self.px(3))
+                    chip.pack(side="left", padx=(0, self.px(6)))
+                    chip.bind("<Button-1>", lambda _e, n=name: self.pick_news_filter(n))
+            shown = changelog_filter(days, self.news_filter)
+            if not shown:
+                text.insert("end", t("Nothing in the changelog yet."), ("note",))
+            for d, day in enumerate(shown):
+                text.insert("end", ("\n" if d else "") + day["day"] + "\n", ("day",))
+                for category in day["categories"]:
+                    known = is_known_issues(category["name"])
+                    if category["name"]:
+                        text.insert("end", category["name"] + "\n", ("known" if known else "cat",))
+                    for entry in category["entries"]:
+                        text.insert("end", "•  ", ("entry", "warn_dot" if known else "dot"),
+                                    entry["text"], ("entry",))
+                        if entry["refs"]:
+                            text.insert("end", "   " + entry["refs"], ("entry", "refs"))
+                        text.insert("end", "\n", ("entry",))
+                        for sub in entry["subs"]:
+                            text.insert("end", "–  " + sub["text"], ("sub",))
+                            if sub["refs"]:
+                                text.insert("end", "   " + sub["refs"], ("sub", "refs"))
+                            text.insert("end", "\n", ("sub",))
+            text.configure(state="disabled")
+            text.yview_moveto(0)
+
+        def show_news_toast(self):
+            """The "Mandy updated" banner at the bottom of the window: See what's new, or Later (the badge stays)."""
+            self.hide_news_toast()
+            news = self.news
+            if not news or getattr(self, "content", None) is None:
+                return
+            px = self.px
+            count = news["state"]["unseen"]
+            toast = tk.Frame(self.content, bg=PANEL2, highlightthickness=1, highlightbackground=VIOLET)
+            title = (t("Mandy updated: 1 change") if count == 1 else
+                     t("Mandy updated: {n} changes", n=count))
+            tk.Label(toast, text=title, bg=PANEL2, fg=TEXT, font=("Segoe UI Semibold", 11),
+                     anchor="w").pack(fill="x", padx=px(16), pady=(px(12), 0))
+            line = news_toast_text(news["page"]["days"])
+            if line:
+                tk.Label(toast, text=line, bg=PANEL2, fg=MUTED, font=("Segoe UI", 9), anchor="w", justify="left",
+                         wraplength=px(420)).pack(fill="x", padx=px(16), pady=(px(2), 0))
+            buttons = tk.Frame(toast, bg=PANEL2)
+            buttons.pack(fill="x", padx=px(16), pady=(px(10), px(12)))
+            see = tk.Label(buttons, text=t("See what's new"), bg=VIOLET_DEEP, fg=ON_ACCENT, font=("Segoe UI", 9),
+                           cursor="hand2", padx=px(14), pady=px(5))
+            see.pack(side="left")
+            see.bind("<Button-1>", lambda _e: self.show("News"))
+            see.bind("<Enter>", lambda _e: see.configure(bg=VIOLET))
+            see.bind("<Leave>", lambda _e: see.configure(bg=VIOLET_DEEP))
+            later = tk.Label(buttons, text=t("Later"), bg=RAISED, fg=TEXT, font=("Segoe UI", 9), cursor="hand2",
+                             padx=px(14), pady=px(5))
+            later.pack(side="left", padx=(px(8), 0))
+            later.bind("<Button-1>", lambda _e: self.news_later())
+            toast.place(relx=0.5, rely=1.0, anchor="s", y=-px(18))
+            toast.lift()
+            self.news_toast = toast
+
+        def hide_news_toast(self):
+            toast = getattr(self, "news_toast", None)
+            self.news_toast = None
+            if toast is not None:
+                try:
+                    toast.destroy()
+                except tk.TclError:
+                    pass
+
+        def news_later(self):
+            """The banner goes for good; the badge stays until the page is opened."""
+            self.hide_news_toast()
+            if self.news and self.news["state"]["toast"]:
+                self.news["state"] = dict(self.news["state"], toast=False)
+                self.write_news(self.news["state"])
 
         # ---- what to send when asking for help
         def copy_info(self):

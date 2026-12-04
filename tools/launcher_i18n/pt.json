@@ -543,5 +543,22 @@
   "The download failed.": "O download falhou.",
   "Git said: {detail}": "O Git disse: {detail}",
   "The address could not be found: try another DNS (such as 1.1.1.1), or turn off your VPN or proxy.": "O endereço não foi encontrado: experimente outro DNS (por exemplo 1.1.1.1) ou desligue a VPN ou o proxy.",
-  "Your antivirus's HTTPS/web scanning, a VPN or a proxy may be blocking Git: turn it off for a moment and try again.": "A verificação HTTPS/web do seu antivírus, uma VPN ou um proxy pode estar a bloquear o Git: desligue-o por um momento e tente de novo."
+  "Your antivirus's HTTPS/web scanning, a VPN or a proxy may be blocking Git: turn it off for a moment and try again.": "A verificação HTTPS/web do seu antivírus, uma VPN ou um proxy pode estar a bloquear o Git: desligue-o por um momento e tente de novo.",
+  "All": "Tudo",
+  "Beta copy: the changes under test are listed in BETA.md ›": "Cópia beta: as mudanças em teste estão listadas em BETA.md ›",
+  "Earlier changes ›": "Mudanças anteriores ›",
+  "Every change, newest first.": "Todas as mudanças, das mais recentes às mais antigas.",
+  "Later": "Mais tarde",
+  "Mandy updated: 1 change": "Mandy atualizado: 1 mudança",
+  "Mandy updated: {n} changes": "Mandy atualizado: {n} mudanças",
+  "Nothing in the changelog yet.": "Ainda não há nada no changelog.",
+  "Reading the changelog…": "Lendo o changelog…",
+  "See what's new": "Ver as novidades",
+  "The latest day of the changelog. After your next Update Mandy, this page shows what it brought.": "O último dia do changelog. Após o seu próximo Atualizar Mandy, esta página mostra o que ele trouxe.",
+  "This copy has no CHANGELOG.md yet: Update Mandy brings it.": "Esta cópia ainda não tem CHANGELOG.md: Atualizar Mandy o traz.",
+  "What's new": "Novidades",
+  "What's new since your last update": "Novidades desde a sua última atualização",
+  "You were on {old}, you're now on {new}: {n} change(s).": "Você estava em {old}, agora está em {new}: {n} mudança(s).",
+  "{first}, and {n} more.": "{first}, e mais {n}.",
+  "‹ Back to the latest changes": "‹ Voltar às últimas mudanças"
 }

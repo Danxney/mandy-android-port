@@ -543,5 +543,22 @@
   "The download failed.": "La descarga ha fallado.",
   "Git said: {detail}": "Git dijo: {detail}",
   "The address could not be found: try another DNS (such as 1.1.1.1), or turn off your VPN or proxy.": "No se encontró la dirección: pruebe otro DNS (por ejemplo 1.1.1.1) o desactive su VPN o proxy.",
-  "Your antivirus's HTTPS/web scanning, a VPN or a proxy may be blocking Git: turn it off for a moment and try again.": "El análisis HTTPS/web de su antivirus, una VPN o un proxy puede estar bloqueando Git: desactívelo un momento y vuelva a intentarlo."
+  "Your antivirus's HTTPS/web scanning, a VPN or a proxy may be blocking Git: turn it off for a moment and try again.": "El análisis HTTPS/web de su antivirus, una VPN o un proxy puede estar bloqueando Git: desactívelo un momento y vuelva a intentarlo.",
+  "All": "Todo",
+  "Beta copy: the changes under test are listed in BETA.md ›": "Copia beta: los cambios en prueba están en BETA.md ›",
+  "Earlier changes ›": "Cambios anteriores ›",
+  "Every change, newest first.": "Todos los cambios, del más reciente al más antiguo.",
+  "Later": "Más tarde",
+  "Mandy updated: 1 change": "Mandy actualizado: 1 cambio",
+  "Mandy updated: {n} changes": "Mandy actualizado: {n} cambios",
+  "Nothing in the changelog yet.": "Aún no hay nada en el changelog.",
+  "Reading the changelog…": "Leyendo el changelog…",
+  "See what's new": "Ver las novedades",
+  "The latest day of the changelog. After your next Update Mandy, this page shows what it brought.": "El último día del changelog. Tras su próximo Actualizar Mandy, esta página muestra lo que trajo.",
+  "This copy has no CHANGELOG.md yet: Update Mandy brings it.": "Esta copia aún no tiene CHANGELOG.md: Actualizar Mandy lo trae.",
+  "What's new": "Novedades",
+  "What's new since your last update": "Novedades desde su última actualización",
+  "You were on {old}, you're now on {new}: {n} change(s).": "Estaba en {old}, ahora está en {new}: {n} cambio(s).",
+  "{first}, and {n} more.": "{first}, y {n} más.",
+  "‹ Back to the latest changes": "‹ Volver a los últimos cambios"
 }

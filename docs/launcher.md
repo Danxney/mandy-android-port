@@ -166,6 +166,16 @@ needs its line in every file, which `tests/test_leonida_launcher.py` checks (sam
   line is scrubbed: home folders become `%USERPROFILE%`, hex runs of 8 digits or more, `0x` values, hex-like names
   after a shader stage word and the values of `program=`, `shader=`, `pipeline=`, `pso=` and `hash=` are removed,
   and lines are cut at 200 characters. It holds no game data and no paths; read it before pasting anyway.
+- **What's new** (in the rail before Help): the lines of `CHANGELOG.md` the last **Update Mandy** brought, by day
+  (headings as written) and category, with a filter row (All and the categories present), **Known issues** in the
+  warning colour and **Earlier changes** for the whole file. New lines are found by reading the file at the commit
+  before the update (`git show <old>:CHANGELOG.md`) and after it and comparing whole entries (a bullet with its
+  sub-lines; a rewrapped or moved entry is not new), so nothing is fetched. Before any update is noted (a first
+  start, a zip copy) it shows the latest day. After an update that brings lines, a **Mandy updated: N changes**
+  banner offers **See what's new** or **Later**, and the rail shows the count until the page is opened; both are kept
+  in the settings' `whats_new` (per copy: the commit last seen, the update shown, the count, the banner), so they
+  survive the restart after an update of the launcher. Each copy reads its own file; the beta copy links `BETA.md`.
+  A copy without `CHANGELOG.md` says so and shows no count. `tests/test_launcher_whats_new.py` covers the reading.
 - **Settings**: the page of the launcher mockup OreoFR chose: cards in two columns
   with switches, segmented choices and lists, a short line under some options and the longer text when the pointer
   rests on one; saved with **Save** (PLAY saves too):
