@@ -175,11 +175,16 @@ pub(crate) fn peek(c: C) -> u64 {
 
 /// Counter `i`, all sets together, from now on 0.
 fn taken(i: usize) -> u64 {
+    // (Under the lock `total` takes too: a swap and its add are one step to it.)
+    let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
     let n = COUNT.iter().map(|b| b.0[i].swap(0, Relaxed)).sum();
     // What the log took still counts for an A/B phase ([`total`]); the log is the cold path.
     GONE[i].fetch_add(n, Relaxed);
     n
 }
+
+/// Held by [`taken`] and [`total`] (both cold: the log, a phase's end).
+static TAKING: Mutex<()> = Mutex::new(());
 
 /// What [`log`] has taken of each counter so far, so that [`total`] never goes back to 0.
 static GONE: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -187,6 +192,7 @@ static GONE: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 /// The counter since the run began, taken by the log or not yet ([`peek`] goes back to 0 with it).
 pub(crate) fn total(c: C) -> u64 {
     let i = c as usize;
+    let _one = TAKING.lock().unwrap_or_else(|e| e.into_inner());
     GONE[i].load(Relaxed) + COUNT.iter().map(|b| b.0[i].load(Relaxed)).sum::<u64>()
 }
 
@@ -1549,5 +1555,24 @@ pub(crate) fn log(frames: f64) {
             bytes as f64 / 1e6 / frames,
             us as f64 / 1e3 / frames
         );
+    }
+}
+
+#[cfg(test)]
+mod total_tests {
+    use super::{C, add, taken, total};
+
+    /// `total` goes on counting what a log took (the counter is one no other test adds to).
+    #[test]
+    fn a_total_stays_right_after_the_log_took_the_counter() {
+        let before = total(C::GpuWritesLeftOutBytes);
+        add(C::GpuWritesLeftOutBytes, 7);
+        assert_eq!(total(C::GpuWritesLeftOutBytes), before + 7);
+        assert_eq!(taken(C::GpuWritesLeftOutBytes as usize), 7);
+        assert_eq!(total(C::GpuWritesLeftOutBytes), before + 7);
+        add(C::GpuWritesLeftOutBytes, 3);
+        assert_eq!(total(C::GpuWritesLeftOutBytes), before + 10);
+        assert_eq!(taken(C::GpuWritesLeftOutBytes as usize), 3);
+        assert_eq!(total(C::GpuWritesLeftOutBytes), before + 10);
     }
 }

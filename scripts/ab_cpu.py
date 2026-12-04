@@ -1,6 +1,7 @@
 """Reads the `A/B phase` lines of a leonida.log (LEONIDA_AB) and tells, for the phases in the world
 (draws a frame >= 1000), by switch bit: the median of each metric with the bit off and on, and the
-paired difference of phase N against phase N-1 (the two differing in that bit alone) with a 95 %
+paired difference of phase N against phase N^2^bit (same cycle, differing in that bit alone;
+each phase in one pair at most) with a 95 %
 interval. Metrics: frame time (mean), the card's busy time, and the CPU block of each phase
 (list calls, tables asked, searching, submitting threads' user and kernel time), and the
 spikes: p99 of the frames, and the phases with a frame over 100 ms. Each paired difference says
@@ -74,11 +75,16 @@ def report(phases):
             off = [p[name] for p in phases.values() if not p["bits"] >> bit & 1 and name in p]
             on = [p[name] for p in phases.values() if p["bits"] >> bit & 1 and name in p]
             diffs = []
+            # Disjoint pairs: phase N with N ^ 2^bit, which is the same cycle of the switches (the
+            # bits of a phase are its number modulo 2^k) and differs in that bit alone. Each
+            # phase is in one pair at most, so the differences do not share a measure.
             for number, p in phases.items():
-                q = phases.get(number - 1)
-                if q is None or name not in p or name not in q or p["bits"] ^ q["bits"] != 1 << bit:
+                q = phases.get(number ^ (1 << bit))
+                if not p["bits"] >> bit & 1 or q is None or name not in p or name not in q:
                     continue
-                diffs.append(p[name] - q[name] if p["bits"] >> bit & 1 else q[name] - p[name])
+                if p["bits"] ^ q["bits"] != 1 << bit:
+                    continue
+                diffs.append(p[name] - q[name])
             if name == "over100" and off and on:
                 out.append(
                     f"  phases with a frame over 100 ms: off {sum(v > 0 for v in off)}/{len(off)}"
@@ -103,7 +109,7 @@ def report(phases):
                     verdict = "INSIDE the 95 % interval: not told from noise"
                 text += f"; on-off paired {mean:+.3f} {span} (95 %, {len(diffs)} pairs) {verdict}"
             else:
-                text += "; no pair N/N-1"
+                text += "; no pair N, N^2^bit"
             out.append(text)
     return "\n".join(out) if out else "no phase in the world (>= 1000 draws a frame)"
 
