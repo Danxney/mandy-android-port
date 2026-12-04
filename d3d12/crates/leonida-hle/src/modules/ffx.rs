@@ -300,7 +300,7 @@ extern "system" fn create(
         // SAFETY: the title's own `ffxCreateContext`, set from its DLL's export.
         real => create_real(unsafe { std::mem::transmute::<usize, Create>(real) }, context, desc, memory),
     };
-    if safe_jitter() && !context.is_null() {
+    if safe_jitter() && !context.is_null() && read_header(desc.cast_const()).is_some_and(|h| h.kind == CREATE_UPSCALE) {
         // SAFETY: the title's pointer for the context, which its own create would write.
         let made = unsafe { std::ptr::read_unaligned(context) };
         let reason = if real == 0 {
@@ -313,6 +313,10 @@ extern "system" fn create(
             None
         };
         if let Some(reason) = reason {
+            if result != 0 && !made.is_null() && REAL_DESTROY.load(Ordering::Relaxed) != 0 {
+                // What the DLL wrote before it refused is let go of first.
+                destroy(context, memory);
+            }
             // SAFETY: as above, for the write.
             unsafe { std::ptr::write_unaligned(context, stand_in()) };
             tracing::warn!(
@@ -382,7 +386,7 @@ fn create_real(
 
 /// `LEONIDA_FFX_SAFE_JITTER=0` gives back what was before: a refused context stays refused
 /// and the title's own jitter queries are not checked. On by default.
-fn safe_jitter() -> bool {
+pub fn safe_jitter() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LEONIDA_FFX_SAFE_JITTER").is_none_or(|v| v != "0"))
 }
@@ -437,16 +441,17 @@ fn jitter_offset(index: i32, phases: i32) -> [f32; 2] {
 }
 
 /// `FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT` and `..._GETJITTEROFFSET`
-/// (`ffx_upscale.h`).
-const QUERY_JITTER_PHASES: u64 = 0x0001_0002;
-const QUERY_JITTER_OFFSET: u64 = 0x0001_0003;
+/// (`ffx_upscale.h`, FidelityFX SDK, MIT; 0x10002 and 0x10003 are the upscale ratio and the render
+/// resolution of a quality mode, which are not touched).
+const QUERY_JITTER_PHASES: u64 = 0x0001_0004;
+const QUERY_JITTER_OFFSET: u64 = 0x0001_0005;
 
 /// `ffxQueryDescUpscaleGetJitterPhaseCount`.
 #[repr(C)]
 struct QueryPhases {
     header: Header,
-    display_width: u32,
     render_width: u32,
+    display_width: u32,
     out: *mut i32,
 }
 
@@ -942,8 +947,8 @@ mod tests {
             let mut out = -7i32;
             let mut q = QueryPhases {
                 header: Header { kind: QUERY_JITTER_PHASES, next: std::ptr::null() },
-                display_width: 1920,
                 render_width: 1280,
+                display_width: 1920,
                 out: &mut out,
             };
             let result = query(context, std::ptr::addr_of_mut!(q).cast());
@@ -961,5 +966,75 @@ mod tests {
         REAL_QUERY.store(forty as *const () as usize, Ordering::Relaxed);
         assert_eq!(ask(&mut made), (0, 40));
         REAL_QUERY.store(before, Ordering::Relaxed);
+    }
+
+    /// The layouts and numbers of the public `ffx_upscale.h` (`runtime/test/ffx_api_min.h`).
+    #[test]
+    fn the_query_descriptions_are_laid_out_as_the_public_api() {
+        assert_eq!(QUERY_JITTER_PHASES, 0x0001_0004);
+        assert_eq!(QUERY_JITTER_OFFSET, 0x0001_0005);
+        assert_eq!(offset_of!(QueryPhases, render_width), 16);
+        assert_eq!(offset_of!(QueryPhases, display_width), 20);
+        assert_eq!(offset_of!(QueryPhases, out), 24);
+        assert_eq!(offset_of!(QueryOffset, index), 16);
+        assert_eq!(offset_of!(QueryOffset, phase_count), 20);
+        assert_eq!(offset_of!(QueryOffset, out_x), 24);
+        assert_eq!(offset_of!(QueryOffset, out_y), 32);
+    }
+
+    /// The upscale ratio (0x10002, a float out) and render resolution (0x10003, a mode and
+    /// two integer outs) queries on a stand-in context write nothing: an integer into a
+    /// float, or a quality mode taken for a pointer, is not possible.
+    #[test]
+    fn a_ratio_or_resolution_query_on_a_stand_in_writes_nothing() {
+        let _guard = REALS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stand = stand_in();
+        let mut ratio = f32::from_bits(0xdead_beef);
+        #[repr(C)]
+        struct Ratio {
+            header: Header,
+            quality_mode: u32,
+            out: *mut f32,
+        }
+        let mut q = Ratio {
+            header: Header { kind: 0x0001_0002, next: std::ptr::null() },
+            quality_mode: 3,
+            out: &mut ratio,
+        };
+        assert_eq!(query(&mut stand, std::ptr::addr_of_mut!(q).cast()), ERROR);
+        assert_eq!(ratio.to_bits(), 0xdead_beef);
+        #[repr(C)]
+        struct Resolution {
+            header: Header,
+            display_width: u32,
+            display_height: u32,
+            quality_mode: u32,
+            out_width: *mut u32,
+            out_height: *mut u32,
+        }
+        let (mut w, mut h) = (0xdead_beefu32, 0xdead_beefu32);
+        let mut r = Resolution {
+            header: Header { kind: 0x0001_0003, next: std::ptr::null() },
+            display_width: 1920,
+            display_height: 1080,
+            quality_mode: 3,
+            out_width: &mut w,
+            out_height: &mut h,
+        };
+        assert_eq!(query(&mut stand, std::ptr::addr_of_mut!(r).cast()), ERROR);
+        assert_eq!((w, h), (0xdead_beef, 0xdead_beef));
+    }
+
+    /// Only an upscale context's creation is given a stand-in.
+    #[test]
+    fn another_creation_is_not_given_a_stand_in() {
+        let _guard = REALS.lock().unwrap_or_else(|e| e.into_inner());
+        let before = REAL_CREATE.swap(refusing_create as *const () as usize, Ordering::Relaxed);
+        let mut desc = upscale_desc();
+        desc.header.kind = 0x0002_0000;
+        let mut context: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create(&mut context, std::ptr::addr_of_mut!(desc).cast(), std::ptr::null()), 1);
+        assert!(context.is_null());
+        REAL_CREATE.store(before, Ordering::Relaxed);
     }
 }

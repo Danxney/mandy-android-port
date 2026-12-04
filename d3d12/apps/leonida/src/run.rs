@@ -221,7 +221,7 @@ pub fn run(
             }
             // The calls on that context answer for a stand-in one (`ffx::create`): its jitter
             // phase count is never 0 (`LEONIDA_FFX_SAFE_JITTER=0` gives the title's own back).
-            if self.1 && self.2 {
+            if self.1 && self.2 && leonida_hle::modules::ffx::safe_jitter() {
                 let ours: [(&str, fn() -> usize); 3] = [
                     ("ffxQuery", leonida_hle::modules::ffx::query_address),
                     ("ffxDestroyContext", leonida_hle::modules::ffx::destroy_address),
