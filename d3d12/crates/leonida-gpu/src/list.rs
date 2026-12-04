@@ -3801,15 +3801,15 @@ mod tests {
             );
             assert!(!wait.holds_for(0x135), "0x135 under a 0xff mask is 0x35");
             assert_eq!(waits[1].engine, 3, "an engine past the last known one is 'other'");
-            let unmasked = waits[2];
-            assert_eq!(unmasked.place(), (at, 4), "the third wait reads the same place");
-            assert_eq!(unmasked.mask, 0xff, "its mask is the call's");
+            let unmasked_reference = waits[2];
+            assert_eq!(unmasked_reference.place(), (at, 4), "the third wait reads the same place");
+            assert_eq!(unmasked_reference.mask, 0xff, "its mask is the call's");
             assert!(
-                !unmasked.holds_for(0x134),
+                !unmasked_reference.holds_for(0x134),
                 "the reference is not passed through the mask: 0x134 & 0xff is 0x34, which is not 0x134"
             );
             assert!(
-                !unmasked.holds_for(0x34),
+                !unmasked_reference.holds_for(0x34),
                 "even 0x34 does not meet it: the reference kept 0x134, where a masked one would be 0x34"
             );
         }
