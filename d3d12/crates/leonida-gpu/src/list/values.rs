@@ -120,6 +120,8 @@ pub(crate) enum Cause {
     /// No write by any list method was seen at the address (the CPU, a fence, another process or a
     /// method not known at all).
     NoWrite,
+    /// The register of writes was full: whether a write was seen is not known.
+    RegisterFull,
     /// A write was seen and its value does not meet the wait.
     ValueDiffers,
     /// The last write seen there is by a method that is not modelled, and its value meets the wait.
@@ -128,8 +130,13 @@ pub(crate) enum Cause {
     UnmodelledDiffers,
 }
 
-const CAUSES: [Cause; 4] =
-    [Cause::NoWrite, Cause::ValueDiffers, Cause::UnmodelledWouldMeet, Cause::UnmodelledDiffers];
+const CAUSES: [Cause; 5] = [
+    Cause::NoWrite,
+    Cause::ValueDiffers,
+    Cause::UnmodelledWouldMeet,
+    Cause::UnmodelledDiffers,
+    Cause::RegisterFull,
+];
 
 /// The cause of `wait` having been passed with `last` (writer and value) the last thing seen written
 /// at its address.
@@ -146,7 +153,7 @@ pub(crate) fn classify(wait: &ValueWait, last: Option<(Producer, u64)>, extended
 #[derive(Clone, Copy, Default)]
 struct Opened {
     count: u64,
-    cause: [u64; 4],
+    cause: [u64; 5],
     /// The rank of the last method seen writing there (0: none).
     rank: u32,
 }
@@ -161,7 +168,7 @@ const LINES: u32 = 30;
 pub(crate) struct Book {
     last: HashMap<u64, (Producer, u64)>,
     opened: HashMap<u64, Opened>,
-    total: [u64; 4],
+    total: [u64; 5],
     /// Passed waits at addresses past the [`ADDRESSES`] kept.
     spilled: u64,
     lines: u32,
@@ -179,7 +186,10 @@ impl Book {
     /// `wait` was passed without being met.
     pub(crate) fn passed(&mut self, wait: &ValueWait, extended: bool) -> Cause {
         let last = self.last.get(&wait.address).copied();
-        let cause = classify(wait, last, extended);
+        let mut cause = classify(wait, last, extended);
+        if last.is_none() && self.last.len() >= WRITES {
+            cause = Cause::RegisterFull;
+        }
         let at = CAUSES.iter().position(|&c| c == cause).unwrap_or(0);
         self.total[at] += 1;
         if self.opened.len() < ADDRESSES || self.opened.contains_key(&wait.address) {
@@ -205,21 +215,21 @@ impl Book {
 
     /// Totals by cause and the four addresses passed most.
     pub(crate) fn summary(&self) -> String {
-        let [none, differs, would, other] = self.total;
+        let [none, differs, would, other, full] = self.total;
         let mut top: Vec<(&u64, &Opened)> = self.opened.iter().collect();
         top.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.0.cmp(b.0)));
         let top: Vec<String> = top
             .iter()
             .take(4)
             .map(|(address, o)| {
-                format!("{address:#x} x{} (writer rank {}; none/differs/would meet/other {:?})", o.count, o.rank, o.cause)
+                format!("{address:#x} x{} (writer rank {}; none/differs/would meet/other/register full {:?})", o.count, o.rank, o.cause)
             })
             .collect();
         format!(
             "memory-value waits passed without being met, since the start: {} (no write seen {none}, write seen \
              that does not meet {differs}, unmodelled writer's value would meet {would}, unmodelled writer's value \
-             does not {other}; addresses past the {ADDRESSES} kept {}); most passed: {}; waits recorded by engine: {}",
-            none + differs + would + other,
+             does not {other}; register of writes full {full}; addresses past the {ADDRESSES} kept {}); most passed: {}; waits recorded by engine: {}",
+            none + differs + would + other + full,
             self.spilled,
             top.join(", "),
             engines_line()
@@ -234,7 +244,9 @@ fn book() -> &'static Mutex<Book> {
 
 /// A list method wrote `value` at `address`.
 pub(crate) fn wrote(who: Producer, address: u64, value: u64) {
-    if address != 0 {
+    // The first two are written by every list, thousands of times a frame, from all recording threads: with the
+    // switch off the book (one lock) leaves them out, and the ranks added later are what it is about.
+    if address != 0 && (who.modelled(false) == false || extended()) {
         book().lock().unwrap_or_else(|e| e.into_inner()).wrote(who, address, value);
     }
 }
@@ -283,7 +295,7 @@ mod tests {
         assert_eq!(book.passed(&w(0x2000), false), Cause::UnmodelledWouldMeet);
         assert_eq!(book.passed(&w(0x3000), false), Cause::ValueDiffers);
         assert_eq!(book.passed(&w(0x4000), false), Cause::NoWrite);
-        assert_eq!(book.total, [1, 1, 2, 0]);
+        assert_eq!(book.total, [1, 1, 2, 0, 0]);
         let summary = book.summary();
         assert!(summary.contains("since the start: 4"), "{summary}");
         assert!(summary.contains("0x2000 x2 (writer rank 92"), "{summary}");
