@@ -22,7 +22,7 @@ import leonida_launcher as launcher  # noqa: E402
 
 
 def settings(**changes):
-    value = dict(launcher.DEFAULTS, game_dir="D:/Games/GTA")
+    value = dict(launcher.DEFAULTS, game_dir="D:/Games/TheGame")
     value.update(changes)
     return value
 
@@ -69,14 +69,14 @@ class CommandTests(unittest.TestCase):
         command = launcher.play_command(settings(), repo="R", windows=True)
         self.assertEqual(command[:6], ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
                                        os.path.join("R", "scripts", "play-d3d12.ps1")])
-        self.assertEqual(command[6:], ["-Game", "D:/Games/GTA"])
+        self.assertEqual(command[6:], ["-Game", "D:/Games/TheGame"])
 
     def test_every_option_maps_to_its_switch(self):
         command = launcher.play_command(
             settings(data_dir="E:/d", dlss=False, ray_tracing=True, smooth_motion=True, precompile=False,
                      series_x=True, quality=True, resolution="1440", capture=True, log=True),
             repo="R", windows=True)
-        self.assertEqual(command[6:], ["-Game", "D:/Games/GTA", "-Data", "E:/d", "-NoDlss", "-RayTracing",
+        self.assertEqual(command[6:], ["-Game", "D:/Games/TheGame", "-Data", "E:/d", "-NoDlss", "-RayTracing",
                                        "-SmoothMotion", "-NoPrecompile", "-SeriesX", "-Quality",
                                        "-Resolution", "1440", "-Capture", "-Log"])
 
@@ -484,6 +484,75 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(errors, [])
 
 
+class DarkDialogTests(unittest.TestCase):
+    """The launcher's own dialogs in place of tkinter.messagebox's white boxes (dialog_plan, DarkMessages)."""
+
+    def test_each_kind_answers_like_tkinter_messagebox(self):
+        self.assertEqual(launcher.dialog_plan("yesno"), ((("Yes", True), ("No", False)), True, False))
+        self.assertEqual(launcher.dialog_plan("okcancel"), ((("OK", True), ("Cancel", False)), True, False))
+        for kind in ("info", "warning", "error"):
+            self.assertEqual(launcher.dialog_plan(kind), ((("OK", "ok"),), "ok", "ok"))
+        self.assertEqual(launcher.dialog_plan("unknown"), launcher.dialog_plan("info"))
+
+    def test_enter_is_the_first_button_and_escape_the_last(self):
+        for kind in launcher.DIALOG_KINDS:
+            buttons, enter, cancel = launcher.dialog_plan(kind)
+            self.assertEqual(enter, buttons[0][1], kind)
+            self.assertEqual(cancel, buttons[-1][1], kind)
+
+    def test_mark_colour(self):
+        self.assertEqual(launcher.dialog_mark("warning"), launcher.WARN)
+        self.assertEqual(launcher.dialog_mark("error"), launcher.DANGER)
+        self.assertEqual(launcher.dialog_mark("yesno"), launcher.VIOLET)
+
+    def test_the_launcher_dialogs_return_tkinter_values(self):
+        try:
+            import tkinter as tk
+        except ImportError:
+            self.skipTest("Tkinter is unavailable")
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        answers = []
+
+        def press(key):
+            dialogs = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+            self.assertEqual(len(dialogs), 1)
+            dialogs[0].event_generate(key)
+
+        def ask():
+            app = root.report_callback_exception.__self__
+            # run_gui's messagebox is the DarkMessages every page of the Launcher calls.
+            cells = [c.cell_contents for f in vars(type(app)).values() if callable(f)
+                     for name, c in zip(getattr(f, "__code__", None) and f.__code__.co_freevars or (),
+                                        getattr(f, "__closure__", None) or ()) if name == "messagebox"]
+            self.assertTrue(cells)
+            boxes = cells[0]
+            self.assertNotEqual(type(boxes).__module__, "tkinter.messagebox")
+            for call, key in ((boxes.askyesno, "<Return>"), (boxes.askyesno, "<Escape>"),
+                              (boxes.askokcancel, "<Return>"), (boxes.askokcancel, "<Escape>"),
+                              (boxes.showinfo, "<Return>"), (boxes.showwarning, "<Escape>"),
+                              (boxes.showerror, "<Return>")):
+                root.after(100, press, key)
+                answers.append(call("Mandy", "A question?", parent=root))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (patch.object(tk, "Tk", return_value=root), patch.object(root, "mainloop", ask),
+                  patch.object(launcher, "load_settings",
+                               return_value=settings(data_dir=tmp, game_dir="", language="en")),
+                  patch.object(launcher, "update_status", return_value={"kind": "current", "behind": 0}),
+                  patch.dict(launcher.STRINGS, {}, clear=True),   # run_gui loads the system's language
+                  patch.object(launcher, "rail_version", return_value=""),
+                  patch.object(launcher, "graphics_cards", return_value=[]),
+                  patch("tkinter.messagebox.showerror") as showerror):
+                result = launcher.run_gui()
+            self.assertEqual(result, 0, showerror.call_args)
+        self.assertEqual(answers, [True, False, True, False, "ok", "ok", "ok"])
+
+
 @unittest.skipIf(shutil.which("git") is None, "git is not installed")
 class ZipToCloneTests(unittest.TestCase):
     """A zip copy made a clone with the real git: a bare repository as the origin, the "zip" an older version with
@@ -622,6 +691,157 @@ class ZipToCloneTests(unittest.TestCase):
                                                            "missing/new.txt"]), ["dir", "file"])
 
 
+class RewrittenHistoryTests(unittest.TestCase):
+    """Update Mandy on a copy whose branch is not an ancestor of the server's any more (the history was rewritten):
+    the old state is kept as a backup branch and the copy follows the server's, never left on the stale branch."""
+
+    @staticmethod
+    def rev_parse(args):
+        if "@{u}" in args:
+            return "origin/main"
+        if args[-2:] == ("--abbrev-ref", "HEAD"):
+            return "main"
+        if args[-1] == "refs/heads/dev":
+            return "0ld0dev"
+        return "0ld0head"
+
+    def call_with(self, call, answers):
+        git = FakeGit(dict({"rev-parse": (0, self.rev_parse), "diff": (0, "")}, **answers))
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
+            os.mkdir(os.path.join(tmp, ".git"))
+            code = call(tmp, git)
+        return code, git.calls, out.getvalue()
+
+    def switch(self, answers):
+        return self.call_with(
+            lambda tmp, git: launcher.switch_branch(tmp, "dev", git, build=lambda *a: 0, windows=False), answers)
+
+    def update(self, answers):
+        return self.call_with(lambda tmp, git: launcher.run_update(tmp, git, build=lambda *a: 0, windows=False),
+                              dict({"rev-list": (0, "3")}, **answers))
+
+    def backups(self, calls):
+        return [call for call in calls if call[0] == "branch"]
+
+    def test_a_stale_local_branch_is_kept_and_never_checked_out(self):
+        code, calls, out = self.switch({"status": (0, ""), "merge-base": (1, "")})
+        self.assertEqual(code, 0, out)
+        self.assertNotIn(("checkout", "dev"), calls)
+        self.assertFalse(any(call[0] == "pull" for call in calls))
+        saved = self.backups(calls)
+        self.assertEqual(len(saved), 2, saved)
+        self.assertRegex(saved[0][1], r"^backup/before-update-\d{8}-\d{6}$")
+        self.assertEqual(saved[0][2], "HEAD")
+        self.assertEqual(saved[1], ("branch", saved[0][1] + "-dev", "0ld0dev"))
+        self.assertIn(("checkout", "-B", "dev", "--track", "origin/dev"), calls)
+        self.assertLess(calls.index(saved[1]), calls.index(("checkout", "-B", "dev", "--track", "origin/dev")))
+        self.assertIn("The server's history changed", out)
+        self.assertIn(f"To go back: git checkout {saved[0][1]}", out)
+
+    def test_a_diverged_pull_is_kept_as_a_backup_and_moved(self):
+        code, calls, out = self.update({"merge-base": (1, "")})
+        self.assertEqual(code, 0, out)
+        self.assertFalse(any(call[0] == "pull" for call in calls))
+        self.assertIn(("merge-base", "--is-ancestor", "HEAD", "@{u}"), calls)
+        saved = self.backups(calls)
+        self.assertEqual(len(saved), 1, saved)
+        self.assertEqual(saved[0][2], "HEAD")
+        self.assertIn(("checkout", "-B", "main", "--track", "origin/main"), calls)
+        self.assertIn(f"saved as the branch {saved[0][1]}, and main now follows origin/main", out)
+        self.assertIn("Updated.", out)
+
+    def test_a_fast_forward_is_unchanged(self):
+        code, calls, out = self.update({"merge-base": (0, ""), "pull": (0, "")})
+        self.assertEqual(code, 0, out)
+        self.assertIn(("pull", "--ff-only"), calls)
+        self.assertEqual(self.backups(calls), [])
+        self.assertFalse(any(call[0] == "checkout" for call in calls))
+        code, calls, out = self.switch({"status": (0, ""), "merge-base": (0, "")})
+        self.assertEqual(code, 0, out)
+        self.assertIn(("checkout", "dev"), calls)
+        self.assertIn(("pull", "--ff-only", "origin", "dev"), calls)
+        self.assertEqual(self.backups(calls), [])
+
+    def test_local_changes_still_stop_it(self):
+        code, calls, out = self.update({"merge-base": (1, ""), "status": (0, " M tools/x.py\n")})
+        self.assertEqual(code, 1)
+        self.assertIn("local changes", out)
+        self.assertIn("Nothing was changed", out)
+        self.assertFalse(any(call[0] in ("branch", "checkout", "pull") for call in calls))
+        code, calls, out = self.switch({"status": (0, " M tools/x.py\n"), "merge-base": (1, "")})
+        self.assertEqual(code, 1)
+        self.assertFalse(any(call[0] in ("branch", "checkout", "pull", "fetch") for call in calls))
+
+
+@unittest.skipIf(shutil.which("git") is None, "git is not installed")
+class RewrittenHistoryGitTests(unittest.TestCase):
+    """The same with the real git: a bare origin whose main is force-pushed onto a rewritten history that shares
+    only the first commit with an old clone (as git.leonida.now's after 2026-11-23)."""
+
+    run_git = staticmethod(ZipToCloneTests.run_git)
+    write = staticmethod(ZipToCloneTests.write)
+    read = staticmethod(ZipToCloneTests.read)
+
+    def setup_origin(self, tmp):
+        work, bare = os.path.join(tmp, "work"), os.path.join(tmp, "origin.git")
+        os.mkdir(work)
+        self.run_git(work, "init", "-q")
+        self.run_git(work, "symbolic-ref", "HEAD", "refs/heads/main")
+        self.write(work, {"a.txt": "one\n", "d3d12/x.rs": "v1\n"})
+        self.run_git(work, "add", "-A")
+        self.run_git(work, "commit", "-q", "-m", "root")
+        self.write(work, {"a.txt": "old two\n"})
+        self.run_git(work, "commit", "-q", "-am", "old second")
+        self.run_git(work, "branch", "dev")
+        subprocess.run(["git", "clone", "-q", "--bare", work, bare], capture_output=True, check=True)
+        copy = os.path.join(tmp, "copy")
+        subprocess.run(["git", "clone", "-q", bare, copy], capture_output=True, check=True)
+        old = self.run_git(copy, "rev-parse", "HEAD")
+        # The server's history is rewritten from the root on: main and dev no longer contain the copy's commits.
+        self.run_git(work, "reset", "-q", "--hard", "HEAD~1")
+        self.write(work, {"a.txt": "new two\n", "d3d12/x.rs": "v2\n"})
+        self.run_git(work, "commit", "-q", "-am", "new second")
+        self.run_git(work, "branch", "-f", "dev")
+        self.run_git(work, "push", "-q", "--force", bare, "main", "dev")
+        return work, copy, old
+
+    def test_an_old_clone_follows_the_rewritten_main(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, copy, old = self.setup_origin(tmp)
+            self.write(copy, {"game_path.txt": "D:/Games\n"})   # untracked: left alone
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(launcher.run_update(copy, windows=False), 0, out.getvalue())
+            self.assertEqual(self.run_git(copy, "rev-parse", "HEAD"), self.run_git(work, "rev-parse", "main"))
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "HEAD"), "main")
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "@{u}"), "origin/main")
+            self.assertEqual(self.read(copy, "a.txt"), "new two\n")
+            self.assertEqual(self.read(copy, "game_path.txt"), "D:/Games\n")
+            backup = self.run_git(copy, "branch", "--list", "backup/before-update-*", "--format=%(refname:short)")
+            self.assertEqual(self.run_git(copy, "rev-parse", backup), old)
+            self.assertIn(f"To go back: git checkout {backup}", out.getvalue())
+            self.assertIn("d3d12/ changed", out.getvalue())
+            self.assertEqual(launcher.update_status(copy)["kind"], "current")
+
+    def test_a_stale_local_branch_is_not_left_checked_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work, copy, old = self.setup_origin(tmp)
+            # The copy had followed dev before (its old tip), then went back to main.
+            self.run_git(copy, "branch", "dev", old)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = launcher.switch_branch(copy, "dev", build=lambda *a: 0, windows=False)
+            self.assertEqual(code, 0, out.getvalue())
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "HEAD"), "dev")
+            self.assertEqual(self.run_git(copy, "rev-parse", "HEAD"), self.run_git(work, "rev-parse", "dev"))
+            self.assertEqual(self.run_git(copy, "rev-parse", "--abbrev-ref", "@{u}"), "origin/dev")
+            backups = self.run_git(copy, "branch", "--list", "backup/before-update-*",
+                                   "--format=%(refname:short)").split()
+            self.assertEqual(len(backups), 1, backups)   # HEAD and the old dev were the same commit: one backup
+            self.assertEqual(self.run_git(copy, "rev-parse", backups[0]), old)
+
+
 class ClearShaderCacheTests(unittest.TestCase):
     """Tools > Clear shader cache: the data folder's cache-2 goes, the saves in data/ and anything else stay; refused
     while the game runs."""
@@ -650,6 +870,110 @@ class ClearShaderCacheTests(unittest.TestCase):
             done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
             self.assertTrue(done)
             self.assertIn("already empty", message)
+
+    def test_the_record_of_earlier_runs_pipelines_is_kept(self):
+        """LAUNCHER-CLEAR-CACHE-REBUILD: <cache>/pipelines holds what `leonida warm` (play-nvidia.ps1's precompile)
+        reads to know which pipelines to make. Deleted with the rest, the next start found none to make and every
+        pipeline was compiled in the game; kept, the compiled ones and the notes of what was made go, so all are
+        made again."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.make(tmp)
+            pipelines = os.path.join(tmp, "cache-2", "pipelines")
+            os.makedirs(pipelines)
+            names = list(launcher.KEPT_RECORD) + ["host-pipelines.bin", "warm-done.txt", "warm-bad.txt",
+                                                  "library-done.txt", "driver-cache-files.txt"]
+            for name in names:
+                with open(os.path.join(pipelines, name), "wb") as f:
+                    f.write(b"y" * 100)
+            os.chmod(os.path.join(pipelines, "warm-done.txt"), 0o444)
+            settings = launcher.normalise({"data_dir": tmp})
+            cache = launcher.shader_cache_dir(settings, windows=True)
+            entries = launcher.shader_cache_entries(cache)
+            self.assertEqual(launcher.entries_size(entries), 2000 + 5 * 100)
+            done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+            self.assertTrue(done, message)
+            self.assertEqual(sorted(os.listdir(cache)), ["pipelines"])
+            self.assertEqual(sorted(os.listdir(pipelines)), sorted(launcher.KEPT_RECORD))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "data", "7952987A", "saves", "x", "0")))
+            # Only the record left: nothing more to clear.
+            self.assertEqual(launcher.shader_cache_entries(cache), [])
+            done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+            self.assertTrue(done)
+            self.assertIn("already empty", message)
+            self.assertEqual(sorted(os.listdir(pipelines)), sorted(launcher.KEPT_RECORD))
+
+    def test_the_record_is_kept_whatever_its_case_on_windows(self):
+        """Review of #3310: on Windows the runtime's lowercase paths open `Pipelines\\Known-Pipelines.bin` too, so
+        the record is kept whatever its case there; elsewhere the names are the runtime's exactly."""
+        for folder, record in (("pipelines", "known-pipelines.bin"), ("Pipelines", "known-pipelines.bin"),
+                               ("pipelines", "Known-Pipelines.bin"), ("PIPELINES", "EARLY-PIPELINES.TXT")):
+            with self.subTest(folder=folder, record=record), tempfile.TemporaryDirectory() as tmp:
+                self.make(tmp)
+                pipelines = os.path.join(tmp, "cache-2", folder)
+                os.makedirs(pipelines)
+                for name in (record, "host-pipelines.bin"):
+                    with open(os.path.join(pipelines, name), "wb") as f:
+                        f.write(b"y")
+                settings = launcher.normalise({"data_dir": tmp})
+                cache = launcher.shader_cache_dir(settings, windows=True)
+                done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+                self.assertTrue(done, message)
+                self.assertEqual(os.listdir(os.path.join(tmp, "cache-2")), [folder])
+                self.assertEqual(os.listdir(pipelines), [record])
+        # Not Windows: a name of another case is not the runtime's file, and goes.
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "Pipelines"))
+            open(os.path.join(tmp, "Pipelines", "known-pipelines.bin"), "wb").close()
+            os.makedirs(os.path.join(tmp, "pipelines2"))
+            self.assertEqual(launcher.shader_cache_entries(tmp, windows=False),
+                             [os.path.join(tmp, "Pipelines"), os.path.join(tmp, "pipelines2")])
+            self.assertEqual(launcher.shader_cache_entries(tmp, windows=True), [os.path.join(tmp, "pipelines2")])
+
+    def test_a_folder_that_cannot_be_read_deletes_nothing(self):
+        """Review of #3310: a listing that fails, of pipelines/ or of the cache itself, is reported and nothing is
+        deleted (it was taken for "delete pipelines/ whole", the record with it, or for an empty cache)."""
+        from unittest import mock
+        real = os.listdir
+        for level in ("pipelines", "cache-2"):
+            with self.subTest(level=level), tempfile.TemporaryDirectory() as tmp:
+                self.make(tmp)
+                pipelines = os.path.join(tmp, "cache-2", "pipelines")
+                os.makedirs(pipelines)
+                for name in list(launcher.KEPT_RECORD) + ["host-pipelines.bin"]:
+                    with open(os.path.join(pipelines, name), "wb") as f:
+                        f.write(b"y")
+                before = sorted(os.path.relpath(os.path.join(r, n), tmp) for r, _, fs in os.walk(tmp) for n in fs)
+                target = os.path.normcase(os.path.join(tmp, *level.split("/")) if level == "cache-2" else pipelines)
+
+                def failing(path=".", _target=target):
+                    if os.path.normcase(os.fspath(path)) == _target:
+                        raise PermissionError(13, "Access is denied", os.fspath(path))
+                    return real(path)
+                settings = launcher.normalise({"data_dir": tmp})
+                cache = launcher.shader_cache_dir(settings, windows=True)
+                with mock.patch.object(launcher.os, "listdir", failing):
+                    with self.assertRaises(OSError):
+                        launcher.shader_cache_entries(cache)
+                    done, message = launcher.clear_shader_cache(settings, running=lambda: False, windows=True)
+                self.assertFalse(done, message)
+                self.assertIn("Access is denied", message)
+                self.assertNotIn("already empty", message)
+                after = sorted(os.path.relpath(os.path.join(r, n), tmp) for r, _, fs in os.walk(tmp) for n in fs)
+                self.assertEqual(after, before)
+
+    def test_the_kept_names_are_the_runtimes(self):
+        """KEPT_RECORD names the files leonida-gpu writes the record in and `leonida warm` reads it from."""
+        gpu = Path(launcher.REPO) / "d3d12" / "crates" / "leonida-gpu" / "src" / "pipeline"
+        known = (gpu / "known.rs").read_text(encoding="utf-8")
+        library = (gpu / "library.rs").read_text(encoding="utf-8")
+        warm = (Path(launcher.REPO) / "d3d12" / "apps" / "leonida" / "src" / "warm.rs").read_text(encoding="utf-8")
+        self.assertIn('const PIPELINES: &str = "known-pipelines.bin";', known)
+        self.assertIn('const SHADERS: &str = "known-shaders.bin";', known)
+        self.assertIn('const EARLY_FILE: &str = "early-pipelines.txt";', library)
+        self.assertIn('.with_file_name("pipelines")', warm)
+        self.assertIn('dir.join("warm-done.txt")', warm)
+        self.assertNotIn("warm-done.txt", launcher.KEPT_RECORD)
+        self.assertNotIn("host-pipelines.bin", launcher.KEPT_RECORD)
 
     def test_refused_while_the_game_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -786,7 +1110,7 @@ class LinuxPlayTests(unittest.TestCase):
     runtime inherits it), Advanced winning; the shader cache is the one play-linux.sh uses (review of #3272)."""
 
     def test_variables_reach_play_linux(self):
-        settings = launcher.normalise({"game_dir": "/games/gta", "kbm_binds": "both:G=Square",
+        settings = launcher.normalise({"game_dir": "/games/game", "kbm_binds": "both:G=Square",
                                        "advanced": "LEONIDA_HW_RT=1"})
         command = launcher.play_command(settings, repo="/r", windows=False)
         self.assertEqual(command[0], "env")
@@ -794,13 +1118,13 @@ class LinuxPlayTests(unittest.TestCase):
         self.assertIn("LEONIDA_HW_RT=1", command)
         self.assertEqual(command[command.index("sh"):][:2], ["sh", os.path.join("/r", "scripts", "play-linux.sh")])
         # Advanced wins over the Controls page.
-        settings = launcher.normalise({"game_dir": "/games/gta", "kbm_binds": "both:G=Square",
+        settings = launcher.normalise({"game_dir": "/games/game", "kbm_binds": "both:G=Square",
                                        "advanced": "LEONIDA_KBM_BINDS=both:H=Cross"})
         command = launcher.play_command(settings, repo="/r", windows=False)
         self.assertIn("LEONIDA_KBM_BINDS=both:H=Cross", command)
         self.assertNotIn("LEONIDA_KBM_BINDS=both:G=Square", command)
         # Nothing to pass: the script alone, as before.
-        command = launcher.play_command(launcher.normalise({"game_dir": "/games/gta"}), repo="/r", windows=False)
+        command = launcher.play_command(launcher.normalise({"game_dir": "/games/game"}), repo="/r", windows=False)
         self.assertEqual(command[0], "sh")
 
     def test_the_linux_cache_is_play_linux_shs(self):
@@ -972,7 +1296,7 @@ class NeededFilesTests(unittest.TestCase):
         self.assertEqual(command[command.index("-CardMask") + 1], "NoDlss,NoFrameGen,SmoothMotion")
         # play() computes -Chosen from the player's settings (dict(self.settings)), not from for_card's.
         source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
-        body = source[source.index("        def play(self, diagnostic=False):"):source.index("        def start_game(")]
+        body = source[source.index("        def play(self, diagnostic=False"):source.index("        def start_game(")]
         self.assertIn("chosen=chosen_switches(switch_args(own)", body)
 
     def test_fsr3_note(self):
@@ -981,10 +1305,13 @@ class NeededFilesTests(unittest.TestCase):
         self.assertIn("PLAY downloads them first", launcher.fsr3_note("fsr", False, True))
         self.assertIn("Tools", launcher.fsr3_note("fsr", False, False))
 
-    def test_the_setting(self):
-        self.assertTrue(launcher.normalise({})["fetch_needed"])
-        self.assertFalse(launcher.normalise({"fetch_needed": False})["fetch_needed"])
-        self.assertTrue(launcher.normalise({"fetch_needed": "no"})["fetch_needed"])   # not a bool: the default
+    def test_no_switch_play_always_fetches_what_is_missing(self):
+        # The "Download the files my card needs" row is gone: an old saved value is dropped, PLAY fetches needed_files.
+        self.assertNotIn("fetch_needed", launcher.DEFAULTS)
+        self.assertNotIn("fetch_needed", launcher.normalise({"fetch_needed": False}))
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        self.assertNotIn('"fetch_needed"', source)
+        self.assertIn("fetches = needed_files(card, settings=settings)", source)
 
     FETCHER = ROOT / "d3d12" / "scripts" / "get-amd-fidelityfx.ps1"
 
@@ -1425,12 +1752,12 @@ class NewControlsTests(unittest.TestCase):
                          ["-Adapter", "NVIDIA GeForce RTX 5070"])
 
     def test_the_default_command_is_unchanged(self):
-        fresh = launcher.normalise({"game_dir": "D:/Games/GTA"})
+        fresh = launcher.normalise({"game_dir": "D:/Games/TheGame"})
         self.assertEqual((fresh["frame_gen"], fresh["aspect"], fresh["present_scale"], fresh["adapter"]),
                          (0, "", "", ""))
         command = launcher.play_command(fresh, repo="R", windows=True)
         self.assertEqual(command, ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                                   os.path.join("R", "scripts", "play-d3d12.ps1"), "-Game", "D:/Games/GTA"])
+                                   os.path.join("R", "scripts", "play-d3d12.ps1"), "-Game", "D:/Games/TheGame"])
 
 
 GB = 1024 ** 3
@@ -1871,7 +2198,7 @@ class AdvancedModeTests(unittest.TestCase):
     def test_edits_reach_more_and_the_default_command_is_unchanged(self):
         default = launcher.play_command(settings(), repo="R", windows=True)
         self.assertEqual(default, ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                                   os.path.join("R", "scripts", "play-d3d12.ps1"), "-Game", "D:/Games/GTA"])
+                                   os.path.join("R", "scripts", "play-d3d12.ps1"), "-Game", "D:/Games/TheGame"])
         self.assertEqual(launcher.DEFAULTS["advanced"], "")
         # Nothing set, then cleared again: the advanced options are empty and PLAY is the same command.
         cleared = launcher.merge_advanced(launcher.merge_advanced("", {"LEONIDA_X": "1"}), {"LEONIDA_X": ""})
@@ -1965,6 +2292,8 @@ class LanguageTests(unittest.TestCase):
             if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                 named[node.targets[0].id] = node.value
         found |= {ast.literal_eval(named["NVIDIA_CACHE_NOTE"]), ast.literal_eval(named["ABOUT"])}
+        # The required tools' reason and the Git-only note (PLAY and Update Mandy while a tool is missing).
+        found |= {ast.literal_eval(named["DEPS_REASON"]), ast.literal_eval(named["GIT_ONLY_NOTE"])}
         found |= set(ast.literal_eval(named["STATE_TEXTS"]))
         found |= set(ast.literal_eval(named["MENU_LABELS"]).values())
         # The Controls page's action labels and its default keys' lines.
@@ -2040,7 +2369,7 @@ class HelpInfoTests(unittest.TestCase):
         self.assertEqual(launcher.nvidia_driver("a.b.c.d"), "")
 
     def test_info_names_no_folder(self):
-        s = settings(game_dir=r"C:\Users\someone\GTA", frame_gen=2, advanced="LEONIDA_A=1")
+        s = settings(game_dir=r"C:\Users\someone\Game", frame_gen=2, advanced="LEONIDA_A=1")
         text = launcher.info_text(s, "abc1234 2026-12-02", [("NVIDIA GeForce RTX 4070", "32.0.16.2147"),
                                                             ("Intel(R) Arc(TM) B580", "32.0.101.6979")],
                                   "3.12.10 (64bit)", "8.6", "Windows 11")
@@ -2106,7 +2435,7 @@ class MemoryNoteTests(unittest.TestCase):
         finally:
             launcher.commit_limit_bytes = saved
         self.assertEqual(command, ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-                                   os.path.join("R", "scripts", "play-d3d12.ps1"), "-Game", "D:/Games/GTA"])
+                                   os.path.join("R", "scripts", "play-d3d12.ps1"), "-Game", "D:/Games/TheGame"])
         self.assertNotIn("-SeriesS", launcher.switch_args(settings()))
 
     def test_info_names_the_ram_and_the_commit_limit(self):
@@ -2151,6 +2480,1477 @@ class LauncherBatTests(unittest.TestCase):
         self.assertIn('call set "RC=%%errorlevel%%"', run[0])
         self.assertIn("exit /b !RC!", run[0])
         self.assertNotIn("call :", run[0])
+
+
+class InstalledAppTests(unittest.TestCase):
+    """The installed Mandy app (PyInstaller, LAUNCHER-EXE-PREBUILT): its own files from the bundle, the repository
+    the player chose or downloaded at the first start, the window's icon, and the commands that start Python."""
+
+    def test_bundle_and_resources_follow_the_frozen_app(self):
+        here = os.path.dirname(os.path.abspath(launcher.__file__))
+        self.assertEqual(launcher.bundle_dir(False), here)
+        self.assertEqual(launcher.bundle_dir(True, meipass="B:/bundle/_internal"), "B:/bundle/_internal")
+        exe = os.path.join("C:", os.sep, "Mandy", "Mandy.exe")
+        self.assertEqual(launcher.bundle_dir(True, meipass="", executable=exe), os.path.join("C:", os.sep, "Mandy"))
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, repo = os.path.join(tmp, "bundle"), os.path.join(tmp, "repo")
+            os.makedirs(os.path.join(bundle, "launcher_i18n"))
+            # In the bundle: its copy. Missing there: the repository's tools/. From source: beside this file.
+            self.assertEqual(launcher.resource_path("launcher_i18n", frozen=True, bundle=bundle, repo=repo),
+                             os.path.join(bundle, "launcher_i18n"))
+            self.assertEqual(launcher.resource_path("leonida_mods.py", frozen=True, bundle=bundle, repo=repo),
+                             os.path.join(repo, "tools", "leonida_mods.py"))
+            self.assertEqual(launcher.resource_path("leonida_mods.py", frozen=False),
+                             os.path.join(here, "leonida_mods.py"))
+
+    def test_frozen_icon_comes_from_the_bundle_or_beside_the_exe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle, exe_dir, repo = (os.path.join(tmp, n) for n in ("bundle", "app", "repo"))
+            for d in (bundle, exe_dir, os.path.join(repo, "assets")):
+                os.makedirs(d)
+            Path(bundle, "mandy.png").write_bytes(b"png")
+            Path(exe_dir, "mandy.ico").write_bytes(b"ico")
+            Path(repo, "assets", "mandy.png").write_bytes(b"png")
+            png, ico = launcher.icon_files(True, bundle=bundle, repo=repo, executable=os.path.join(exe_dir, "Mandy.exe"))
+            self.assertEqual(png, os.path.join(bundle, "mandy.png"))
+            self.assertEqual(ico, os.path.join(exe_dir, "mandy.ico"))
+            # From source: assets/mandy.png of the repository, no .ico.
+            self.assertEqual(launcher.icon_files(False, repo=repo), (os.path.join(repo, "assets", "mandy.png"), None))
+            # The bundle's assets/ folder (an older --add-data) is found too.
+            other = os.path.join(tmp, "other")
+            os.makedirs(os.path.join(other, "assets"))
+            Path(other, "assets", "mandy.png").write_bytes(b"png")
+            self.assertEqual(launcher.icon_files(True, bundle=other, repo=os.path.join(tmp, "none"),
+                                                 executable=os.path.join(tmp, "Mandy.exe"))[0],
+                             os.path.join(other, "assets", "mandy.png"))
+            # Nothing anywhere: no icon, nothing raised.
+            empty = os.path.join(tmp, "empty")
+            self.assertEqual(launcher.icon_files(True, bundle=empty, repo=empty,
+                                                 executable=os.path.join(empty, "Mandy.exe")), (None, None))
+        self.assertTrue(os.path.isfile(ROOT / "assets" / "mandy.png"))
+
+    def test_first_start_takes_only_a_mandy_folder_and_remembers_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = os.path.join(tmp, "Mandy")
+            self.assertFalse(launcher.is_mandy_repo(folder))
+            self.assertFalse(launcher.is_mandy_repo(""))
+            os.makedirs(os.path.join(folder, "scripts"))
+            Path(folder, "scripts", "play-d3d12.ps1").write_text("", encoding="utf-8")
+            self.assertFalse(launcher.is_mandy_repo(folder))   # play-nvidia.ps1 too
+            os.makedirs(os.path.join(folder, "d3d12", "scripts"))
+            Path(folder, "d3d12", "scripts", "play-nvidia.ps1").write_text("", encoding="utf-8")
+            self.assertTrue(launcher.is_mandy_repo(folder))
+            config = os.path.join(tmp, "launcher.json")
+            self.assertEqual(launcher.frozen_repo(config), "")
+            launcher.remember_repo(folder, config)
+            self.assertEqual(launcher.frozen_repo(config), os.path.abspath(folder))
+        self.assertTrue(launcher.is_mandy_repo(str(ROOT)))
+        self.assertEqual(launcher.default_repo_dir({"LOCALAPPDATA": "L"}), os.path.join("L", "Mandy", "repo"))
+        self.assertEqual(launcher.clone_command("git", "F"),
+                         ["git", "clone", "--branch", "main", "https://git.leonida.now/leonida/mandy.git", "F"])
+
+    def test_the_repository_s_zip_is_unpacked_without_its_top_folder(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = os.path.join(tmp, "s.zip")
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("mandy-main/", "")
+                z.writestr("mandy-main/scripts/play-d3d12.ps1", "x")
+                z.writestr("mandy-main/d3d12/scripts/play-nvidia.ps1", "y")
+            folder = os.path.join(tmp, "repo")
+            self.assertEqual(launcher.unpack_source_zip(archive, folder), 2)
+            self.assertTrue(launcher.is_mandy_repo(folder))
+            evil = os.path.join(tmp, "evil.zip")
+            with zipfile.ZipFile(evil, "w") as z:
+                z.writestr("mandy-main/../../outside.txt", "x")
+            with self.assertRaises(ValueError):
+                launcher.unpack_source_zip(evil, os.path.join(tmp, "repo2"))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "outside.txt")))
+        self.assertEqual(launcher.MAIN_ZIP, "https://git.leonida.now/leonida/mandy/archive/main.zip")
+
+    def test_the_frozen_app_starts_itself_and_finds_a_python(self):
+        exe = os.path.join("C:", os.sep, "Mandy", "Mandy.exe")
+        self.assertEqual(launcher.launcher_command("--update", "R", frozen=True, executable=exe), [exe, "--update", "R"])
+        self.assertEqual(launcher.launcher_command("--update", "R", frozen=False, executable="py.exe"),
+                         ["py.exe", "-I", os.path.abspath(launcher.__file__), "--update", "R"])
+        self.assertEqual(launcher.python_command(False), [sys.executable, "-I"])
+        # The installed app runs the repository's tools with the Python it carries: no Python needed on the PC.
+        self.assertEqual(launcher.python_command(True, executable=exe), [exe, "--run-python", "-I"])
+        # Without it (bundled=False), the PC's: python, else py, else none.
+        self.assertEqual(launcher.python_command(True, which=lambda n: "P/python.exe" if n == "python" else None,
+                                                 bundled=False), ["P/python.exe", "-I"])
+        self.assertEqual(launcher.python_command(True, which=lambda n: "P/py.exe" if n == "py" else None,
+                                                 bundled=False), ["P/py.exe", "-3", "-I"])
+        self.assertIsNone(launcher.python_command(True, which=lambda n: None, bundled=False))
+
+    def test_no_prebuilt_runtime_is_left(self):
+        """The prebuilt runtime was dropped (OreoFR, 2026-12-03): the runtime is always built on the PC."""
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        for gone in ("prebuilt", "PREBUILT", "build-info.json", "leonida.exe.sha256", "releases?per_page"):
+            self.assertNotIn(gone, source)
+        self.assertNotIn("prebuilt", launcher.DEFAULTS)
+
+
+class BuildToolsTests(unittest.TestCase):
+    """The runtime is built on this PC (with DLSS on NVIDIA cards): Rust and the C++ build tools, for every card."""
+
+    def test_the_tools_are_required_for_play_and_update(self):
+        git, rust, tools = launcher.deps.GIT, launcher.deps.RUST, launcher.deps.BUILD_TOOLS
+        # Nothing missing: PLAY and Update Mandy run.
+        self.assertEqual(launcher.play_gate([], built=False), "play")
+        self.assertEqual(launcher.update_gate([]), "update")
+        # Rust or the Build Tools missing: PLAY is locked, a runtime built or not.
+        for missing in ([rust], [tools], [rust, tools], [git, rust], [git, rust, tools]):
+            self.assertEqual(launcher.play_gate(missing, built=False), "locked", missing)
+            self.assertEqual(launcher.play_gate(missing, built=True), "locked", missing)
+            self.assertEqual(launcher.update_gate(missing), "locked", missing)
+        # Only Git missing: the game still starts on a runtime built earlier, never without one; Update waits.
+        self.assertEqual(launcher.play_gate([git], built=True), "play")
+        self.assertEqual(launcher.play_gate([git], built=False), "locked")
+        self.assertEqual(launcher.update_gate([git]), "locked")
+        # No "don't ask again" any more: the setting is gone and an old saved value is dropped.
+        self.assertNotIn("build_tools", launcher.DEFAULTS)
+        self.assertNotIn("build_tools", launcher.normalise({"build_tools": "no"}))
+        self.assertFalse(hasattr(launcher, "tools_plan"))
+        with tempfile.TemporaryDirectory() as repo:
+            self.assertFalse(launcher.runtime_built(repo))
+            exe = os.path.join(repo, "d3d12", "target", "diag", "leonida.exe")
+            os.makedirs(os.path.dirname(exe))
+            Path(exe).write_bytes(b"MZ")
+            self.assertTrue(launcher.runtime_built(repo))
+
+    def test_cargo_where_build_nvidia_finds_it(self):
+        name = "cargo.exe" if launcher.WINDOWS else "cargo"
+        with tempfile.TemporaryDirectory() as tmp:
+            home, cargo_home = os.path.join(tmp, "home"), os.path.join(tmp, "cargo-home")
+            self.assertIsNone(launcher.cargo_path(which=lambda n: None, env={"USERPROFILE": home}))
+            self.assertEqual(launcher.cargo_path(which=lambda n: "P/cargo" if n == "cargo" else None, env={}),
+                             "P/cargo")
+            os.makedirs(os.path.join(cargo_home, "bin"))
+            Path(cargo_home, "bin", name).write_bytes(b"")
+            self.assertEqual(launcher.cargo_path(which=lambda n: None, env={"USERPROFILE": home,
+                                                                             "CARGO_HOME": cargo_home}),
+                             os.path.join(cargo_home, "bin", name))
+            rustup = os.path.join(home, ".cargo", "bin", name)
+            os.makedirs(os.path.dirname(rustup))
+            Path(rustup).write_bytes(b"")
+            self.assertEqual(launcher.cargo_path(which=lambda n: None, env={"USERPROFILE": home}), rustup)
+            env = {"USERPROFILE": home, "PATH": "A"}
+            launcher.add_cargo_to_path(env, find=lambda env: launcher.cargo_path(which=lambda n: None, env=env))
+            self.assertEqual(env["PATH"].split(os.pathsep)[0], os.path.dirname(rustup))
+
+    def test_the_cpp_tools_through_vswhere_previews_included(self):
+        class Done:
+            def __init__(self, code, out):
+                self.returncode, self.stdout = code, out
+        with tempfile.TemporaryDirectory() as tmp:
+            vs = os.path.join(tmp, "pf86")
+            vswhere = os.path.join(vs, "Microsoft Visual Studio", "Installer", "vswhere.exe")
+            self.assertFalse(launcher.msvc_present(env={"ProgramFiles(x86)": vs}))
+            os.makedirs(os.path.dirname(vswhere))
+            Path(vswhere).write_bytes(b"")
+            seen = []
+            self.assertTrue(launcher.msvc_present(run=lambda c: seen.append(c) or Done(0, "C:/BuildTools\n"),
+                                                  env={"ProgramFiles(x86)": vs}))
+            self.assertIn(launcher.MSVC_COMPONENT, seen[0])
+            self.assertIn("-prerelease", seen[0])
+            self.assertFalse(launcher.msvc_present(run=lambda c: Done(0, ""), env={"ProgramFiles(x86)": vs}))
+        self.assertTrue(launcher.build_tools_present(cargo=lambda: "cargo", msvc=lambda: True))
+        self.assertFalse(launcher.build_tools_present(cargo=lambda: None, msvc=lambda: True))
+        self.assertFalse(launcher.build_tools_present(cargo=lambda: "cargo", msvc=lambda: False))
+
+    def test_the_install_is_the_installer_s_winget_packages(self):
+        script = launcher.build_tools_command("W:/winget.exe")[-1]
+        self.assertIn("'Rustlang.Rustup'", script)
+        self.assertIn("'Microsoft.VisualStudio.2022.BuildTools'", script)
+        self.assertIn("'--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'", script)
+        self.assertEqual(script.count("& 'W:/winget.exe'"), 2)
+
+    def test_after_an_update_without_cargo_nothing_stale_is_kept_quiet(self):
+        """d3d12/ changed and no cargo: no build that would fail, and the next PLAY offers the tools; with cargo the
+        runtime is rebuilt as before (the script's normal logic, no other runtime in between)."""
+        built = []
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(launcher.rebuild_if_changed(True, "R", windows=True, cargo=lambda: None), 0)
+            self.assertEqual(launcher.rebuild_if_changed(True, "R", build=lambda: built.append(1) or 0,
+                                                         windows=True), 0)
+        self.assertEqual(built, [1])
+        self.assertIn("PLAY offers the build tools", out.getvalue())
+
+    def test_play_goes_through_the_tools_check(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        play = source[source.index("        def play(self, diagnostic=False"):source.index("        def start_game(")]
+        self.assertIn("self.with_build_tools(lambda: self.play(diagnostic, checked=True))", play)
+        self.assertIn('(t("Install build tools"),', source)
+
+
+class RunPythonTests(unittest.TestCase):
+    """Mandy.exe --run-python: the installed app runs the repository's Python tools with the Python it carries."""
+
+    def test_runs_a_script_as_main_with_its_argv_and_exit_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = os.path.join(tmp, "out.json")
+            script = os.path.join(tmp, "tool.py")
+            Path(script).write_text(
+                "import json, os, sys\n"
+                f"json.dump({{'name': __name__, 'argv': sys.argv, 'cwd': os.getcwd()}}, open({out!r}, 'w'))\n"
+                "sys.exit(3 if '--fail' in sys.argv else 0)\n", encoding="utf-8")
+            argv = list(sys.argv)
+            cwd = os.getcwd()
+            self.assertEqual(launcher.run_python(["-I", script, "--game", "G"]), 0)
+            data = json.loads(Path(out).read_text(encoding="utf-8"))
+            self.assertEqual(data["name"], "__main__")
+            self.assertEqual(data["argv"], [script, "--game", "G"])
+            self.assertEqual(os.path.normcase(data["cwd"]), os.path.normcase(cwd))
+            self.assertEqual(sys.argv, argv)   # restored
+            self.assertEqual(launcher.run_python(["-I", "-3", script, "--fail"]), 3)
+            self.assertEqual(launcher.run_python([]), 2)
+
+    def test_main_dispatches_run_python(self):
+        with patch.object(launcher, "run_python", lambda args: 7 if args == ["-I", "x.py"] else 0), \
+                patch.object(sys, "argv", ["Mandy.exe", "--run-python", "-I", "x.py"]):
+            self.assertEqual(launcher.main(), 7)
+
+    def test_the_start_scripts_get_the_installed_app_s_python(self):
+        exe = os.path.join("C:", os.sep, "Mandy app", "Mandy.exe")
+        env = launcher.tool_python_env(True, executable=exe)
+        self.assertEqual(json.loads(env["LEONIDA_PYTHON"]), [exe, "--run-python"])
+        self.assertEqual(launcher.tool_python_env(False), {})
+        # The mod manager in the installed app: Mandy.exe --run-python, no Python of the PC needed.
+        self.assertEqual(launcher.python_command(True, executable=exe)[:2], [exe, "--run-python"])
+        script = (ROOT / "d3d12" / "scripts" / "play-nvidia.ps1").read_text(encoding="utf-8")
+        self.assertIn("$env:LEONIDA_PYTHON", script)
+        self.assertIn("'LEONIDA_PYTHON'", script)   # kept through the clean-up of LEONIDA_* variables
+
+
+class HelpPageTests(unittest.TestCase):
+    """Help (the sidebar page) and docs/launcher.md's "Troubleshooting": the same seven steps, with the launcher's own
+    labels, and Copy info's button running the Play page's copy."""
+
+    def test_seven_steps_with_the_launcher_s_own_labels(self):
+        steps = launcher.help_steps()
+        self.assertEqual(len(steps), 7)
+        text = "\n".join(s for s, _ in steps)
+        for label in ("Update Mandy", "Precompile every pipeline", "Settings", "Clear shader cache", "Tools",
+                      "Copy info for a bug report", "Series S", "Shader Cache Size", "Unlimited"):
+            self.assertIn(label, text)
+        self.assertEqual([a for _, a in steps if a], ["update", "clear_cache", "copy_report"])
+
+    def test_every_step_is_translated_with_the_translated_labels(self):
+        for code in ("fr", "es", "pt", "de"):
+            strings = launcher.load_strings(code)
+            with patch.dict(launcher.STRINGS, strings, clear=True):
+                steps = launcher.help_steps()
+                self.assertIn(strings["Copy info for a bug report"], steps[-1][0], code)
+                self.assertIn(strings["Clear shader cache"], steps[4][0], code)
+                for english in ("Help", "Most stutters and crashes go away with these steps, in this order."):
+                    self.assertIn(english, strings, code)
+
+    def test_the_buttons_run_the_window_s_own_methods(self):
+        """build_help binds each step's action by name (getattr): Copy info is the Play page's copy_report."""
+        import ast
+        tree = ast.parse((ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8"))
+        methods = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+        for _, action in launcher.help_steps():
+            if action:
+                self.assertIn(action, methods)
+        help_page = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "build_help")
+        self.assertIn("getattr(self, action)", ast.unparse(help_page))
+        play = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "build_play")
+        self.assertIn("command=self.copy_report", ast.unparse(play))
+
+    def test_the_doc_has_the_same_steps(self):
+        doc = (ROOT / "docs" / "launcher.md").read_text(encoding="utf-8")
+        self.assertIn("## Troubleshooting", doc)
+        section = doc.split("## Troubleshooting", 1)[1].split("\n## ", 1)[0]
+        for label in ("Update Mandy", "Precompile every pipeline", "Shader Cache Size", "Unlimited", "Series S",
+                      "Clear shader cache", "Copy info for a bug report", "Help"):
+            self.assertIn(label, section)
+        self.assertEqual(sum(1 for line in section.splitlines() if line[:3] in {f"{i}. " for i in range(1, 8)}), 7)
+        self.assertIn("## Installed Mandy (Setup.exe) vs running from the repository", doc)
+
+
+class ReleasePackagingMatchTests(unittest.TestCase):
+    """The launcher and the release's packaging (#3346) agree on the shortcuts' AppUserModelID."""
+
+    def test_the_app_id_is_the_shortcuts(self):
+        self.assertEqual(launcher.APP_ID, "ProjectLeonida.Mandy")
+        iss = ROOT / "packaging" / "windows" / "mandy.iss"
+        if not iss.exists():
+            self.skipTest("packaging/windows/mandy.iss is not on this branch (#3346)")
+        import re
+        ids = set(re.findall(r'AppUserModelID:\s*"([^"]+)"', iss.read_text(encoding="utf-8")))
+        self.assertEqual(ids, {launcher.APP_ID})
+
+
+class DepsBannerTests(unittest.TestCase):
+    """What Mandy needs on the PC (tools/mandy_deps.py, shared with Mandy Setup): the Play page's banner, its
+    install, the PATH brought up to date after it, and Not now; from source too (Launcher.bat, old zip copies)."""
+
+    def test_the_probes_name_what_is_missing_in_order(self):
+        deps = launcher.deps
+        self.assertEqual(deps.missing(git=lambda: "g", cargo=lambda: "c", msvc=lambda: True), [])
+        self.assertEqual(deps.missing(git=lambda: None, cargo=lambda: None, msvc=lambda: False),
+                         ["git", "rust", "build_tools"])
+        self.assertEqual(deps.missing(git=lambda: None, cargo=lambda: "c", msvc=lambda: True), ["git"])
+        # The launcher's own probes are the module's (Mandy Setup imports the same).
+        self.assertIs(launcher.find_git, deps.find_git)
+        self.assertIs(launcher.cargo_path, deps.find_cargo)
+        self.assertIs(launcher.msvc_present, deps.msvc_present)
+
+    def test_the_banner_per_missing_set(self):
+        self.assertIsNone(launcher.deps_banner([]))
+        reason = ". " + launcher.DEPS_REASON
+        self.assertEqual(launcher.deps_banner(["git"]), "Missing: Git" + reason)
+        self.assertEqual(launcher.deps_banner(["build_tools", "rust"]), "Missing: Rust, C++ Build Tools" + reason)
+        self.assertEqual(launcher.deps_banner(["git", "rust", "build_tools"]),
+                         "Missing: Git, Rust, C++ Build Tools" + reason)
+        self.assertIn("Install them to continue", launcher.DEPS_REASON)
+        # No "Not now": the banner has no dismissed state.
+        with self.assertRaises(TypeError):
+            launcher.deps_banner(["rust"], dismissed=True)
+        self.assertIn("administrator rights", launcher.deps_install_note(["build_tools"]))
+        self.assertNotIn("administrator rights", launcher.deps_install_note(["git", "rust"]))
+        # No winget: what to install, no link.
+        text = launcher.no_winget_text(["git", "build_tools"])
+        self.assertIn("Git, C++ Build Tools", text)
+        self.assertNotIn("http", text)
+
+    def test_the_install_plan(self):
+        deps = launcher.deps
+        plan = deps.install_plan(["build_tools", "git"], "W")
+        self.assertEqual([c[3] for c in plan], ["Git.Git", "Microsoft.VisualStudio.2022.BuildTools"])
+        self.assertEqual(plan[1][-2:], ["--override", deps.BUILD_TOOLS_OVERRIDE])
+        self.assertNotIn("--override", plan[0])
+        script = launcher.deps_install_command(["rust"], "W:/winget.exe")[-1]
+        self.assertEqual(script.count("& 'W:/winget.exe'"), 1)
+        self.assertIn("'Rustlang.Rustup'", script)
+
+    def test_without_winget_the_official_installers_run_through_mandy_deps(self):
+        command = launcher.deps_install_command(["rust", "build_tools"], None)
+        self.assertEqual(os.path.basename(command[-4]), "mandy_deps.py")
+        self.assertEqual(command[-3:], ["--install", "rust", "build_tools"])
+        self.assertIn("official installer", launcher.deps_install_note(["rust"], None))
+
+    def test_the_path_is_brought_up_to_windows_own(self):
+        registry = {("HKEY_LOCAL_MACHINE", "Path"): os.pathsep.join(["C:\\A", "C:\\Git\\cmd"]),
+                    ("HKEY_CURRENT_USER", "Path"): "%TESTHOME%\\.cargo\\bin"}
+
+        def read(hive, key, value):
+            if (hive, value) not in registry:
+                raise OSError("no such value")
+            return registry[(hive, value)]
+        env = {"PATH": "C:\\A"}
+        with patch.dict(os.environ, {"TESTHOME": "C:\\Users\\x"}):
+            added = launcher.deps.refresh_path(env, read=read)
+            self.assertEqual(launcher.deps.refresh_path(env, read=read), [])   # nothing new the second time
+        self.assertEqual(added, ["C:\\Git\\cmd", "C:\\Users\\x\\.cargo\\bin"])
+        self.assertEqual(env["PATH"].split(os.pathsep), ["C:\\A", "C:\\Git\\cmd", "C:\\Users\\x\\.cargo\\bin"])
+
+    def test_the_banner_is_wired_from_source_too(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        init = source[source.index("            self.read_rail()\n            self.deps_missing"):][:400]
+        self.assertIn("self.check_deps()", init)
+        self.assertNotIn("FROZEN", init)
+        finished = source[source.index("        def finished(self, code):"):][:2500]
+        self.assertIn("deps.refresh_path()", finished)
+        self.assertIn("self.check_deps()", finished)
+        # One action on the banner, no "Not now" anywhere, no remembered refusal.
+        self.assertNotIn('t("Not now")', source)
+        self.assertNotIn("deps_dismissed", source)
+        self.assertNotIn("dismiss_deps", source)
+        self.assertNotIn('"build_tools", "no"', source)
+        banner = source[source.index("self.deps_banner = tk.Frame("):][:900]
+        self.assertEqual(banner.count("ttk.Button("), 1)
+        # PLAY and Update Mandy go through the gates and lock while a tool is missing.
+        self.assertIn("play_gate(missing, runtime_built(REPO))", source)
+        update = source[source.index("        def update(self):"):][:400]
+        self.assertIn('update_gate(missing) == "locked"', update)
+        self.assertIn("self.locked(missing)", update)
+        # A failed install leaves PLAY locked: the install's end re-probes, it does not start the game.
+        finished = source[source.index("        def finished(self, code):"):][:2500]
+        deps_end = finished[finished.index('if self.kind == "deps":'):][:300]
+        self.assertNotIn("self.play(", deps_end)
+
+    def test_the_install_is_offered_at_the_first_start(self):
+        git = launcher.deps.GIT
+        self.assertTrue(launcher.deps_prompt_due([git], prompted=False, busy=False))
+        self.assertFalse(launcher.deps_prompt_due([git], prompted=True, busy=False))   # once a session
+        self.assertFalse(launcher.deps_prompt_due([git], prompted=False, busy=True))   # not over a running task
+        self.assertFalse(launcher.deps_prompt_due([], prompted=False, busy=False))
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        show = source[source.index("        def show_deps(self, names):"):][:1200]
+        self.assertIn("deps_prompt_due(", show)
+        self.assertIn("self.root.after(300, self.install_deps)", show)
+
+    def test_the_zip_is_only_the_last_resort(self):
+        plan = launcher.first_download_plan
+        self.assertEqual(plan(True, False, None), "clone")
+        self.assertEqual(plan(True, True, "https://h/x.zip"), "clone")
+        # Without Git: install it first, never the zip straight away.
+        self.assertEqual(plan(False, False, "https://h/x.zip"), "install_git")
+        # Git's install failed: the zip, when the host serves one.
+        self.assertEqual(plan(False, True, "https://h/x.zip"), "zip")
+        self.assertEqual(plan(False, True, None), "need_git")
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        first = source[source.index("    def first_run(root, preview: bool = False) -> bool:"):]
+        self.assertIn("isinstance(error, GitInstallFailed)", first)
+        self.assertIn('t("Download a zip instead")', first)
+        self.assertIn("zip_link.pack(", first)
+
+
+class GitForUpdateTests(unittest.TestCase):
+    """A git copy on a PC without Git: Update Mandy says Git is needed and installs it first (PLAY does not need it)."""
+
+    def test_update_installs_git_first(self):
+        statuses = iter([{"kind": "nogit", "behind": 0}, {"kind": "current", "behind": 0}])
+        installed = []
+        with patch.object(launcher, "update_status", lambda repo, git: next(statuses)), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            code = launcher.run_update("R", git=lambda *a, **k: subprocess.CompletedProcess([], 0, "", ""),
+                                       install=True, get_git=lambda: installed.append(1) or "git")
+        self.assertEqual(code, 0)
+        self.assertEqual(installed, [1])
+        self.assertIn("Already up to date", out.getvalue())
+        # Without the window's OK (or a console's yes): nothing installed, the note says Git is missing.
+        with patch.object(launcher, "update_status", lambda repo, git: {"kind": "nogit", "behind": 0}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(launcher.run_update("R", get_git=lambda: self.fail("installed")), 1)
+
+    def test_the_update_button_offers_git(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        update = source[source.index("        def update(self):"):source.index("        def update_zip(self):")]
+        self.assertIn("missing = find_git() is None", update)
+        self.assertIn("update_command(install_git=missing)", update)
+        self.assertIn("Updating Mandy needs Git", update)
+
+
+class DesktopShortcutTests(unittest.TestCase):
+    """From source (Launcher.bat), the "Mandy" desktop shortcut: offered once, never over an existing one, never in
+    the installed app (Mandy Setup made its own), and Tools can make it later."""
+
+    def test_offered_once_from_source_only(self):
+        settings = launcher.normalise({})
+        self.assertTrue(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=True))
+        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=True, frozen=False, windows=True))
+        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=True, windows=True))
+        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=False))
+        # Add or No thanks: remembered, not asked again.
+        settings["shortcut_offered"] = True
+        settings = launcher.normalise(settings)
+        self.assertTrue(settings["shortcut_offered"])
+        self.assertFalse(launcher.shortcut_offer_due(settings, lnk_exists=False, frozen=False, windows=True))
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        offer = source[source.index("        def offer_shortcut(self):"):source.index("        def create_shortcut(self):")]
+        self.assertIn('self.remember_answer("shortcut_offered", True)', offer)
+        self.assertIn('(t("Create desktop shortcut"),', source)
+
+    def test_the_shortcut_s_parameters(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            made = []
+            repo = os.path.join(tmp, "repo")
+            lnk = launcher.make_desktop_shortcut(repo, desktop=tmp, create=lambda *a: made.append(a),
+                                                 icon=lambda r: "I.ico")
+            self.assertEqual(lnk, os.path.join(tmp, "Mandy.lnk"))
+            self.assertEqual(made, [(lnk, os.path.join(repo, "Launcher.bat"), "", repo, "I.ico",
+                                     "ProjectLeonida.Mandy", launcher.deps.SHOW_MINIMIZED)])
+            # An existing Mandy.lnk is never touched.
+            Path(lnk).write_bytes(b"theirs")
+            with self.assertRaises(FileExistsError):
+                launcher.make_desktop_shortcut(repo, desktop=tmp, create=lambda *a: self.fail("written"))
+            self.assertEqual(Path(lnk).read_bytes(), b"theirs")
+        command = launcher.deps.shortcut_command("L.lnk", "T.bat", "", "D", "I.ico", "ProjectLeonida.Mandy", 7, "s.ps1")
+        self.assertEqual(command[command.index("-AppId") + 1], "ProjectLeonida.Mandy")
+        self.assertEqual(command[command.index("-Target") + 1], "T.bat")
+        self.assertEqual(command[command.index("-Show") + 1], "7")
+        self.assertIn("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3", launcher.deps._LINK_SCRIPT)   # PKEY_AppUserModel_ID
+
+    def test_the_icon_is_made_once_from_the_png(self):
+        import struct
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, folder = os.path.join(tmp, "repo"), os.path.join(tmp, "cfg")
+            os.makedirs(os.path.join(repo, "assets"))
+            shutil.copyfile(ROOT / "assets" / "mandy.png", os.path.join(repo, "assets", "mandy.png"))
+            ico = launcher.shortcut_icon(repo, folder)
+            self.assertEqual(ico, os.path.join(folder, "mandy.ico"))
+            data = Path(ico).read_bytes()
+            self.assertEqual(struct.unpack("<HHH", data[:6]), (0, 1, 1))
+            self.assertEqual(data[22:30], b"\x89PNG\r\n\x1a\n")
+            width = struct.unpack(">I", data[22 + 16:22 + 20])[0]
+            self.assertLessEqual(width, 256)
+            # The repository's own .ico wins.
+            Path(repo, "assets", "mandy.ico").write_bytes(b"ico")
+            self.assertEqual(launcher.shortcut_icon(repo, folder), os.path.join(repo, "assets", "mandy.ico"))
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "requires Windows PowerShell")
+    def test_a_real_shortcut_carries_the_app_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lnk = os.path.join(tmp, "Mandy.lnk")
+            launcher.deps.create_shortcut(lnk, str(ROOT / "Launcher.bat"), "", str(ROOT), "", "ProjectLeonida.Mandy")
+            data = Path(lnk).read_bytes()
+            self.assertIn("ProjectLeonida.Mandy".encode("utf-16-le"), data)
+            with self.assertRaises(FileExistsError):
+                launcher.deps.create_shortcut(lnk, "x", "", "", "", "x")
+
+
+class GamePathTests(unittest.TestCase):
+    """A repository made with make_game.py names the game in game_path.txt: the installed app starts from it."""
+
+    def test_game_path_fills_an_empty_game_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, game = os.path.join(tmp, "repo"), os.path.join(tmp, "game")
+            os.makedirs(repo)
+            os.makedirs(game)
+            self.assertEqual(launcher.game_dir_from_repo(repo), "")
+            Path(repo, "game_path.txt").write_text(game + "\n", encoding="utf-8")
+            self.assertEqual(launcher.game_dir_from_repo(repo), "")   # no game executable there
+            Path(game, launcher.EXPECTED_EXE).write_bytes(b"")
+            self.assertEqual(launcher.game_dir_from_repo(repo), game)
+            # The executable's own path: its folder.
+            Path(repo, "game_path.txt").write_text(os.path.join(game, launcher.EXPECTED_EXE), encoding="utf-8")
+            self.assertEqual(launcher.game_dir_from_repo(repo), game)
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        self.assertIn('if not settings["game_dir"].strip():\n        # A repository made with make_game.py', source)
+
+
+class DarkTitleBarTests(unittest.TestCase):
+    """The launcher's windows get Windows' dark title bar as Mandy Setup's does (deps.dark_title_bar)."""
+
+    class Window:
+        def __init__(self):
+            self.later = []
+
+        def update_idletasks(self):
+            pass
+
+        def winfo_id(self):
+            return 1234
+
+        def after(self, ms, call):
+            self.later.append(call)
+
+    def dll(self, codes):
+        calls = []
+
+        class User32:
+            @staticmethod
+            def GetParent(child):
+                calls.append(("GetParent", child))
+                return 99
+
+        class Dwm:
+            @staticmethod
+            def DwmSetWindowAttribute(hwnd, attribute, value, size):
+                calls.append(("Dwm", hwnd, attribute, size))
+                return codes.pop(0)
+
+        class Dll:
+            user32, dwmapi = User32, Dwm
+        return Dll, calls
+
+    def test_attribute_20_then_19(self):
+        dll, calls = self.dll([0])
+        self.assertTrue(launcher.deps.dark_title_bar(self.Window(), windows=True, dll=dll))
+        self.assertEqual(calls[0], ("GetParent", 1234))
+        self.assertEqual([c[2] for c in calls[1:]], [20])
+        # Windows 10 before 20H1 refuses 20 and takes 19.
+        dll, calls = self.dll([1, 0])
+        self.assertTrue(launcher.deps.dark_title_bar(self.Window(), windows=True, dll=dll))
+        self.assertEqual([c[2] for c in calls[1:]], [20, 19])
+        self.assertEqual(calls[1][1], 99)   # the frame's handle, not Tk's child
+        dll, calls = self.dll([1, 1])
+        self.assertFalse(launcher.deps.dark_title_bar(self.Window(), windows=True, dll=dll))
+        self.assertFalse(launcher.deps.dark_title_bar(self.Window(), windows=False, dll=dll))
+
+    def test_every_launcher_window_asks_for_it_once_mapped(self):
+        window = self.Window()
+        with patch.object(launcher, "WINDOWS", True),                 patch.object(launcher.deps, "dark_title_bar", lambda w: w.later.append("dark")):
+            launcher.dark_window(window)
+            self.assertEqual(len(window.later), 1)   # after Tk maps it, not now
+            window.later[0]()
+        self.assertEqual(window.later[-1], "dark")
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        titled = source.count("tk.Toplevel(") - source.count("wm_overrideredirect(True)")
+        import re
+        calls = re.findall(r"(?m)^ {12}dark_window\((?:win|window)\)$", source)
+        self.assertEqual(len(calls), titled)
+        self.assertIn("    dark_window(root)", source)
+
+
+class RepoSourceTests(unittest.TestCase):
+    """The Mandy repository setting (update source): any git host, the default left alone."""
+
+    def test_addresses_of_every_host(self):
+        ok = ("https://github.com/ProjectLeonida/mandy", "https://github.com/a/b.git", "https://gitlab.com/a/b",
+              "https://codeberg.org/a/b", "https://git.example.org/team/mandy.git", "ssh://git@host.org/a/b.git",
+              "git://host.org/a/b", "git@gitlab.com:a/b.git", "")
+        for url in ok:
+            self.assertEqual(launcher.repo_url_problem(url), "", url)
+        self.assertIn("user name or password", launcher.repo_url_problem("https://me:pw@github.com/a/b"))
+        self.assertIn("user name or password", launcher.repo_url_problem("https://token@github.com/a/b"))
+        self.assertIn("spaces", launcher.repo_url_problem("https://github.com/a b/c"))
+        self.assertIn("full address", launcher.repo_url_problem("https://github.com/a"))
+        self.assertIn("https, ssh or git", launcher.repo_url_problem("ftp://host/a/b"))
+        self.assertIn("https, ssh or git", launcher.repo_url_problem("C:/folder"))
+
+    def test_the_archive_on_each_host(self):
+        self.assertEqual(launcher.archive_url("https://github.com/ProjectLeonida/mandy.git"),
+                         "https://github.com/ProjectLeonida/mandy/archive/refs/heads/main.zip")
+        self.assertEqual(launcher.archive_url(launcher.DEFAULT_REPO), launcher.MAIN_ZIP)
+        self.assertEqual(launcher.archive_url("https://gitlab.com/team/mandy"),
+                         "https://gitlab.com/team/mandy/-/archive/main/mandy-main.zip")
+        self.assertEqual(launcher.archive_url("https://gitlab.example.org/team/mandy.git"),
+                         "https://gitlab.example.org/team/mandy/-/archive/main/mandy-main.zip")
+        self.assertEqual(launcher.archive_url("https://codeberg.org/team/mandy"),
+                         "https://codeberg.org/team/mandy/archive/main.zip")
+        self.assertEqual(launcher.archive_url("https://gitea.example.org/team/mandy"),
+                         "https://gitea.example.org/team/mandy/archive/main.zip")
+        # An unknown host or an ssh address: no zip, the player is told to install Git.
+        self.assertEqual(launcher.archive_url("https://git.example.org/team/mandy"), "")
+        self.assertEqual(launcher.archive_url("git@gitlab.com:team/mandy.git"), "")
+        self.assertIn("install Git", launcher.ZIP_NEEDS_GIT)
+
+    def test_the_default_never_moves_origin(self):
+        for old, new in (("", ""), ("", launcher.DEFAULT_REPO), (launcher.DEFAULT_REPO + ".git", ""),
+                         ("", "https://GitHub.com/ProjectLeonida/mandy/")):
+            self.assertFalse(launcher.origin_change_due(old, new), (old, new))
+        self.assertTrue(launcher.origin_change_due("", "https://codeberg.org/team/mandy"))
+        self.assertTrue(launcher.origin_change_due("https://codeberg.org/team/mandy", ""))   # back to the default
+        self.assertFalse(launcher.origin_change_due("https://codeberg.org/team/mandy",
+                                                    "https://codeberg.org/team/mandy.git"))
+        self.assertEqual(launcher.source_url({}), launcher.REPO_URL)
+        self.assertEqual(launcher.source_url({"repo_url": launcher.DEFAULT_REPO}), launcher.REPO_URL)
+        self.assertEqual(launcher.source_url({"repo_url": "https://me:pw@x.org/a/b"}), launcher.REPO_URL)
+        self.assertEqual(launcher.source_url({"repo_url": "https://codeberg.org/a/b"}), "https://codeberg.org/a/b")
+        self.assertEqual(launcher.normalise({})["repo_url"], "")
+
+    def test_set_origin_touches_origin_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"remote": (0, lambda a: "https://git.leonida.now/leonida/mandy.git\n"
+                                       if a[1] == "get-url" else "")})
+            self.assertEqual(launcher.set_origin(tmp, "https://codeberg.org/team/mandy", git), (True, ""))
+            self.assertEqual(git.calls[-1], ("remote", "set-url", "origin", "https://codeberg.org/team/mandy"))
+            git.calls.clear()
+            # The same repository spelled another way: nothing is run but the read.
+            self.assertEqual(launcher.set_origin(tmp, launcher.DEFAULT_REPO, git), (True, ""))
+            self.assertEqual(git.calls, [("remote", "get-url", "origin")])
+            for call in git.calls:
+                self.assertNotIn("push", call)
+        with tempfile.TemporaryDirectory() as tmp:   # a zip copy: nothing to point
+            done, why = launcher.set_origin(tmp, "https://codeberg.org/team/mandy", FakeGit({}))
+            self.assertFalse(done)
+            self.assertIn("not a git clone", why)
+
+    def test_the_update_check_is_git_for_any_host(self):
+        # update_status fetches origin with git (no host's web API), so a moved origin is followed as is; the default
+        # repository is checked exactly as before.
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"rev-list": (0, "0")})
+            with patch.object(launcher.urllib.request, "urlopen", side_effect=AssertionError("no web call")):
+                status = launcher.update_status(tmp, git)
+        self.assertEqual(status["kind"], "current")
+        self.assertIn(("fetch", "--quiet"), git.calls)
+
+    def test_the_settings_page_has_the_field_and_reset(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        self.assertIn('t("Mandy repository (update source)")', source)
+        self.assertIn('var.set(DEFAULT_REPO)', source)
+        self.assertIn('branch.set(REPO_BRANCH)', source)   # Reset: the repository and the branch
+        self.assertIn('t("Update source: {url} (branch {branch})"', source)
+
+
+class LauncherRestartTests(unittest.TestCase):
+    """An update that changes the launcher's own files starts it again (from source), never under the game."""
+
+    def test_which_files_are_the_launchers(self):
+        self.assertTrue(launcher.launcher_files_changed(["tools/leonida_launcher.py"]))
+        self.assertTrue(launcher.launcher_files_changed(["d3d12/x.rs", "tools/launcher_i18n/fr.json"]))
+        self.assertTrue(launcher.launcher_files_changed(["Launcher.bat"]))
+        self.assertFalse(launcher.launcher_files_changed(["d3d12/crates/a.rs", "docs/launcher.md"]))
+        self.assertFalse(launcher.launcher_files_changed([]))
+
+    def test_when_it_restarts(self):
+        self.assertTrue(launcher.restart_due(True, 0, game_running=False))   # from source and installed alike
+        self.assertFalse(launcher.restart_due(False, 0, game_running=False))   # no launcher file
+        self.assertFalse(launcher.restart_due(True, 1, game_running=False))    # the update failed
+        self.assertFalse(launcher.restart_due(True, 0, game_running=True))     # the game runs: wait
+
+    def test_the_installed_app_restarts_as_itself(self):
+        # Mandy.exe started again, so it hands over to the repository's new launcher.
+        self.assertEqual(launcher.launcher_command(frozen=True, executable="C:/P/Mandy/Mandy.exe"),
+                         ["C:/P/Mandy/Mandy.exe"])
+
+
+class BootstrapperTests(unittest.TestCase):
+    """The installed Mandy.exe runs the repository's launcher, so Update Mandy updates the launcher without a new
+    Mandy Setup."""
+
+    def make_repo(self, tmp, min_bootstrap=None):
+        os.makedirs(os.path.join(tmp, "scripts"))
+        os.makedirs(os.path.join(tmp, "d3d12", "scripts"))
+        os.makedirs(os.path.join(tmp, "tools"))
+        Path(tmp, "scripts", "play-d3d12.ps1").write_text("", encoding="utf-8")
+        Path(tmp, "d3d12", "scripts", "play-nvidia.ps1").write_text("", encoding="utf-8")
+        body = "" if min_bootstrap is None else f"MIN_BOOTSTRAP = {min_bootstrap}\n"
+        path = Path(tmp, "tools", "leonida_launcher.py")
+        path.write_text("import sys\n" + body, encoding="utf-8")
+        return str(path)
+
+    def test_the_app_hands_over_to_a_valid_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_repo(tmp)
+            self.assertEqual(launcher.repo_launcher(tmp, frozen=True, hosted=False), path)
+            self.assertEqual(launcher.repo_launcher(tmp, frozen=False, hosted=False), "")   # from source
+            self.assertEqual(launcher.repo_launcher(tmp, frozen=True, hosted=True), "")     # already the repo's copy
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.repo_launcher(tmp, frozen=True, hosted=False), "")    # no repository yet
+
+    def test_hand_over_sets_argv_path_and_environment(self):
+        seen = {}
+
+        def run(path, run_name):
+            seen.update(path=path, name=run_name, argv=list(sys.argv), first=sys.path[0])
+            raise SystemExit(3)
+        env = {}
+        saved_argv, saved_path = list(sys.argv), list(sys.path)
+        try:
+            code = launcher.hand_over("C:/repo/tools/leonida_launcher.py", ["Mandy.exe", "--update", "C:/repo"],
+                                      environ=env, run=run)
+        finally:
+            sys.argv, sys.path[:] = saved_argv, saved_path
+        self.assertEqual(code, 3)
+        self.assertEqual(seen["name"], "__main__")
+        self.assertEqual(seen["argv"], ["C:/repo/tools/leonida_launcher.py", "--update", "C:/repo"])
+        self.assertEqual(seen["first"], os.path.dirname("C:/repo/tools/leonida_launcher.py"))
+        self.assertEqual(env[launcher.HOST_ENV], "frozen")
+        self.assertEqual(env[launcher.HOST_VERSION_ENV], str(launcher.BOOTSTRAP_VERSION))
+
+    def test_a_repository_launcher_that_breaks_falls_back(self):
+        def run(path, run_name):
+            raise ImportError("no module named something_new")
+        env = {}
+        saved_argv, saved_path = list(sys.argv), list(sys.path)
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = launcher.hand_over("C:/repo/tools/leonida_launcher.py", ["Mandy.exe"], environ=env, run=run)
+        self.assertIsNone(code)
+        self.assertEqual(sys.argv, saved_argv)   # put back for the installed copy
+        self.assertEqual(sys.path, saved_path)
+        self.assertNotIn(launcher.HOST_ENV, env)
+
+    def test_hosted_only_outside_the_bundle_and_when_told(self):
+        env = {launcher.HOST_ENV: "frozen"}
+        self.assertTrue(launcher.is_hosted(True, env, here="C:/repo/tools/leonida_launcher.py", bundle="C:/P/_internal"))
+        self.assertFalse(launcher.is_hosted(True, env, here="C:/P/_internal/leonida_launcher.py",
+                                            bundle="C:/P/_internal"))   # the app's own copy, restarted
+        self.assertFalse(launcher.is_hosted(True, {}, here="C:/repo/tools/leonida_launcher.py", bundle="C:/P/_internal"))
+        self.assertFalse(launcher.is_hosted(False, env, here="C:/repo/tools/leonida_launcher.py", bundle="C:/P/x"))
+
+    def test_the_repository_copy_reads_its_own_files(self):
+        here = os.path.dirname(os.path.abspath(launcher.__file__))
+        self.assertEqual(launcher.code_dir(frozen=True, hosted=True), here)
+        self.assertEqual(launcher.code_dir(frozen=False, hosted=False), here)
+
+    def test_bootstrap_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.needed_bootstrap(self.make_repo(tmp)), 1)   # says none
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.needed_bootstrap(self.make_repo(tmp, 2)), 2)
+        self.assertEqual(launcher.needed_bootstrap("C:/nowhere/leonida_launcher.py"), 1)
+        self.assertEqual(launcher.host_bootstrap({launcher.HOST_VERSION_ENV: "2"}), 2)
+        self.assertEqual(launcher.host_bootstrap({}), launcher.BOOTSTRAP_VERSION)
+        self.assertEqual(launcher.needed_bootstrap(launcher.__file__), launcher.MIN_BOOTSTRAP)
+        self.assertLessEqual(launcher.MIN_BOOTSTRAP, launcher.BOOTSTRAP_VERSION)   # this file runs in today's app
+
+    def test_a_new_setup_is_asked_only_for_a_newer_bootstrapper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_repo(tmp, launcher.BOOTSTRAP_VERSION + 1)
+            calls = []
+            with patch.object(launcher, "repo_launcher", return_value=path), \
+                    patch.object(launcher, "hand_over", side_effect=lambda *a, **k: calls.append(a) or 0), \
+                    patch.object(launcher, "run_gui", return_value=0), \
+                    patch.object(sys, "argv", ["Mandy.exe"]):
+                launcher.BOOTSTRAP_NOTE.clear()
+                launcher.main()
+            self.assertEqual(calls, [])
+            self.assertEqual(launcher.BOOTSTRAP_NOTE.get("setup"), launcher.BOOTSTRAP_VERSION + 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.make_repo(tmp, launcher.BOOTSTRAP_VERSION)
+            calls = []
+            with patch.object(launcher, "repo_launcher", return_value=path), \
+                    patch.object(launcher, "hand_over", side_effect=lambda *a, **k: calls.append(a) or 0), \
+                    patch.object(sys, "argv", ["Mandy.exe"]):
+                launcher.BOOTSTRAP_NOTE.clear()
+                self.assertEqual(launcher.main(), 0)
+            self.assertEqual(len(calls), 1)
+            self.assertNotIn("setup", launcher.BOOTSTRAP_NOTE)
+
+    def test_releases_page(self):
+        self.assertEqual(launcher.releases_url({"repo_url": ""}),
+                         launcher.plain_repo(launcher.REPO_URL) + "/releases")
+
+    def test_run_python_puts_the_script_folder_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "helper_mod_x.py").write_text("VALUE = 7\n", encoding="utf-8")
+            Path(tmp, "main_x.py").write_text("import sys, helper_mod_x\nsys.exit(helper_mod_x.VALUE)\n",
+                                              encoding="utf-8")
+            saved = list(sys.path)
+            code = launcher.run_python(["-I", os.path.join(tmp, "main_x.py")])
+            sys.modules.pop("helper_mod_x", None)
+            self.assertEqual(code, 7)
+            self.assertEqual(sys.path, saved)
+
+    def test_the_update_marks_a_launcher_change(self):
+        def diff(args):
+            return "tools/leonida_launcher.py\n" if args[:2] == ("diff", "--name-only") else ""
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            for names, marked in (("tools/leonida_launcher.py\n", True), ("d3d12/a.rs\n", False)):
+                git = FakeGit({"rev-list": (0, "1"), "pull": (0, ""), "rev-parse": (0, "abc"),
+                               "diff": (0, lambda a, n=names: n if a[:2] == ("diff", "--name-only") else "")})
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    launcher.run_update(tmp, git, build=lambda *a: 0, windows=False)
+                self.assertEqual(launcher.LAUNCHER_UPDATED in out.getvalue(), marked, names)
+
+    def test_the_window_restarts_only_after_the_game(self):
+        source = (ROOT / "tools" / "leonida_launcher.py").read_text(encoding="utf-8")
+        body = source[source.index("def restart_launcher(self):"):]
+        body = body[:body.index("def copy_info")]
+        self.assertIn("if self.process is not None:", body)   # never under a running game
+        self.assertIn("launcher_command()", body)
+        self.assertIn('t("Launcher updated: restarting…")', source)
+
+
+class RepoBranchTests(unittest.TestCase):
+    """The branch next to the repository: empty = main and the copy's branch left alone."""
+
+    def test_branch_names(self):
+        for name in ("", "main", "dev", "feature/new-ui", "release-1.2"):
+            self.assertEqual(launcher.branch_problem(name), "", name)
+        for name in ("a b", "a..b", "-x", "x/", "x.lock", "a~1", "a^", "a:b", "a?", "a*", "a[", "a\\b", "a@{1}"):
+            self.assertIn("not a valid git branch name", launcher.branch_problem(name), name)
+
+    def test_the_default_changes_nothing(self):
+        self.assertIsNone(launcher.chosen_branch({}))
+        self.assertIsNone(launcher.chosen_branch({"repo_branch": ""}))
+        self.assertIsNone(launcher.chosen_branch({"repo_branch": "a b"}))
+        self.assertEqual(launcher.source_branch({}), "main")
+        self.assertEqual(launcher.stored_branch("", "main"), "")
+        self.assertEqual(launcher.stored_branch("", ""), "")
+        self.assertEqual(launcher.stored_branch("", "dev"), "dev")
+        self.assertEqual(launcher.stored_branch("dev", "main"), "main")   # back to main: the next update moves there
+        self.assertEqual(launcher.normalise({})["repo_branch"], "")
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"rev-list": (0, "0")})
+            launcher.update_status(tmp, git)
+        self.assertFalse(any(call[0] in ("ls-remote", "checkout") for call in git.calls))
+
+    def test_the_check_asks_origin_for_the_chosen_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"rev-parse": (0, "main\n"), "ls-remote": (0, "abc\trefs/heads/dev\n")})
+            status = launcher.update_status(tmp, git, branch="dev")
+            self.assertEqual(status["kind"], "switch")
+            self.assertIn(("ls-remote", "--heads", "origin", "dev"), git.calls)
+            self.assertIn("dev", launcher.update_note(status))
+            missing = launcher.update_status(tmp, FakeGit({"rev-parse": (0, "main\n"), "ls-remote": (0, "")}),
+                                             branch="dev")
+            self.assertEqual(missing["kind"], "error")
+            self.assertIn("no branch dev", missing["detail"])
+
+    def run_switch(self, answers):
+        git = FakeGit(answers)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
+            os.mkdir(os.path.join(tmp, ".git"))
+            code = launcher.switch_branch(tmp, "dev", git, build=lambda *a: 0, windows=False)
+        return code, git.calls, out.getvalue()
+
+    def test_a_new_branch_is_checked_out_tracking_origin(self):
+        code, calls, _ = self.run_switch({"status": (0, ""), "rev-parse": (1, ""), "diff": (0, "")})
+        self.assertEqual(code, 0)
+        self.assertIn(("fetch", "origin", "dev"), calls)
+        self.assertIn(("checkout", "-b", "dev", "--track", "origin/dev"), calls)
+
+    def test_an_existing_branch_is_fast_forwarded(self):
+        code, calls, _ = self.run_switch({"status": (0, ""), "rev-parse": (0, "abc"), "diff": (0, "")})
+        self.assertEqual(code, 0)
+        self.assertIn(("checkout", "dev"), calls)
+        self.assertIn(("pull", "--ff-only", "origin", "dev"), calls)
+
+    def test_local_changes_stop_the_switch(self):
+        code, calls, out = self.run_switch({"status": (0, " M tools/x.py\n")})
+        self.assertEqual(code, 1)
+        self.assertIn("local changes", out)
+        self.assertFalse(any(call[0] in ("checkout", "pull", "fetch") for call in calls))
+
+    def test_the_archive_follows_the_branch(self):
+        self.assertEqual(launcher.archive_url(launcher.DEFAULT_REPO, "dev"),
+                         "https://git.leonida.now/leonida/mandy/archive/dev.zip")
+        self.assertEqual(launcher.archive_url("https://github.com/ProjectLeonida/mandy", "dev"),
+                         "https://github.com/ProjectLeonida/mandy/archive/refs/heads/dev.zip")
+        # An unknown host: its archive address only when it answers Gitea's or Forgejo's API.
+        self.assertEqual(launcher.archive_url("https://git.example.org/t/mandy", "main"), "")
+        self.assertEqual(launcher.archive_url("https://git.example.org/t/mandy", "main", probe=lambda h: True),
+                         "https://git.example.org/t/mandy/archive/main.zip")
+        self.assertEqual(launcher.archive_url("https://git.example.org/t/mandy", "main", probe=lambda h: False), "")
+        self.assertEqual(launcher.archive_url("https://gitlab.com/t/mandy", "dev"),
+                         "https://gitlab.com/t/mandy/-/archive/dev/mandy-dev.zip")
+        self.assertEqual(launcher.clone_command("git", "F", "U", "dev"), ["git", "clone", "--branch", "dev", "U", "F"])
+
+
+class SourceGoneTests(unittest.TestCase):
+    """An update source that is gone (taken down, deleted, made private) is told calmly, apart from network trouble,
+    and is not retried in a loop."""
+
+    GONE = (
+        "remote: Repository unavailable due to DMCA takedown.\nfatal: unable to access 'https://x/y/': "
+        "The requested URL returned error: 403",
+        "remote: Repository not found.\nfatal: repository 'https://x/y/' not found",
+        "fatal: unable to access 'https://x/y/': The requested URL returned error: 404",
+        "fatal: unable to access 'https://x/y/': The requested URL returned error: 451",
+        "fatal: 'origin' does not appear to be a git repository",
+        "This content was removed after a DMCA notice",
+    )
+    NETWORK = (
+        "fatal: unable to access 'https://x/y/': Could not resolve host: x",
+        "fatal: unable to access 'https://x/y/': Failed to connect to x port 443: Connection refused",
+        "ssh: connect to host x port 22: Network is unreachable",
+    )
+    BUSY = (
+        "fatal: expected flush after ref listing",
+        "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502",
+        "fatal: early EOF",
+        "fatal: unexpected disconnect while reading sideband packet",
+        "fatal: unable to access 'https://x/y/': The requested URL returned error: 503",
+        "fatal: unable to access 'https://x/y/': The requested URL returned error: 429",
+        "fatal: unable to access 'https://x/y/': The requested URL returned error: 500",
+        "fatal: unable to access 'https://x/y/': The requested URL returned error: 504",
+        "fatal: unable to access 'https://x/y/': Connection timed out after 30000 milliseconds",
+        "fatal: unable to access 'https://x/y/': Recv failure: Connection was reset",
+    )
+
+    def test_each_gone_marker_is_recognised(self):
+        for text in self.GONE:
+            self.assertTrue(launcher.source_gone(text), text)
+            self.assertEqual(launcher.classify_failure(text)["kind"], "gone", text)
+
+    def test_network_trouble_is_not_taken_for_a_gone_source(self):
+        for text in self.NETWORK:
+            self.assertFalse(launcher.source_gone(text), text)
+            self.assertEqual(launcher.classify_failure(text)["kind"], "offline", text)
+        self.assertEqual(launcher.classify_failure("something else broke")["kind"], "error")
+
+    def test_a_failed_fetch_on_a_gone_source_is_gone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            status = launcher.update_status(tmp, FakeGit({"fetch": (128, self.GONE[0])}))
+            offline = launcher.update_status(tmp, FakeGit({"fetch": (128, self.NETWORK[0])}))
+        self.assertEqual(status["kind"], "gone")
+        self.assertIn("DMCA", status["detail"])   # the raw output kept, for the log
+        self.assertEqual(launcher.update_note(status), launcher.gone_text())
+        self.assertEqual(offline["kind"], "offline")
+        self.assertIn("No connection", launcher.update_note(offline))
+
+    def test_a_branch_lookup_on_a_gone_source_is_gone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git = FakeGit({"rev-parse": (0, "main\n"), "ls-remote": (128, self.GONE[1])})
+            self.assertEqual(launcher.update_status(tmp, git, branch="dev")["kind"], "gone")
+
+    def test_the_message_names_no_replacement_address(self):
+        text = launcher.gone_text()
+        self.assertIn("Settings > Mandy repository", text)
+        self.assertNotIn("http", text)
+        self.assertNotIn("github", text.lower())
+
+    def test_a_busy_server_is_never_taken_for_a_gone_source(self):
+        for text in self.BUSY:
+            self.assertFalse(launcher.source_gone(text), text)
+            self.assertTrue(launcher.server_busy(text), text)
+            self.assertEqual(launcher.classify_failure(text)["kind"], "busy", text)
+            self.assertFalse(launcher.network_trouble(text), text)
+        for text in self.GONE:
+            self.assertFalse(launcher.server_busy(text), text)
+        note = launcher.update_note({"kind": "busy", "behind": 0})
+        self.assertIn("busy", note)
+        self.assertIn("playable", note)
+        self.assertNotIn("Settings", note)
+
+    def test_busy_http_codes_and_timeouts(self):
+        import urllib.error
+        for code in (429, 500, 502, 503, 504):
+            exc = urllib.error.HTTPError("u", code, "x", {}, None)
+            self.assertEqual(launcher.download_failure(exc), "busy", code)
+            self.assertIn("busy", launcher.download_error_text(exc))
+        self.assertEqual(launcher.download_failure(TimeoutError("slow")), "busy")
+        self.assertEqual(launcher.download_failure(ConnectionResetError("reset")), "busy")
+        self.assertEqual(launcher.download_failure(urllib.error.URLError(TimeoutError("slow"))), "busy")
+
+    def test_a_busy_server_is_asked_again_at_the_next_start(self):
+        busy = {"kind": "busy", "behind": 0}
+        self.assertTrue(launcher.check_due(busy, manual=False))
+        self.assertTrue(launcher.check_due(busy, manual=True))
+
+    def test_a_timed_out_git_is_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+
+            def git(repo, *args, **kw):
+                if args[:1] == ("fetch",):
+                    raise subprocess.TimeoutExpired("git", 1)
+                return subprocess.CompletedProcess(args, 0, "origin/main" + chr(10), "")
+            self.assertEqual(launcher.update_status(tmp, git)["kind"], "busy")
+
+    def test_http_codes_of_a_gone_source(self):
+        import urllib.error
+        for code in (403, 404, 451):
+            exc = urllib.error.HTTPError("u", code, "x", {}, None)
+            self.assertEqual(launcher.download_failure(exc), "gone", code)
+            self.assertIn("unavailable", launcher.download_error_text(exc))
+        self.assertEqual(launcher.download_failure(urllib.error.HTTPError("u", 500, "x", {}, None)), "busy")
+        self.assertEqual(launcher.download_failure(urllib.error.HTTPError("u", 418, "x", {}, None)), "error")
+        no_answer = urllib.error.URLError("getaddrinfo failed")
+        self.assertEqual(launcher.download_failure(no_answer), "offline")
+        self.assertIn("No connection", launcher.download_error_text(no_answer))
+        self.assertEqual(launcher.download_failure(OSError(self.GONE[0])), "gone")   # a failed git clone
+
+    def test_update_says_the_source_is_gone_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = launcher.run_update(tmp, git=FakeGit({"fetch": (128, self.GONE[0])}), build=lambda *a: 0)
+        self.assertEqual(code, 1)
+        self.assertIn("update source is unavailable", out.getvalue())
+
+    def test_the_check_does_not_retry_a_gone_source_by_itself(self):
+        gone = {"kind": "gone", "behind": 0}
+        self.assertFalse(launcher.check_due(gone, manual=False))     # at start, after an update: skipped
+        self.assertTrue(launcher.check_due(gone, manual=True))       # Check now asks again
+        self.assertTrue(launcher.check_due({"kind": "offline"}, manual=False))
+        self.assertTrue(launcher.check_due(None, manual=False))
+        source = Path(launcher.__file__).read_text(encoding="utf-8")
+        self.assertIn("if not check_due(self.update_seen, manual):", source)
+        self.assertIn("self.check_updates(fetch=True, manual=True)", source)
+
+class NewDefaultSourceTests(unittest.TestCase):
+    """git.leonida.now is the default update source; clones still following the project's earlier GitHub homes move
+    there by themselves, a player's own address never does."""
+
+    def test_the_default_is_the_new_host(self):
+        self.assertEqual(launcher.DEFAULT_REPO, "https://git.leonida.now/leonida/mandy")
+        self.assertEqual(launcher.plain_repo(launcher.REPO_URL), launcher.DEFAULT_REPO)
+        self.assertEqual(launcher.source_url({}), launcher.REPO_URL)
+        self.assertEqual(launcher.source_branch({}), "main")
+        self.assertIn("git.leonida.now/leonida/mandy", launcher.about_source_line({}) if hasattr(
+            launcher, "about_source_line") else launcher.DEFAULT_REPO)
+
+    def test_old_defaults_count_as_not_set(self):
+        for old in ("https://github.com/ProjectLeonida/mandy", "https://github.com/ProjectLeonida/mandy.git",
+                    "https://github.com/OreoFR/leonida", "https://github.com/OreoFR/leonida.git/"):
+            self.assertTrue(launcher.is_old_default(old), old)
+            self.assertTrue(launcher.is_default_repo(old), old)
+            self.assertEqual(launcher.source_url({"repo_url": old}), launcher.REPO_URL)
+        self.assertFalse(launcher.is_old_default("https://codeberg.org/team/mandy"))
+
+    def _git(self, origin):
+        calls = []
+
+        def git(repo, *args, **kw):
+            calls.append(args)
+            if args[:2] == ("remote", "get-url"):
+                return subprocess.CompletedProcess(args, 0, origin + chr(10), "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return git, calls
+
+    def test_migration_from_each_old_github_home(self):
+        for old in ("https://github.com/ProjectLeonida/mandy.git", "https://github.com/OreoFR/leonida.git",
+                    "https://github.com/ProjectLeonida/mandy"):
+            with tempfile.TemporaryDirectory() as tmp:
+                os.mkdir(os.path.join(tmp, ".git"))
+                git, calls = self._git(old)
+                self.assertEqual(launcher.migrate_origin(tmp, "", git), launcher.MOVED_LINE, old)
+                self.assertIn(("remote", "set-url", "origin", launcher.REPO_URL), calls)
+                for call in calls:
+                    self.assertNotIn("push", call)
+                # A setting still holding the old default is not an address of the player's own.
+                git, calls = self._git(old)
+                self.assertEqual(launcher.migrate_origin(tmp, old, git), launcher.MOVED_LINE)
+
+    def test_a_custom_address_is_never_touched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            git, calls = self._git("https://github.com/ProjectLeonida/mandy.git")
+            self.assertEqual(launcher.migrate_origin(tmp, "https://codeberg.org/team/mandy", git), "")
+            self.assertEqual(calls, [])
+            git, calls = self._git("https://codeberg.org/team/mandy.git")   # origin already elsewhere
+            self.assertEqual(launcher.migrate_origin(tmp, "", git), "")
+            self.assertEqual(calls, [("remote", "get-url", "origin")])
+            git, calls = self._git("https://git.leonida.now/leonida/mandy.git")   # already moved
+            self.assertEqual(launcher.migrate_origin(tmp, "", git), "")
+        with tempfile.TemporaryDirectory() as tmp:   # a zip copy: nothing to move
+            git, calls = self._git("https://github.com/ProjectLeonida/mandy.git")
+            self.assertEqual(launcher.migrate_origin(tmp, "", git), "")
+            self.assertEqual(calls, [])
+
+    def test_the_update_moves_the_source_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            calls = []
+
+            def git(repo, *args, **kw):
+                calls.append(args)
+                if args[:2] == ("remote", "get-url"):
+                    return subprocess.CompletedProcess(args, 0, "https://github.com/ProjectLeonida/mandy.git" + chr(10), "")
+                if args[:1] == ("fetch",):   # the new host busy: the move is kept, the update says so
+                    return subprocess.CompletedProcess(args, 128, "", "fatal: expected flush after ref listing")
+                return subprocess.CompletedProcess(args, 0, "origin/main" + chr(10), "")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = launcher.run_update(tmp, git, build=lambda *a: 0, url=None)
+            self.assertNotEqual(code, 0)
+            self.assertIn(("remote", "set-url", "origin", launcher.REPO_URL), calls)
+            self.assertIn(launcher.MOVED_LINE, out.getvalue())
+            self.assertIn("busy", out.getvalue())
+            self.assertNotIn("unavailable", out.getvalue())
+
+    def test_reset_to_default_gives_the_new_host_and_main(self):
+        self.assertFalse(launcher.origin_change_due("", launcher.DEFAULT_REPO))
+        self.assertTrue(launcher.origin_change_due("https://codeberg.org/team/mandy", launcher.DEFAULT_REPO))
+        self.assertEqual(launcher.stored_branch("", "main"), "")
+
+
+class AutoPresetTests(unittest.TestCase):
+    """The Auto preset (LAUNCHER-AUTO-DETECT): the tier of the card's memory and the PC's RAM, and the first start."""
+
+    G = 1 << 30
+
+    def pick(self, vram_gb, ram_gb=32, name="NVIDIA GeForce RTX 4070"):
+        return launcher.auto_pick(int(vram_gb * self.G), int(ram_gb * self.G) if ram_gb else None, name)
+
+    def test_tier_edges(self):
+        for vram, tier in ((4, 0), (5.49, 0), (5.5, 1), (8, 1), (8.99, 1), (9, 2), (12, 2), (13.99, 2), (14, 3),
+                           (16, 3), (19.99, 3), (20, 4), (24, 4), (32, 4)):
+            self.assertEqual(self.pick(vram, ram_gb=64)["tier"], tier, vram)
+        self.assertEqual(launcher.auto_tier(0), 1)   # memory unknown: the tier measured on the most PCs
+
+    def test_picks_by_tier_on_an_rtx_40(self):
+        p = self.pick(4, name="NVIDIA GeForce RTX 4050 Laptop GPU")
+        self.assertEqual((p["series_s"], p["dlss"], p["dlss_mode"], p["no_frame_gen"]), (True, True, "ultra", True))
+        for vram, mode in ((5.5, "performance"), (8, "performance"), (9, "quality"), (12, "quality")):
+            p = self.pick(vram)
+            self.assertEqual((p["series_s"], p["dlss"], p["dlss_mode"], p["resolution"], p["no_frame_gen"]),
+                             (True, True, mode, "", False), vram)
+        # Series S 960x540 DLSS Performance and 1280x720 DLSS Quality are -SeriesS -Dlss <mode>, nothing new.
+        self.assertEqual(launcher.switch_args(launcher.apply_auto(settings(), self.pick(8), windows=True))[:3],
+                         ["-SeriesS", "-Dlss", "performance"])
+        self.assertEqual(launcher.switch_args(launcher.apply_auto(settings(), self.pick(12), windows=True))[:3],
+                         ["-SeriesS", "-Dlss", "quality"])
+        p = self.pick(16, name="NVIDIA GeForce RTX 4060 Ti")
+        self.assertEqual((p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (False, "", False))
+        p = self.pick(24, name="NVIDIA GeForce RTX 4090")
+        self.assertEqual((p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (False, "quality", False))
+        self.assertEqual(p["frame_gen"], 0)   # Auto: the script's own 2x rule decides
+
+    def test_16_gb_of_ram_caps_at_series_s(self):
+        for ram in (8, 15.8, 16, 16.4):
+            p = self.pick(24, ram_gb=ram, name="NVIDIA GeForce RTX 4090")
+            self.assertEqual((p["tier"], p["memory_tier"], p["cap"], p["series_s"], p["dlss_mode"]),
+                             (1, 4, "ram", True, "performance"), ram)
+        p = self.pick(24, ram_gb=31.8, name="NVIDIA GeForce RTX 4090")
+        self.assertEqual((p["tier"], p["cap"], p["series_s"]), (4, "", False))
+        # RAM unknown: no cap; the cap never raises a tier.
+        self.assertEqual(self.pick(16, ram_gb=None)["tier"], 3)
+        self.assertEqual(self.pick(4, ram_gb=8)["tier"], 0)
+
+    def test_laptop_cards_stay_on_series_s(self):
+        p = self.pick(16, ram_gb=64, name="NVIDIA GeForce RTX 4090 Laptop GPU")
+        self.assertEqual((p["tier"], p["cap"], p["series_s"], p["dlss_mode"]), (2, "laptop", True, "quality"))
+        p = self.pick(8, ram_gb=64, name="NVIDIA GeForce RTX 4070 Laptop GPU")   # under the cap: its own tier
+        self.assertEqual((p["tier"], p["cap"], p["dlss_mode"]), (1, "", "performance"))
+        p = self.pick(16, ram_gb=16, name="NVIDIA GeForce RTX 4090 Laptop GPU")   # the RAM cap goes lower
+        self.assertEqual((p["tier"], p["cap"]), (1, "ram"))
+
+    def test_amd_and_intel_get_no_dlss_and_no_frame_generation(self):
+        for name in ("AMD Radeon RX 6800", "Intel(R) Arc(TM) A770 Graphics", "NVIDIA GeForce GTX 1660 SUPER"):
+            for vram in (4, 8, 16, 24):
+                p = self.pick(vram, name=name)
+                self.assertFalse(p["dlss"], name)
+                self.assertEqual(p["dlss_mode"], "", name)
+                self.assertTrue(p["no_frame_gen"], name)
+                self.assertFalse(p["fsr_frame_gen"], name)
+            self.assertEqual(self.pick(4, name=name)["resolution"], "540")   # tier 0 without DLSS
+            self.assertEqual(self.pick(16, name=name)["series_s"], False)    # RX 6800 16 GB: Series X, measured
+
+    def test_rtx_20_30_keep_their_tier_without_dlss_frame_generation(self):
+        p = self.pick(24, ram_gb=64, name="NVIDIA GeForce RTX 3090")
+        self.assertEqual((p["tier"], p["series_s"], p["dlss_mode"], p["no_frame_gen"]), (4, False, "quality", True))
+        p = self.pick(8, name="NVIDIA GeForce RTX 2070 SUPER")
+        self.assertEqual((p["tier"], p["dlss"], p["dlss_mode"], p["no_frame_gen"]), (1, True, "performance", True))
+        p = self.pick(16, name="NVIDIA GeForce RTX 3080 Ti")
+        self.assertEqual((p["tier"], p["series_s"], p["no_frame_gen"]), (3, False, True))
+        # An RTX the name does not date: frame generation left to the script.
+        self.assertFalse(self.pick(16, name="NVIDIA RTX A4000")["no_frame_gen"])
+        self.assertFalse(self.pick(8, name="NVIDIA GeForce RTX 5070")["no_frame_gen"])
+
+    def test_unknown_card(self):
+        p = launcher.auto_pick(0, None, "")
+        self.assertEqual((p["tier"], p["series_s"], p["dlss"], p["no_frame_gen"]), (1, True, True, False))
+        self.assertIn("card memory not read", launcher.auto_summary(p))
+        # A card read without its memory: tier 1, judged by its name.
+        p = launcher.auto_pick(0, 32 * self.G, "AMD Radeon RX 7900 XTX")
+        self.assertEqual((p["tier"], p["dlss"]), (1, False))
+
+    def test_auto_card_takes_the_largest_of_the_chosen(self):
+        entries = card_class(("Intel(R) UHD Graphics", 1), ("NVIDIA GeForce RTX 4070 Laptop GPU", 8))
+        self.assertEqual(launcher.auto_card(entries), ("NVIDIA GeForce RTX 4070 Laptop GPU", 8 * self.G))
+        self.assertEqual(launcher.auto_card(entries, "UHD"), ("Intel(R) UHD Graphics", 1 * self.G))
+        self.assertEqual(launcher.auto_card(entries, "#1")[0], "NVIDIA GeForce RTX 4070 Laptop GPU")
+        self.assertEqual(launcher.auto_card([]), ("", 0))
+
+    def test_summary_and_apply(self):
+        p = self.pick(8, ram_gb=32)
+        self.assertEqual(launcher.auto_summary(p),
+                         "Series S 960x540, DLSS Performance, frame generation Auto (8 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(12, ram_gb=32)),
+                         "Series S 1280x720, DLSS Quality, frame generation Auto (12 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(16, ram_gb=32)),
+                         "Series X 1440p, frame generation Auto (16 GB card, 32 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(24, ram_gb=64, name="NVIDIA GeForce RTX 3090")),
+                         "Series X, DLSS Quality, no frame generation (24 GB card, 64 GB of RAM)")
+        self.assertEqual(launcher.auto_summary(self.pick(4, ram_gb=16, name="AMD Radeon RX 6500 XT")),
+                         "Series S, no DLSS, 540 lines, no frame generation (4 GB card, 16 GB of RAM)")
+        old = settings(series_s=False, dlss_mode="balanced", hardware_rt=True, log=True)
+        got = launcher.apply_auto(old, self.pick(4, name="AMD Radeon RX 6500 XT"), windows=True)
+        self.assertEqual(launcher.switch_args(got)[:3], ["-SeriesS", "-NoDlss", "-NoFrameGen"])
+        self.assertIn("-Resolution", launcher.switch_args(got))
+        self.assertTrue(got["hardware_rt"] and got["log"])            # what Auto does not pick stays
+        self.assertEqual(got["game_dir"], "D:/Games/TheGame")
+        x = launcher.apply_auto(settings(series_s=True), self.pick(16), windows=True)
+        self.assertNotIn("-SeriesX", launcher.switch_args(x))          # Windows: Series X is the script's default
+        self.assertNotIn("-SeriesS", launcher.switch_args(x))
+        self.assertTrue(launcher.apply_auto(settings(), self.pick(16), windows=False)["series_x"])   # Linux
+
+    def test_first_start_applies_once(self):
+        entries = card_class(("NVIDIA GeForce RTX 4070 Laptop GPU", 8))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            first = launcher.load_settings(path)                        # no file yet
+            self.assertFalse(first["auto_offered"])
+            got, pick = launcher.auto_first_start(first, entries, 32 * self.G, path, windows=True)
+            self.assertEqual(pick["tier"], 1)
+            self.assertTrue(got["series_s"] and got["auto_offered"])
+            saved = launcher.load_settings(path)
+            self.assertTrue(saved["series_s"] and saved["auto_offered"])
+            # The player picks Series X and saves: the next starts leave it.
+            saved["series_s"] = False
+            launcher.save_settings(saved, path)
+            again = launcher.load_settings(path)
+            got, pick = launcher.auto_first_start(again, entries, 32 * self.G, path, windows=True)
+            self.assertIsNone(pick)
+            self.assertFalse(got["series_s"])
+            self.assertFalse(launcher.load_settings(path)["series_s"])
+
+    def test_never_over_saved_settings(self):
+        entries = card_class(("NVIDIA GeForce RTX 4090", 24))
+        with tempfile.TemporaryDirectory() as tmp:
+            # A file from before the Auto preset (no auto_offered): the player's own, never replaced.
+            path = os.path.join(tmp, "launcher.json")
+            Path(path).write_text(json.dumps({"series_s": True, "dlss_mode": "performance"}), encoding="utf-8")
+            loaded = launcher.load_settings(path)
+            self.assertTrue(loaded["auto_offered"])
+            got, pick = launcher.auto_first_start(loaded, entries, 64 * self.G, path, windows=True)
+            self.assertIsNone(pick)
+            self.assertEqual((got["series_s"], got["dlss_mode"]), (True, "performance"))
+            # Saved again by this launcher, it stays the player's.
+            launcher.save_settings(got, path)
+            self.assertTrue(launcher.load_settings(path)["auto_offered"])
+            # The installed app's first start wrote only its repository: Auto still runs, the repository stays.
+            fresh = os.path.join(tmp, "fresh.json")
+            launcher.remember_repo(tmp, fresh)
+            loaded = launcher.load_settings(fresh)
+            got, pick = launcher.auto_first_start(loaded, entries, 64 * self.G, fresh, windows=True)
+            self.assertEqual(pick["tier"], 4)
+            self.assertEqual(launcher.load_settings(fresh)["repo_dir"], os.path.abspath(tmp))
+            # Off Windows nothing is applied.
+            none = os.path.join(tmp, "linux.json")
+            got, pick = launcher.auto_first_start(launcher.load_settings(none), entries, None, none, windows=False)
+            self.assertIsNone(pick)
+            self.assertFalse(os.path.exists(none))
+
+
+class BranchMenuTests(unittest.TestCase):
+    """The status corner's main/beta menu: two copies side by side, main's never touched by beta."""
+
+    HOME = os.path.abspath(os.path.join("C:\\", "Mandy", "repo"))
+
+    def test_menu_shows_main_beta_and_a_custom_branch(self):
+        self.assertEqual(launcher.branch_menu(settings(), "main"), ("main", ["main", "beta"]))
+        self.assertEqual(launcher.branch_menu(settings(), "beta"), ("beta", ["main", "beta"]))
+        custom = settings(repo_url="https://example.org/me/mandy", repo_branch="feature/x")
+        self.assertEqual(launcher.branch_menu(custom, "main"), ("feature/x", ["main", "beta", "feature/x"]))
+        self.assertEqual(launcher.branch_menu(custom, "beta"), ("beta", ["main", "beta", "feature/x"]))
+        self.assertEqual(launcher.branch_menu(settings(repo_branch="main"), "main"), ("main", ["main", "beta"]))
+
+    def test_popup_rows_mark_the_one_in_use_and_explain_beta(self):
+        rows = launcher.branch_menu_rows(settings(), "main")
+        self.assertEqual([(r["value"], r["active"], r["beta"]) for r in rows],
+                         [("main", True, False), ("beta", False, True)])
+        self.assertEqual([r["help"] for r in rows], ["", "changes under test"])
+        on_beta = launcher.branch_menu_rows(settings(repo_branch="feature/x"), "beta")
+        self.assertEqual([(r["value"], r["active"]) for r in on_beta],
+                         [("main", False), ("beta", True), ("feature/x", False)])
+
+    def test_popup_keyboard_wraps(self):
+        self.assertEqual(launcher.menu_step(-1, 1, 2), 0)
+        self.assertEqual(launcher.menu_step(-1, -1, 2), 1)
+        self.assertEqual(launcher.menu_step(1, 1, 2), 0)
+        self.assertEqual(launcher.menu_step(0, -1, 3), 2)
+        self.assertEqual(launcher.menu_step(0, 1, 0), -1)
+
+    def test_plan_asks_only_for_beta(self):
+        first = launcher.branch_menu_plan(settings(), "main", "beta", beta_present=False)
+        self.assertEqual((first["action"], first["confirm"], first["changes"], first["then"]),
+                         ("clone", True, {}, "clone"))
+        again = launcher.branch_menu_plan(settings(), "main", "beta", beta_present=True)
+        self.assertEqual((again["action"], again["confirm"], again["changes"], again["then"]),
+                         ("beta", True, {"channel": "beta"}, "restart"))
+        back = launcher.branch_menu_plan(settings(), "beta", "main", beta_present=True)
+        self.assertEqual((back["action"], back["confirm"], back["changes"], back["then"]),
+                         ("main", False, {"channel": "main"}, "restart"))
+        for same in (("main", "main"), ("beta", "beta")):
+            self.assertEqual(launcher.branch_menu_plan(settings(), *same, beta_present=True)["action"], "none")
+        self.assertEqual(launcher.branch_menu_plan(settings(), "main", "nope", True)["action"], "none")
+
+    def test_plan_with_a_custom_branch(self):
+        custom = settings(repo_branch="feature/x")
+        to_main = launcher.branch_menu_plan(custom, "main", "main", beta_present=True)
+        self.assertEqual((to_main["action"], to_main["then"], to_main["confirm"]), ("main_update", "update", False))
+        self.assertEqual(to_main["changes"], {"channel": "main", "repo_branch": "main"})
+        from_beta = launcher.branch_menu_plan(custom, "beta", "main", beta_present=True)
+        self.assertEqual(from_beta["then"], "restart")
+        own = launcher.branch_menu_plan(custom, "beta", "feature/x", beta_present=True)
+        self.assertEqual((own["action"], own["changes"]), ("main", {"channel": "main"}))
+
+    def test_choosing_runs_the_existing_update_path(self):
+        calls = []
+        write = lambda changes: calls.append(("write", changes))   # noqa: E731
+        update, restart, clone = (lambda n=n: calls.append(n) for n in ("update", "restart", "clone"))
+        plan = launcher.branch_menu_plan(settings(repo_branch="feature/x"), "main", "main", True)
+        self.assertEqual(launcher.apply_branch_plan(plan, write, update, restart, clone), "update")
+        self.assertEqual(calls, [("write", {"channel": "main", "repo_branch": "main"}), "update"])
+        calls.clear()
+        launcher.apply_branch_plan(launcher.branch_menu_plan(settings(), "main", "beta", False), write, update,
+                                   restart, clone)
+        self.assertEqual(calls, ["clone"])   # the channel is written only once the download succeeded
+        calls.clear()
+        launcher.apply_branch_plan(launcher.branch_menu_plan(settings(), "main", "beta", True), write, update,
+                                   restart, clone)
+        self.assertEqual(calls, [("write", {"channel": "beta"}), "restart"])
+
+    def test_settings_written_are_the_ones_settings_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            saved = launcher.load_settings(path)
+            saved.update(launcher.branch_menu_plan(settings(repo_branch="feature/x"), "main", "main", True)["changes"])
+            launcher.save_settings(saved, path)
+            loaded = launcher.load_settings(path)
+            self.assertEqual((loaded["channel"], loaded["repo_branch"]), ("main", "main"))
+            self.assertEqual(launcher.chosen_branch(loaded), "main")
+        self.assertEqual(launcher.normalise({"channel": "nightly"})["channel"], "")
+
+    def test_beta_has_its_own_folder_and_main_is_untouched(self):
+        home = self.HOME
+        beta = home + "-beta"
+        self.assertEqual(launcher.beta_folder(settings(), home), beta)
+        self.assertEqual(launcher.beta_folder(settings(beta_dir="D:\\Beta"), home), os.path.abspath("D:\\Beta"))
+        there = lambda folder: launcher.same_folder(folder, beta)   # noqa: E731
+        on_beta = settings(channel="beta")
+        self.assertEqual(launcher.channel_repo(on_beta, home, there), beta)
+        self.assertEqual(launcher.active_channel(on_beta, home, there), "beta")
+        # Not downloaded (yet): the main copy stays in use.
+        self.assertEqual(launcher.channel_repo(on_beta, home, lambda _f: False), home)
+        # Back to main: the main copy again, and nothing names the beta folder to change.
+        back = dict(on_beta, **launcher.branch_menu_plan(on_beta, "beta", "main", True)["changes"])
+        self.assertEqual(launcher.channel_repo(back, home, there), home)
+        self.assertEqual(launcher.followed_branch(back, "main"), None)
+        self.assertEqual(launcher.followed_branch(on_beta, "beta"), "beta")
+        # The launcher started from the beta folder itself (recorded as beta_dir by the download) is on beta.
+        self.assertEqual(launcher.active_channel(settings(beta_dir=beta), beta, there), "beta")
+        self.assertEqual(launcher.channel_repo(settings(beta_dir=beta), beta, there), beta)
+
+    def test_first_beta_download_is_a_clone_of_beta(self):
+        command = launcher.clone_command("git", "C:\\Mandy\\repo-beta", launcher.REPO_URL, launcher.BETA_BRANCH)
+        self.assertEqual(command, ["git", "clone", "--branch", "beta", launcher.REPO_URL, "C:\\Mandy\\repo-beta"])
+        with tempfile.TemporaryDirectory() as tmp:
+            main, beta = os.path.join(tmp, "repo"), os.path.join(tmp, "repo-beta")
+            os.makedirs(os.path.join(main, "d3d12"))
+            os.makedirs(os.path.join(beta, "d3d12"))
+            Path(main, "d3d12", "leonida-settings.txt").write_text("LEONIDA_X=1\n", encoding="utf-8")
+            Path(main, "game_path.txt").write_text("D:\\Games\\GameFolder\n", encoding="utf-8")
+            Path(beta, "game_path.txt").write_text("E:\\Other\n", encoding="utf-8")
+            self.assertEqual(launcher.seed_beta_copy(main, beta), ["d3d12/leonida-settings.txt"])
+            self.assertEqual(Path(beta, "game_path.txt").read_text(encoding="utf-8"), "E:\\Other\n")
+            self.assertEqual(Path(beta, "d3d12", "leonida-settings.txt").read_text(encoding="utf-8"), "LEONIDA_X=1\n")
+            self.assertEqual(Path(main, "game_path.txt").read_text(encoding="utf-8"), "D:\\Games\\GameFolder\n")
+
+    def test_each_channel_has_its_cache_and_shares_the_saves(self):
+        s = settings(data_dir="E:\\Leonida\\d3d12")
+        self.assertEqual(launcher.channel_data_root(s, "main"), "E:\\Leonida\\d3d12")
+        self.assertEqual(launcher.channel_data_root(s, "beta"), "E:\\Leonida\\d3d12-beta")
+        self.assertEqual(launcher.beta_saves_variable(s, "main"), {})
+        self.assertEqual(launcher.beta_saves_variable(s, "beta"),
+                         {"LEONIDA_DATA_DIR": os.path.join("E:\\Leonida\\d3d12", "data")})
+        self.assertEqual(launcher.beta_saves_variable(settings(advanced="LEONIDA_DATA_DIR=D:\\S"), "beta"), {})
+        main = launcher.play_command(s, repo="R", windows=True, channel="main")
+        self.assertEqual(main[6:], ["-Game", "D:/Games/TheGame", "-Data", "E:\\Leonida\\d3d12"])
+        beta = launcher.play_command(s, repo="R-beta", windows=True, channel="beta")
+        self.assertEqual(beta[4], "-Command")
+        self.assertIn("-Data 'E:\\Leonida\\d3d12-beta'", beta[5])
+        self.assertIn("LEONIDA_DATA_DIR='" + os.path.join("E:\\Leonida\\d3d12", "data") + "'", beta[5])
+        with patch.object(launcher, "CHANNEL", "beta"):
+            self.assertEqual(launcher.runtime_dir(s, "LEONIDA_CACHE_DIR", windows=True),
+                             os.path.join("E:\\Leonida\\d3d12-beta", "cache-2"))
+            self.assertEqual(launcher.runtime_dir(s, "LEONIDA_DATA_DIR", windows=True),
+                             os.path.join("E:\\Leonida\\d3d12", "data"))
+
+    def test_copy_info_names_branch_commit_and_beta_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.beta_built_line(tmp), "")
+            Path(tmp, "BETA.md").write_text("# Beta\n\n**Built on 2026-12-04 03:00 UTC from main at 528614662.**\n",
+                                            encoding="utf-8")
+            built = launcher.beta_built_line(tmp)
+        self.assertEqual(built, "Built on 2026-12-04 03:00 UTC from main at 528614662.")
+        lines = launcher.channel_lines("beta", "beta", built)
+        self.assertEqual(lines, ["Branch: beta", "Channel: beta", "Beta: " + built])
+        self.assertEqual(launcher.channel_lines("main", "main"), ["Branch: main"])
+        text = launcher.info_text(settings(), "abc1234 2026-12-04", [], "3.12", "8.6", "Windows 11",
+                                  channel=lines)
+        self.assertIn("Mandy: abc1234 2026-12-04\nBranch: beta\nChannel: beta\nBeta: Built on", text)
+        report = launcher._bug_report_module().build_report("abc1234 2026-12-04", "Windows 11", "Series X", [], {},
+                                                            None, None, branch="beta", beta=built)
+        self.assertIn("Version: abc1234 2026-12-04\nBranch: beta\nChannel: beta\nBeta: Built on 2026-12-04", report)
+        plain = launcher._bug_report_module().build_report("abc1234", "Windows 11", "Series X", [], {}, None, None,
+                                                           branch="main")
+        self.assertIn("Branch: main\n", plain)
+        self.assertNotIn("Channel:", plain)
+
+    def test_head_branch(self):
+        class Git:
+            def __init__(self, out):
+                self.out = out
+
+            def __call__(self, repo, *args, **kw):
+                return subprocess.CompletedProcess(args, 0, self.out + "\n", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.head_branch(tmp, Git("main")), "")   # not a clone
+            os.makedirs(os.path.join(tmp, ".git"))
+            self.assertEqual(launcher.head_branch(tmp, Git("beta")), "beta")
+            self.assertEqual(launcher.head_branch(tmp, Git("HEAD")), "")
 
 
 if __name__ == "__main__":
