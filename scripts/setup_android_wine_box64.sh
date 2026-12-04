@@ -41,15 +41,16 @@ pkg install -y \
 # Install Box64 (for x86_64 emulation)
 echo "=== Installing Box64 ==="
 if ! command -v box64 &>/dev/null; then
-    # Box64 for ARM64
-    cd /tmp
-    git clone --depth 1 https://github.com/ptitSeb/box64.git
-    cd box64
+    # Box64 for ARM64 - use home directory since /tmp may have permission issues
+    BOX64_DIR="$HOME/box64-build"
+    rm -rf "$BOX64_DIR"
+    git clone --depth 1 https://github.com/ptitSeb/box64.git "$BOX64_DIR"
+    cd "$BOX64_DIR"
     mkdir -p build && cd build
     cmake .. -DARM_DYNAREC=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
     make -j$(nproc)
     make install
-    cd /tmp && rm -rf box64
+    cd "$HOME" && rm -rf "$BOX64_DIR"
 fi
 
 # Install Wine (ARM64)
