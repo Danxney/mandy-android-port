@@ -1841,3 +1841,33 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   32 largest allocations (committed bytes, type, and the owning module's file name or the title's own 32-bit
   reservation); only for a reservation refused without commit. Which
   library takes the room is not measured yet: it needs a log of an affected run.
+
+## Memory-value waits: the writers the list model left out (2026-12-04)
+
+- **Only ranks 71 and 72 (bottom-of-pipe writes) put a value in memory; the title's lists have five more methods that do**
+  (newer table: top of pipe 32/64 bits at 90 and 91, bottom of shader at 92, bottom of pipe "2X" at 137 and 138; per
+  console behaviour, not measured here). A wait whose value one of them writes was never met, and stood until a present
+  went ahead of it (`queue::forces`, `LEONIDA_WAIT_FORCE`), so the lists behind it ran early. Hypothesis, not measured:
+  those passed waits are part of the `0x887A0005` device losses (a consumer that reads indirect arguments or data not
+  written yet).
+- **The wait calls carry two more arguments than were read**, per console behaviour: the 32-bit wait is
+  `(address, comparison, reference, mask, engine)`, the 64-bit one `(address, comparison, reference, engine)` with no mask.
+  The "fourth word" every measured 64-bit wait had (value 1) is the engine (0 ME, 1 PFP, 2 CE). The mask is applied to the
+  value read, not to the reference; the compare is unsigned (already so).
+- **What changes** (`LEONIDA_LIST_VALUE_PRODUCERS`, on by default; `=0` is as before): ranks 90, 91, 92, 137 and 138 store
+  their value when the list has run, as 71 and 72 do (clock flags: 64-bit bottom of pipe 1 GPU / 2 system, top of pipe
+  bit 4 / 8); the 32-bit wait takes its mask; the engine is kept in the wait and counted; a wait at a fence's GPU address
+  is met by a signal of that fence behind the flights in the air (`host::late_met_known`), as it is by a write there. Not
+  changed: the passing of a wait at a present, the cuts, the "a wait holds back its whole list" shortcut when waits are
+  not cut, and the comparison "never" (1), which still never meets (logged once now).
+- **Diagnostic, always on** (`list/values.rs`): every wait passed unmet at a present is counted by address and by cause
+  (no write seen at the address; a write seen that does not meet it; a write by a method not modelled whose value would
+  have met it; one whose value would not), one cumulative line at most every 10 s and 30 a run ("memory-value waits
+  passed without being met ...", with the waits recorded by engine). Addresses and counters only.
+- **Prediction:** with the switch on, fewer waits are passed unmet (with it off, the "unmodelled writer's value would
+  meet" count says how many were these writers; on, that count is 0 by construction and the total should fall by about
+  that much), and fewer `0x887A0005` losses in runs that had them. If the total does not fall, "no write seen" waits
+  have a writer still not modelled (the CPU, or a method not listed).
+- **In-game test to do** (not run here): two runs, `LEONIDA_LIST_VALUE_PRODUCERS=0` against the default, each 300 s in the
+  world and in a cutscene, comparing the last "memory-value waits passed ..." line, the "a queue still stood at a wait at
+  a present" warning and the device losses. A rendering change: no merge before a run without device loss.

@@ -5140,6 +5140,17 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
         }
         let mut unsure = touches(&line.written, address, address + bytes);
         // (With the relay: first the writes of flights being landed.)
+        // A fence's value lives at its GPU address: a signal of it behind the flights meets a wait there as a
+        // write of the value would (`LEONIDA_LIST_VALUE_PRODUCERS`).
+        if crate::list::values::extended()
+            && line.line.iter().any(|item| {
+                matches!(item, Late::Signal(fence, value)
+                    if crate::list::values::signal_meets(wait, crate::fence::address(*fence as crate::object::This), *value))
+            })
+        {
+            LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+            return Some(true);
+        }
         let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
             Late::Write(at, what, n) => Some((at, what, n)),
             _ => None,

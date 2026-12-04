@@ -10,10 +10,12 @@
 //! The line it logs is cumulative, at most one in 10 s and 30 in a run; the last one of a run is its summary.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::ValueWait;
+use crate::queue::Written;
 
 /// The list methods that write a value to memory, by their rank in a newer list's table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +55,63 @@ impl Producer {
     const fn modelled(self, extended: bool) -> bool {
         matches!(self, Producer::BottomOfPipe32 | Producer::BottomOfPipe64) || extended
     }
+
+    /// [`Producer::modelled`] with the switch as it is now.
+    pub(crate) fn modelled_now(self) -> bool {
+        self.modelled(extended())
+    }
+}
+
+/// What a producer writes, and how many bytes of it, for the `value` and `flags` the title passed. The
+/// timestamp clocks are told by the flags: bottom of pipe (ranks 72, 138) 1 is the GPU's, 2 the system's;
+/// top of pipe (rank 91) bit 4 the GPU's, bit 8 the system's. The 32-bit writes have no clocks.
+pub(crate) fn decode(who: Producer, value: u64, flags: u32) -> (Written, usize) {
+    match who {
+        Producer::BottomOfPipe32 | Producer::TopOfPipe32 | Producer::BottomOfShader32 | Producer::BottomOfPipe2X32 => {
+            (Written::Value(value & 0xFFFF_FFFF), 4)
+        }
+        Producer::BottomOfPipe64 | Producer::BottomOfPipe2X64 => match flags {
+            1 => (Written::GpuTimestamp, 8),
+            2 => (Written::SystemTimestamp, 8),
+            _ => (Written::Value(value), 8),
+        },
+        Producer::TopOfPipe64 => match flags {
+            f if f & 4 != 0 => (Written::GpuTimestamp, 8),
+            f if f & 8 != 0 => (Written::SystemTimestamp, 8),
+            _ => (Written::Value(value), 8),
+        },
+    }
+}
+
+/// Which command-processor engine a wait stands in: the 32-bit wait's fifth argument, the 64-bit wait's
+/// fourth (0 the micro-engine, 1 the pre-fetch parser, 2 the constant engine, anything else counted apart).
+pub(crate) const ENGINES: [&str; 4] = ["ME", "PFP", "CE", "other"];
+static WAITS_BY_ENGINE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A wait of engine `engine` was recorded; the number of those before it.
+pub(crate) fn engine_seen(engine: u32) -> u64 {
+    WAITS_BY_ENGINE[(engine as usize).min(3)].fetch_add(1, Ordering::Relaxed)
+}
+
+/// Waits recorded by engine, as `ME 0, PFP 12, ...`.
+fn engines_line() -> String {
+    let counts: Vec<String> =
+        ENGINES.iter().zip(&WAITS_BY_ENGINE).map(|(name, n)| format!("{name} {}", n.load(Ordering::Relaxed))).collect();
+    counts.join(", ")
+}
+
+/// Whether the list methods of ranks 90 to 92, 137 and 138 write their values, the waits read their mask and
+/// engine, and a wait on a fence's address is met by the signal behind the flights in the air.
+/// `LEONIDA_LIST_VALUE_PRODUCERS=0` is as before: those methods are only seen, a wait takes no mask.
+pub(crate) fn extended() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LEONIDA_LIST_VALUE_PRODUCERS").is_none_or(|v| v != "0"))
+}
+
+/// Whether a signal of the fence at `fence_address` to `signalled` meets `wait`: the fence's value lives at
+/// its GPU address, and a wait there (32 or 64 bits) reads it.
+pub(crate) fn signal_meets(wait: &ValueWait, fence_address: u64, signalled: u64) -> bool {
+    wait.address == fence_address && wait.holds_for(signalled)
 }
 
 /// What is known of a wait that was passed unmet.
@@ -159,10 +218,11 @@ impl Book {
         format!(
             "memory-value waits passed without being met, since the start: {} (no write seen {none}, write seen \
              that does not meet {differs}, unmodelled writer's value would meet {would}, unmodelled writer's value \
-             does not {other}; addresses past the {ADDRESSES} kept {}); most passed: {}",
+             does not {other}; addresses past the {ADDRESSES} kept {}); most passed: {}; waits recorded by engine: {}",
             none + differs + would + other,
             self.spilled,
-            top.join(", ")
+            top.join(", "),
+            engines_line()
         )
     }
 }
@@ -170,11 +230,6 @@ impl Book {
 fn book() -> &'static Mutex<Book> {
     static BOOK: OnceLock<Mutex<Book>> = OnceLock::new();
     BOOK.get_or_init(|| Mutex::new(Book::default()))
-}
-
-/// Whether the methods of ranks 90 to 92, 137 and 138 write their values.
-pub(crate) fn extended() -> bool {
-    false
 }
 
 /// A list method wrote `value` at `address`.
@@ -202,7 +257,7 @@ mod tests {
     use super::*;
 
     fn wait(address: u64, comparison: u32, reference: u64) -> ValueWait {
-        ValueWait { address, comparison, reference, wide: true }
+        ValueWait::new(address, comparison, reference, true, u32::MAX, 1)
     }
 
     /// A wait with no write seen at its address is `NoWrite`; one whose last write is by a method that does
@@ -248,6 +303,70 @@ mod tests {
             lines += u32::from(book.line(at).is_some());
         }
         assert_eq!(lines, LINES);
+    }
+
+    fn value(what: Written) -> Option<u64> {
+        match what {
+            Written::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Each producer added writes what it was given, in its width, and the 64-bit ones tell their clocks
+    /// by their flags.
+    #[test]
+    fn every_producer_writes_its_value_and_clocks() {
+        let wide = 0x1_2345_6789_abcd_u64;
+        for who in [Producer::TopOfPipe32, Producer::BottomOfShader32, Producer::BottomOfPipe2X32] {
+            let (what, bytes) = decode(who, wide, 0xf);
+            assert_eq!((value(what), bytes), (Some(wide & 0xFFFF_FFFF), 4), "{who:?}");
+        }
+        // Top of pipe 64: bit 4 the GPU clock, bit 8 the system clock; the others write the value.
+        assert_eq!(value(decode(Producer::TopOfPipe64, wide, 1).0), Some(wide));
+        assert_eq!(value(decode(Producer::TopOfPipe64, wide, 2).0), Some(wide));
+        assert!(matches!(decode(Producer::TopOfPipe64, 0, 4).0, Written::GpuTimestamp));
+        assert!(matches!(decode(Producer::TopOfPipe64, 0, 8 | 1).0, Written::SystemTimestamp));
+        // Bottom of pipe 2X, 64 bits: write flag 1 the GPU clock, 2 the system clock.
+        assert_eq!(value(decode(Producer::BottomOfPipe2X64, wide, 0).0), Some(wide));
+        assert!(matches!(decode(Producer::BottomOfPipe2X64, 0, 1).0, Written::GpuTimestamp));
+        assert!(matches!(decode(Producer::BottomOfPipe2X64, 0, 2).0, Written::SystemTimestamp));
+        assert_eq!(decode(Producer::BottomOfPipe2X64, wide, 0).1, 8);
+    }
+
+    /// A 32-bit wait compares the value read through its mask against the reference as it is, unsigned; a
+    /// 64-bit wait has no mask.
+    #[test]
+    fn a_wait_applies_its_mask_to_the_value_only() {
+        let narrow = |comparison, reference, mask| ValueWait::new(0x10, comparison, reference, false, mask, 0);
+        // 0x1_0000_0003 & 0xff = 3: equal to 3 under the mask, not without.
+        assert!(narrow(3, 3, 0xff).holds_for(0x1_0000_0103));
+        assert!(!narrow(3, 3, u32::MAX).holds_for(0x1_0000_0103));
+        // The reference is not masked: 0x103 against 0x103 under a mask of 0xff is 3 against 0x103.
+        assert!(!narrow(3, 0x103, 0xff).holds_for(0x103));
+        // Unsigned: 0xffff_fffe is above 5.
+        assert!(narrow(7, 5, u32::MAX).holds_for(0xffff_fffe));
+        let wide = ValueWait::new(0x10, 7, 0xffff_ffff_ffff_fffe, true, 0x1, 1);
+        // The mask is not read; and 0x386 is below the reference, unsigned.
+        assert!(!wide.holds_for(0x386));
+        assert!(wide.holds_for(u64::MAX));
+    }
+
+    #[test]
+    fn the_engine_is_kept_and_counted() {
+        assert_eq!(ValueWait::new(0x10, 7, 1, true, u32::MAX, 1).engine(), 1);
+        assert_eq!(ValueWait::new(0x10, 7, 1, false, u32::MAX, 2).engine(), 2);
+        assert_eq!(ValueWait::new(0x10, 7, 1, false, u32::MAX, 9).engine(), 3);
+        let before = engine_seen(2);
+        assert!(engine_seen(2) > before);
+    }
+
+    /// A wait at a fence's address is met by a signal there that reaches its reference, and by no other.
+    #[test]
+    fn a_signal_meets_a_wait_at_the_fence_address() {
+        let wait = wait(0x5000, 7, 8);
+        assert!(signal_meets(&wait, 0x5000, 8));
+        assert!(!signal_meets(&wait, 0x5000, 7));
+        assert!(!signal_meets(&wait, 0x5008, 9));
     }
 
     #[test]

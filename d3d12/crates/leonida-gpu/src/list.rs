@@ -2627,9 +2627,24 @@ pub(crate) struct ValueWait {
     comparison: u32,
     reference: u64,
     wide: bool,
+    /// Applied to the 32-bit value read, not to the reference; a 64-bit wait has none.
+    mask: u32,
+    /// The engine that waits (see [`values::ENGINES`]): 0, 1, 2, or 3 for any other.
+    engine: u8,
 }
 
 impl ValueWait {
+    /// A wait as the title's call gives it: `mask` is the 32-bit wait's fourth argument (all ones when
+    /// there is none) and `engine` the last one.
+    pub(crate) fn new(address: u64, comparison: u32, reference: u64, wide: bool, mask: u32, engine: u32) -> Self {
+        Self { address, comparison, reference, wide, mask, engine: engine.min(3) as u8 }
+    }
+
+    /// The engine that waits, 3 for one not known.
+    pub(crate) fn engine(&self) -> u8 {
+        self.engine
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not
@@ -2691,7 +2706,7 @@ impl ValueWait {
         let (value, reference) = if self.wide {
             (value, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            (value & u64::from(self.mask), self.reference & 0xFFFF_FFFF)
         };
         match self.comparison {
             1 => false,
@@ -2750,13 +2765,15 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
-    let wait = ValueWait {
-        address,
-        comparison,
-        reference,
-        wide,
-    };
+/// `mask` and `engine` are the call's own arguments; with `LEONIDA_LIST_VALUE_PRODUCERS=0` they are not read
+/// (no mask, engine unknown).
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u32, engine: u32) {
+    let (mask, engine) = if values::extended() { (mask, engine) } else { (u32::MAX, 3) };
+    let wait = ValueWait::new(address, comparison, reference, wide, mask, engine);
+    if values::extended() {
+        values::engine_seen(engine);
+    }
+    let unaligned = address & if wide { 7 } else { 3 } != 0;
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
         tracing::info!(
@@ -2764,9 +2781,20 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
             comparison,
             reference,
             wide,
+            mask = format_args!("{:#x}", wait.mask),
+            engine = values::ENGINES[usize::from(wait.engine)],
+            unaligned,
             met = wait.met(),
             "a list waits for a memory value"
         );
+    }
+    // Comparison 1 is "never": the console's queue would stand there for good. Here it holds the queue until a
+    // present goes ahead of it.
+    static NEVER: std::sync::Once = std::sync::Once::new();
+    if comparison == 1 {
+        NEVER.call_once(|| {
+            tracing::warn!("a list waits for a memory value with the comparison 'never': nothing can meet it, it is passed at a present");
+        });
     }
     #[cfg(all(windows, feature = "diagnostics"))]
     if let Some(host) = host_list(this) {
@@ -2788,11 +2816,13 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// The 32-bit wait: `(address, comparison, reference, mask, engine)`; the last two are on the stack.
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64, mask: u32, engine: u32) {
+    wait_for(this, address, comparison, reference, false, mask, engine);
 }
-extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+/// The 64-bit wait: `(address, comparison, reference, engine)`, the engine on the stack; no mask.
+extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64, engine: u32) {
+    wait_for(this, address, comparison, reference, true, u32::MAX, engine);
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2832,41 +2862,45 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    values::wrote(values::Producer::BottomOfPipe32, address, u64::from(value));
-    defer_write(this, address, Written::Value(u64::from(value)), 4);
-    value_written(this, address, u64::from(value));
+    produce(this, values::Producer::BottomOfPipe32, address, u64::from(value), 0);
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    const GPU_TIMESTAMP: u32 = 1;
-    const SYSTEM_TIMESTAMP: u32 = 2;
-    let what = match flags {
-        GPU_TIMESTAMP => Written::GpuTimestamp,
-        SYSTEM_TIMESTAMP => Written::SystemTimestamp,
-        _ => Written::Value(value),
-    };
-    defer_write(this, address, what, 8);
-    if let Written::Value(value) = what {
-        values::wrote(values::Producer::BottomOfPipe64, address, value);
-        value_written(this, address, value);
-    }
+    produce(this, values::Producer::BottomOfPipe64, address, value, flags);
 }
 
-/// Writes of the methods the project does not model yet are only seen (by [`values`]: what a wait passed
-/// unmet could have been waiting for); nothing reaches memory.
-extern "system" fn write32_top_seen(_: This, address: u64, value: u32, _flags: u32) {
-    values::wrote(values::Producer::TopOfPipe32, address, u64::from(value));
+/// The value writes added later, by rank ([`values::Producer`]): top of pipe `(address, value, flags)` 90
+/// and 91, bottom of shader `(address, value, stage)` 92, bottom of pipe 2X `(address, value, sync, control,
+/// write flags)` 137 and 138. They land when the list has run, as the bottom-of-pipe writes do (a shortcut:
+/// later than a top-of-pipe write would on the console, never earlier than what a wait needs of them).
+extern "system" fn write32_top(this: This, address: u64, value: u32, _flags: u32) {
+    produce(this, values::Producer::TopOfPipe32, address, u64::from(value), 0);
 }
-extern "system" fn write64_top_seen(_: This, address: u64, value: u64, _flags: u32) {
-    values::wrote(values::Producer::TopOfPipe64, address, value);
+extern "system" fn write64_top(this: This, address: u64, value: u64, flags: u32) {
+    produce(this, values::Producer::TopOfPipe64, address, value, flags);
 }
-extern "system" fn write32_shader_seen(_: This, address: u64, value: u32, _stage: u32) {
-    values::wrote(values::Producer::BottomOfShader32, address, u64::from(value));
+extern "system" fn write32_shader(this: This, address: u64, value: u32, _stage: u32) {
+    produce(this, values::Producer::BottomOfShader32, address, u64::from(value), 0);
 }
-extern "system" fn write32_2x_seen(_: This, address: u64, value: u32, _sync: u32, _control: u32, _flags: u32) {
-    values::wrote(values::Producer::BottomOfPipe2X32, address, u64::from(value));
+extern "system" fn write32_2x(this: This, address: u64, value: u32, _sync: u32, _control: u32, _flags: u32) {
+    produce(this, values::Producer::BottomOfPipe2X32, address, u64::from(value), 0);
 }
-extern "system" fn write64_2x_seen(_: This, address: u64, value: u64, _sync: u32, _control: u32, _flags: u32) {
-    values::wrote(values::Producer::BottomOfPipe2X64, address, value);
+extern "system" fn write64_2x(this: This, address: u64, value: u64, _sync: u32, _control: u32, flags: u32) {
+    produce(this, values::Producer::BottomOfPipe2X64, address, value, flags);
+}
+
+/// `who` writes `value` at `address` once the list has run (`LEONIDA_LIST_VALUE_PRODUCERS=0`: the ranks added
+/// later are only seen, as before).
+fn produce(this: This, who: values::Producer, address: u64, value: u64, flags: u32) {
+    if !who.modelled_now() {
+        values::wrote(who, address, value);
+        return;
+    }
+    let (what, bytes) = values::decode(who, value, flags);
+    defer_write(this, address, what, bytes);
+    if let Written::Value(value) = what {
+        values::wrote(who, address, value);
+        value_written(this, address, value);
+    }
 }
 
 /// A queue passed `wait` at a present without its value being there.
@@ -3034,11 +3068,11 @@ const fn newer_slot(slot: usize) -> usize {
 /// `OMSetSampleMaskX(u64)`, called from the title's state flush
 /// ([`sample_mask_x`]). 0x4a0: [`allocate_upload`].
 const NEWER_METHODS: [(usize, *const ()); 8] = [
-    (90, write32_top_seen as *const ()),
-    (91, write64_top_seen as *const ()),
-    (92, write32_shader_seen as *const ()),
-    (137, write32_2x_seen as *const ()),
-    (138, write64_2x_seen as *const ()),
+    (90, write32_top as *const ()),
+    (91, write64_top as *const ()),
+    (92, write32_shader as *const ()),
+    (137, write32_2x as *const ()),
+    (138, write64_2x as *const ()),
     (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
@@ -3082,6 +3116,49 @@ mod tests {
     /// A 2D texture's [`Shape`].
     fn flat(format: u32, side: u32, levels: u32) -> Shape {
         Shape { format, width: u64::from(side), height: side, depth_or_array: 1, levels, volume: false }
+    }
+
+    /// A newer title's list stores the values of the write methods that were left out: top of pipe 32 and
+    /// 64 bits (ranks 90, 91), bottom of shader (92) and bottom of pipe 2X (137, 138), each in its width
+    /// and at its address, and the clocks by their own flags. (With no host list a write is done at once.)
+    /// Red before: those slots were the table's "missing method", nothing reached memory.
+    #[test]
+    fn newer_lists_write_the_values_of_ranks_90_to_92_137_and_138() {
+        let table = &NEWER_LIST_FUNCTIONS.0;
+        let this: This = std::ptr::null();
+        let mut memory = [0xaaaa_aaaa_aaaa_aaaa_u64; 8];
+        let base = memory.as_mut_ptr();
+        let at = |i: usize| base.wrapping_add(i) as u64;
+        let (a0, a1, a2, a3, a4, a5) = (at(0), at(1), at(2), at(3), at(4), at(5));
+        // SAFETY: the slots hold the methods of these shapes (above); `this` is not read without a host list.
+        unsafe {
+            let w32: extern "system" fn(This, u64, u32, u32) = std::mem::transmute(table[90]);
+            let w64: extern "system" fn(This, u64, u64, u32) = std::mem::transmute(table[91]);
+            let shader: extern "system" fn(This, u64, u32, u32) = std::mem::transmute(table[92]);
+            let w32_2x: extern "system" fn(This, u64, u32, u32, u32, u32) = std::mem::transmute(table[137]);
+            let w64_2x: extern "system" fn(This, u64, u64, u32, u32, u32) = std::mem::transmute(table[138]);
+            w32(this, a0, 0x1111_2222, 1);
+            w64(this, a1, 0x3333_4444_5555_6666, 0);
+            shader(this, a2, 0x7777, 0);
+            w32_2x(this, a3, 0x8888, 0, 0, 0);
+            w64_2x(this, a4, 0x9999_aaaa_bbbb, 0, 0, 0);
+            // A clock: not the value (which is 0 there).
+            w64_2x(this, a5, 0, 0, 0, 2);
+        }
+        if !values::extended() {
+            // `LEONIDA_LIST_VALUE_PRODUCERS=0`: as before, nothing is stored.
+            assert!(memory.iter().all(|&m| m == 0xaaaa_aaaa_aaaa_aaaa));
+            return;
+        }
+        // A 32-bit write leaves the other half of the 64-bit cell alone.
+        assert_eq!(memory[0] & 0xFFFF_FFFF, 0x1111_2222);
+        assert_eq!(memory[0] >> 32, 0xaaaa_aaaa);
+        assert_eq!(memory[1], 0x3333_4444_5555_6666);
+        assert_eq!(memory[2] & 0xFFFF_FFFF, 0x7777);
+        assert_eq!(memory[3] & 0xFFFF_FFFF, 0x8888);
+        assert_eq!(memory[4], 0x9999_aaaa_bbbb);
+        assert_ne!(memory[5], 0xaaaa_aaaa_aaaa_aaaa, "a system clock was stored");
+        assert_ne!(memory[5], 0);
     }
 
     /// (`LEONIDA_ALLOCATOR_TRIM`) The idle lists let go are the oldest put
