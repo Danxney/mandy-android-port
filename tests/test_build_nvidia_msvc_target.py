@@ -229,10 +229,12 @@ class MsvcTargetTests(unittest.TestCase):
 
     def test_gnu_host_fails_when_the_msvc_exe_is_not_there(self):
         # cargo says it built, but leonida.exe is not where the msvc target puts it (a CARGO_TARGET_DIR elsewhere):
-        # the stale build in target/diag must not be announced as built.
+        # the stale build in target/diag must not be announced as built, and stays there rather than leave none.
         self.stale_gnu_build()
         status, output, args = self.build(TEST_RUST_HOST=GNU, TEST_CARGO_MAKES="")
         self.assertNotEqual(status, 0, output)
+        self.assertTrue((self.diag / "leonida.exe").exists(), output)
+        self.assertEqual((self.diag / "leonida.exe").read_text(encoding="utf-8"), "stale gnu build")
         self.assertFalse((self.diag / "built-with.txt").exists(), output)
         self.assertNotIn("Built:", output)
 

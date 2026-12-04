@@ -80,10 +80,13 @@ if ($LASTEXITCODE -eq 0 -and $targetArgs) {
     # cargo's own leonida.exe and leonida.pdb in target\diag are hard links to its files in deps: each is removed
     # first, so the copy does not write the msvc build through it into cargo's file.
     $exe = Join-Path $to 'leonida.exe'
+    $built = Join-Path $from 'leonida.exe'
     try {
+        # None there (cargo wrote elsewhere: CARGO_TARGET_DIR): the old files stay.
+        if (-not (Test-Path -LiteralPath $built -PathType Leaf)) { throw "there is no $built" }
         New-Item -ItemType Directory -Force -Path $to -ErrorAction Stop | Out-Null
         if (Test-Path -LiteralPath $exe -PathType Leaf) { Remove-Item -LiteralPath $exe -Force -ErrorAction Stop }
-        Copy-Item -LiteralPath (Join-Path $from 'leonida.exe') -Destination $to -ErrorAction Stop
+        Copy-Item -LiteralPath $built -Destination $to -ErrorAction Stop
         # Dated now: play-nvidia.ps1 refreshes leonida_sm.exe only from a newer leonida.exe, and a build cargo found up
         # to date keeps the date it was made, which can be older than the GNU build it replaces.
         (Get-Item -LiteralPath $exe).LastWriteTime = Get-Date
