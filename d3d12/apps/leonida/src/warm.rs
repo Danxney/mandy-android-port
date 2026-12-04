@@ -317,12 +317,21 @@ fn store_these(dir: &Path, these: &str) -> Result<()> {
             s.spawn(move || {
                 save_in_chunks(stop, every, || {
                     let began = Instant::now();
-                    let (bytes, pipelines) = known::save_library_report();
-                    // To stderr: stdout is the protocol with the process that started this one.
-                    eprintln!(
-                        "periodic library save: {bytes} bytes, {pipelines} pipelines made or loaded, {:.1} s",
+                    let (how, pipelines) = known::save_library_report();
+                    let what = match how {
+                        known::LibrarySave::Nothing => "nothing to write".to_owned(),
+                        known::LibrarySave::Written(bytes) => format!("{bytes} bytes"),
+                        known::LibrarySave::Failed => "write failed".to_owned(),
+                    };
+                    // On stdout, as the progress lines are: the parent takes a line that does not begin
+                    // with `made` as a sign of life (it resets its silence limit) and ignores the rest.
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(
+                        out,
+                        "periodic library save: {what}, {pipelines} pipelines made or loaded, {:.1} s",
                         began.elapsed().as_secs_f64()
-                    );
+                    )
+                    .and_then(|()| out.flush());
                 });
             });
         }
