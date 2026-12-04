@@ -1828,6 +1828,20 @@ RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in 
   `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
   median -0.175 +- 0.411 ms (no clear difference).
 
+## The title's low 4 GiB when a 32-bit reservation is refused (2026-12-04, #3337)
+
+- **Nothing holds the low 4 GiB for the title.** `title_range::keep` (`apps/leonida/src/main.rs`, before Streamline and
+  DLSS load) holds only [4 GiB, 2^37 - 64 KiB) for the whole run, so the CUDA reservations DLSS's start makes there
+  (36 GB at 0xf00000000 and 16 GB at 0x1800000000, measured by SandBar-developer/VIctory-SandBar, their
+  `docs/memory.md`; `cuInit`'s 68 and 28 GiB from 8 GiB in `title_range.rs`) should land above it here (hypothesis,
+  not measured in Leonida), and SandBar's fence around DLSS's start is not ported. A 32-bit request (`XMemVirtualAlloc` flags bit 0x4) goes to the
+  host in [0, 4 GiB): on an RX 7800 XT (no CUDA) the title's 185 MB `flags 0x7` reservation was refused with a 27.8 MiB
+  free run left, then the title stopped with `0x80000003` (#3337, reported, no log here).
+- **The refusal now says what fills that window, once** (`xmem::log_low_window_once`): the 32 largest free runs and the
+  32 largest allocations (committed bytes, type, and the owning module's file name or the title's own 32-bit
+  reservation); only for a reservation refused without commit. Which
+  library takes the room is not measured yet: it needs a log of an affected run.
+
 ## The driver's background shader work off by default on NVIDIA (2026-12-04)
 
 `LEONIDA_D3D12_BACKGROUND` (`host.rs`, `background_work`): unset, the host switches the runtime's background shader work
