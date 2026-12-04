@@ -33,7 +33,10 @@ import stat
 import sys
 import tempfile
 import time
-import unicodedata
+try:   # the installed app's frozen Python may lack it (an app built before it was a hidden import)
+    import unicodedata
+except ImportError:
+    unicodedata = None
 from typing import Callable, Optional, TextIO
 
 # -I keeps the script directory off sys.path, so add it explicitly before importing the sibling module.
@@ -244,7 +247,9 @@ def walk(target_dir: str, *, exclude: str | tuple[str, ...] | None = None):
 
     def name_key(name: str, folding: bool) -> str:
         name = os.path.normcase(name)
-        return unicodedata.normalize("NFD", name.casefold()) if folding else name
+        if not folding:
+            return name
+        return unicodedata.normalize("NFD", name.casefold()) if unicodedata else name.casefold()
 
     excluded: dict[str, set[str]] = {}
     for path in (exclude,) if isinstance(exclude, str) else exclude or ():
