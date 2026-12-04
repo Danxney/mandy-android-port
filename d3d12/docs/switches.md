@@ -633,6 +633,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_WINDOW_TAILS` | see the code |  |  |  | `leonida-gpu/shadow.rs` | ... goes when nothing holds it any more. shortcut: off unless `LEONIDA_WINDOW_TAILS=1`.... |
 | `LEONIDA_WRITE_SITES` | see the code |  |  | yes | `leonida-gpu/titlewrite.rs` +1 | With `LEONIDA_WRITE_SITES=&lt;file&gt;`, a place that can be made to look first (`can_look`) and mostly left it is written into that file, for the next start (`leonida_loader::write_sites`). |
 | `LEONIDA_WRITE_SKIP` | see the code |  |  |  | `leonida-gpu/draw.rs` | `LEONIDA_WRITE_SKIP=0` declares every such range, as before. |
+| `LEONIDA_XMEM_LOW_WINDOW` | see the code |  |  | yes | `leonida-gpu/title_range.rs` | The same is done for the 32-bit window, [2 GiB, 4 GiB) ([`keep_low_window`], `LEONIDA_XMEM_LOW_WINDOW=0`: nothing is held there): per console behaviour a request for 32-bit memory gets an address in it and nothing else o... |
 
 ## leonida-hle
 

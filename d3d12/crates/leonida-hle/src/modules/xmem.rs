@@ -81,8 +81,21 @@ const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
 
+/// The held range a request is placed in: the 32-bit window ([`title_range::keep`], 2-4 GiB) for
+/// a request at an address below 4 GiB, or with none and the 32-bit flag; else the title's range.
+fn range_for(base: *mut c_void, flags: u64) -> &'static Mutex<Option<title_range::Range>> {
+    if !base.is_null() {
+        title_range::kept_at(base as usize)
+    } else if flags & ADDRESS_32BIT != 0 {
+        title_range::low_kept()
+    } else {
+        title_range::kept()
+    }
+}
+
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
-/// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
+/// 32-bit memory (the window of 2-4 GiB first, [`range_for`]; the rest of the low 4 GiB is the
+/// last resort); else from 4 GiB (kept for 32-bit requests, which the
 /// title's big pools would otherwise crowd out) up to 46 down to 40 bits
 /// from the field at bit 12, or 40 bits without one: the console keeps
 /// title memory there, and its ray-tracing structures must be (
@@ -158,12 +171,18 @@ fn in_title_range(
             static MISSED: AtomicU64 = AtomicU64::new(0);
             let n = MISSED.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
+                let low = requirements.HighestEndingAddress as usize <= u32::MAX as usize;
                 tracing::warn!(
                     size,
                     times = n,
                     ?miss,
-                    "XMemVirtualAlloc: not placed in the title's range; asked of the host, \
-                     perhaps above 2^37 where shaders do not reach it"
+                    "XMemVirtualAlloc: not placed in {}; asked of the host, {}",
+                    if low { "the 32-bit window (2-4 GiB)" } else { "the title's range" },
+                    if low {
+                        "anywhere below 4 GiB (the console never gives a 32-bit request less than 2 GiB)"
+                    } else {
+                        "perhaps above 2^37 where shaders do not reach it"
+                    }
                 );
             }
             None
@@ -236,7 +255,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // Leonida: in the title's range where it is held (`LEONIDA_TITLE_RANGE`), the lowest place
     // first as the host placed it when nothing else took those addresses (the highest with
     // `MEM_TOP_DOWN`, which the title does not ask for).
-    let held = in_title_range(title_range::kept(), base, size, kind, protect, &requirements);
+    let held = in_title_range(range_for(base, flags), base, size, kind, protect, &requirements);
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
     let at = held.unwrap_or_else(|| unsafe {
@@ -273,7 +292,7 @@ pub extern "system" fn XMemVirtualAlloc(
                 %error,
                 "XMemVirtualAlloc refused"
             );
-            // In the low 4 GiB, which nothing holds for the title (#3337): what fills it, once.
+            // In the low 4 GiB, past what the 32-bit window held (#3337): what fills it, once.
             if constrained && flags & ADDRESS_32BIT != 0 {
                 log_low_window_once(lowest, highest);
             }
@@ -745,7 +764,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             // taken for true of the next memory at the address. (After ZigZagBoi1/ScarlettPort
             // 745d6f3, as voidopcode/vilocity ed024d5 has it; GPL-3.0.)
             leonida_gpu::title_memory_freed(address as usize, 0);
-            VirtualFree(address, 0, MEM_RELEASE);
+            if VirtualFree(address, 0, MEM_RELEASE) != 0 {
+                title_range::freed(title_range::kept_at(address as usize), address as usize);
+            }
             return;
         }
         let user = address.cast::<u8>();
@@ -1556,8 +1577,9 @@ fn port_on() -> bool {
     *ON
 }
 
-/// The title's reservations of 64 KiB pages for 32-bit graphics memory:
-/// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
+/// The title's reservations of 32-bit graphics memory made without a commit: base and bytes (one,
+/// of 185 MB, in Grand Theft Auto VI). At the reservation they are one placeholder of no page
+/// size (kind 0x42000); the title splits them and replaces the parts with 64 KiB pages later.
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// Pages given another place in their section so far by [`arrange`], and
@@ -2712,7 +2734,7 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
-    virtual_free_in(title_range::kept(), address, size, kind)
+    virtual_free_in(title_range::kept_at(address as usize), address, size, kind)
 }
 
 /// [`title_virtual_free`]; what is released in the title's range is held again.
@@ -2744,7 +2766,7 @@ extern "system" fn title_virtual_alloc(
     kind: u32,
     protect: u32,
 ) -> *mut c_void {
-    virtual_alloc_in(title_range::kept(), base, size, kind, protect)
+    virtual_alloc_in(title_range::kept_at(base as usize), base, size, kind, protect)
 }
 
 /// [`title_virtual_alloc`].
@@ -2797,6 +2819,24 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 32-bit requests are placed in the window of 2-4 GiB, every other in the title's range;
+    /// a request at an address goes where the address lies.
+    #[test]
+    fn a_32_bit_request_is_placed_in_the_32_bit_window() {
+        let same = |a: &Mutex<Option<title_range::Range>>, b: &Mutex<Option<title_range::Range>>| {
+            std::ptr::eq(a, b)
+        };
+        let null = std::ptr::null_mut();
+        let at = |address: usize| address as *mut c_void;
+        let low = title_range::low_kept();
+        assert!(same(range_for(null, GRAPHICS | ADDRESS_32BIT), low));
+        assert!(same(range_for(null, ADDRESS_32BIT), low));
+        assert!(same(range_for(null, GRAPHICS), title_range::kept()));
+        assert!(same(range_for(null, 0), title_range::kept()));
+        assert!(same(range_for(at(3 << 30), 0), low));
+        assert!(same(range_for(at(5 << 30), GRAPHICS | ADDRESS_32BIT), title_range::kept()));
+    }
 
     #[test]
     fn largest_free_run_clamps_and_joins() {
