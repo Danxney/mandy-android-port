@@ -88,8 +88,10 @@ def _file_stamp(st: os.stat_result) -> tuple[int, int, int]:
     return st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def sha256_file(path: str, chunk_size: int = CHUNK, *, expected_size: int | None = None) -> str:
-    """Hash a stable open file, refusing a resize, rewrite or path replacement during the read."""
+def sha256_file(path: str, chunk_size: int = CHUNK, *, expected_size: int | None = None,
+                on_chunk: Optional[Callable[[int], None]] = None) -> str:
+    """Hash a stable open file, refusing a resize, rewrite or path replacement during the read. `on_chunk` gets the
+    byte count of each chunk read (progress within a large file); an exception it raises stops the read."""
     if chunk_size < 1:
         raise ValueError("chunk_size must be at least 1")
     h = hashlib.sha256()
@@ -106,6 +108,8 @@ def sha256_file(path: str, chunk_size: int = CHUNK, *, expected_size: int | None
                         break
                     h.update(buf[:count])
                     remaining -= count
+                    if on_chunk is not None:
+                        on_chunk(count)
         # Compare handle timestamps to each other; Windows may report different times by path.
         # The final path stat checks that the name still refers to the same open file.
         if (remaining or f.read(1) or _file_stamp(os.fstat(f.fileno())) != _file_stamp(before)
@@ -415,8 +419,11 @@ def verify_manifest(
     progress_stream: Optional[TextIO] = None,
     strict: bool = False,
     cache_path: Optional[str] = None,
+    on_chunk: Optional[Callable[[int], None]] = None,
 ) -> ManifestReport:
-    """Verifies target_dir against manifest_path, optionally in parallel."""
+    """Verifies target_dir against manifest_path, optionally in parallel. `on_chunk` goes to sha256_file: the byte
+    count of each chunk hashed (from every worker thread when jobs > 1). An exception it raises ends the run (the
+    launcher's Cancel); with jobs > 1, once every queued file has raised it too."""
     if cache_path is not None and same_report_path(cache_path, manifest_path):
         raise ManifestError(f"cache must not overwrite the manifest: {cache_path}")
     try:
@@ -492,7 +499,8 @@ def verify_manifest(
 
     def hash_worker(rel: str, abs_p: str, size: int, expected_hash: str) -> tuple[str, int, str, Optional[str]]:
         try:
-            actual_hash = sha256_file(abs_p, expected_size=size)
+            hook = {"on_chunk": on_chunk} if on_chunk is not None else {}
+            actual_hash = sha256_file(abs_p, expected_size=size, **hook)
             if actual_hash.lower() != expected_hash:
                 return rel, size, "CHANGED", None
         except OSError as err:

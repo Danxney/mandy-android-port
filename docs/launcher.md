@@ -137,13 +137,36 @@ started, then stopped at the title's own breakpoint (`0x80000003` at image + `0x
 nothing to say why; the check names that before the start. Ported from Darner (their issue/PR #421,
 `DARNER_SKIP_FILE_CHECK`), the idea only.
 
-- The full check of every file's SHA-256 stays a separate step:
+- The full check of every file's SHA-256 stays a separate step: **Tools > Check game files** (below), or
   `python -I tools/manifest_verifier.py "<game folder>" --manifest game/xbox-1.0.2.1.json`.
 - `LEONIDA_SKIP_FILE_CHECK=1`, in Settings' advanced options (Advanced mode, passed through `-More`) or in the
   launcher's own environment, starts without the check, for a developer with another packaging on purpose; the play
   log says it was skipped.
 - A copy without the manifest, or one that cannot be read, starts as before, with a line in the play log; without a
   game folder the existing "Choose the game folder" message comes first.
+
+## The full check of the game's files
+
+**Tools > Check game files (full, a few minutes)** reads every file the manifest of the copy in use lists
+(`game/xbox-1.0.2.1.json` of the main, beta or custom branch's copy) and compares its SHA-256, so support can ask a
+player to press a button instead of pasting the `manifest_verifier.py` command. It catches what the size-only check
+before PLAY cannot: a file of the right size with other bytes. The launcher loads `tools/manifest_verifier.py` in its
+own process (by path, as the mod manager does: beside the launcher from source, the copy's `tools/` in the installed
+app, run by the app's own Python) and calls `verify_manifest` on a worker thread, one file at a time (no
+`concurrent.futures` needed), so the window stays free.
+
+- The Output panel shows files done / to hash, GiB done and the read speed in MiB/s, updated in place. The same
+  button then reads **Cancel the file check**: the read stops within one 8 MiB chunk (`manifest_verifier`'s
+  `on_chunk` hook).
+- PLAY and the other Tools that run something wait until the check ends; the button is greyed while the game runs
+  and refused while a game started elsewhere runs.
+- The end: a dialog and the Output panel say "OK - all 108 files match" or "N problems: X missing, Y changed" (and
+  "Z unreadable" when any) with the first 10 names and "and N more". Files the manifest does not list (caches, logs)
+  are counted as information, never as a problem.
+- The full result goes to `%LOCALAPPDATA%\Leonida\logs\game-files-check.txt` (the play-log folder): when, which
+  channel, the result, every file that differs and every file the manifest does not list, with names relative to the
+  game folder only. **Copy my info** adds the last result with every file that differs; **Copy info for a bug
+  report** the result and the first 10.
 
 ## Languages
 
@@ -578,6 +601,8 @@ translations (every text of the window in every language), the language choice, 
 mod list, what is new upstream (the pull requests' titles) and the Python offer of `Launcher.bat`.
 `python -I tests/test_launcher_file_check.py` covers the game file check on fake folders and a tiny fake manifest
 (all there, one missing, another size, the skip switch, no manifest, the play log and Copy info naming every file).
+`python -I tests/test_launcher_full_check.py` covers Tools > Check game files on the same kind of fake folder (all
+match, one missing, one of the same size with other bytes, other files, Cancel, the result file and both Copy infos).
 
 ## Saves: what the bytes are, and what is not edited
 

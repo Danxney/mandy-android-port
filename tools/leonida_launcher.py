@@ -469,6 +469,201 @@ def file_check_info_lines(check: dict) -> list:
     return [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"], None)]
 
 
+# ---------------------------------------------------------------- the full check of the game's files (LAUNCHER-FULL-CHECK)
+# Tools > Check game files: every file's SHA-256 against the manifest of the copy in use, the check PLAY's size-only
+# gate points at, so support can ask a player to press a button instead of pasting a command. tools/manifest_verifier.py
+# runs in the launcher's own process (loaded by path like the mod manager, one file at a time, which also works on an
+# installed app's Python without concurrent.futures) on a worker thread; the window gets its progress through the
+# output queue. The result goes to the logs folder (FULL_CHECK_FILE, names relative to the game folder) for Copy info.
+FULL_CHECK_FILE = "game-files-check.txt"
+FULL_CHECK_LABELS = {"MISSING": "missing", "SIZE": "changed (size)", "CHANGED": "changed", "UNREADABLE": "unreadable"}
+
+
+class FullCheckCancelled(Exception):
+    """Raised from the verifier's hooks when Cancel was pressed: the read stops within one chunk (8 MiB)."""
+
+
+def _verifier_module(repo: str | None = None):
+    """tools/manifest_verifier.py of the copy (resource_path: beside this file from source, the copy's tools/ in the
+    installed app), loaded by path; its own folder goes on sys.path for its sibling modules."""
+    path = resource_path("manifest_verifier.py", repo=repo)
+    spec = importlib.util.spec_from_file_location("manifest_verifier", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("manifest_verifier", module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def full_check_game_files(settings: dict, repo: str | None = None, progress=None, cancel=None,
+                          verifier=None) -> dict:
+    """The full check of the game folder: {"state": "ok" | "bad" | "cancelled" | "no_folder" | "no_manifest" |
+    "error", "total": the manifest's files, "problems": [(name, MISSING | SIZE | CHANGED | UNREADABLE)], "new": the
+    folder's files the manifest does not list (caches, logs: informational), "bytes", "seconds", "error"}.
+    `progress(dict)` gets files done / to hash, bytes done / to hash and MiB/s after every chunk; `cancel` (a
+    threading.Event) stops the run within one chunk. Names are relative to the game folder; `error` may name the
+    folder, so it is shown in the window only, never written to the result file."""
+    result = {"state": "ok", "total": 0, "problems": [], "new": [], "bytes": 0, "seconds": 0.0, "error": ""}
+    folder = settings.get("game_dir", "")
+    if not game_exe_present(folder):
+        return dict(result, state="no_folder")
+    manifest = os.path.join(repo or REPO, GAME_MANIFEST)
+    try:
+        sizes = manifest_sizes(manifest)
+    except ValueError as exc:
+        return dict(result, state="error", error=str(exc))
+    if sizes is None:
+        return dict(result, state="no_manifest")
+    bad = dict(game_file_problems(folder, sizes))
+    todo_files = len(sizes) - len(bad)
+    todo_bytes = sum(size or 0 for name, size in sizes.items() if name not in bad)
+    done = {"files": 0, "bytes": 0}
+    start = time.monotonic()
+
+    def report():
+        if cancel is not None and cancel.is_set():
+            raise FullCheckCancelled()
+        if progress is not None:
+            elapsed = max(time.monotonic() - start, 1e-6)
+            progress({"files": done["files"], "total_files": todo_files, "bytes": done["bytes"],
+                      "total_bytes": todo_bytes, "mib_s": done["bytes"] / elapsed / (1024 * 1024)})
+
+    def on_chunk(count):
+        done["bytes"] += count
+        report()
+
+    def on_file(info):
+        done["files"] = info.completed_files
+        report()
+
+    try:
+        module = verifier or _verifier_module(repo)
+        extra = {"on_chunk": on_chunk} if "on_chunk" in module.verify_manifest.__code__.co_varnames else {}
+        report()
+        found = module.verify_manifest(folder, manifest, jobs=1, progress_callback=on_file, **extra)
+    except FullCheckCancelled:
+        return dict(result, state="cancelled", total=len(sizes), seconds=time.monotonic() - start)
+    except Exception as exc:   # ManifestError, OSError, an old copy's module: shown, not raised in the window
+        return dict(result, state="error", total=len(sizes), error=f"{type(exc).__name__}: {exc}")
+    problems = sorted(found.problems.items())
+    return dict(result, state="bad" if problems else "ok", total=found.total_manifest_files, problems=problems,
+                new=list(found.untracked), bytes=found.bytes_verified, seconds=time.monotonic() - start)
+
+
+def full_check_progress_text(p: dict) -> str:
+    """The Output panel's progress line: files and GiB done of those to hash, and the read speed."""
+    return t("Checking: {files} / {total} files, {done:.1f} / {size:.1f} GiB, {speed:.0f} MiB/s",
+             files=p["files"], total=p["total_files"], done=p["bytes"] / 2**30, size=p["total_bytes"] / 2**30,
+             speed=p["mib_s"])
+
+
+def full_check_counts(result: dict) -> dict:
+    counts = {"missing": 0, "changed": 0, "unreadable": 0}
+    for _, kind in result["problems"]:
+        counts["missing" if kind == "MISSING" else "unreadable" if kind == "UNREADABLE" else "changed"] += 1
+    return counts
+
+
+def full_check_summary(result: dict, translate: bool = True) -> str:
+    """One line: "OK - all 108 files match" or "3 problems: 1 missing, 2 changed" (", 1 unreadable" when any);
+    in the window's language with `translate`, English otherwise (the result file and Copy info)."""
+    if result["state"] == "ok":
+        n = result["total"]
+        return t("OK - all {n} files match", n=n) if translate else f"OK - all {n} files match"
+    counts = full_check_counts(result)
+    n, unreadable = len(result["problems"]), counts["unreadable"]
+    if translate:
+        line = t("{n} problems: {missing} missing, {changed} changed", n=n, **counts)
+        return line + (t(", {n} unreadable", n=unreadable) if unreadable else "")
+    line = f"{n} problems: {counts['missing']} missing, {counts['changed']} changed"
+    return line + (f", {unreadable} unreadable" if unreadable else "")
+
+
+def full_check_list(result: dict, limit: int | None = FILE_CHECK_SHOWN, translate: bool = False) -> list:
+    """The files that differ as lines ("  data/x.rpf (changed)"), the first `limit`, then "  and N more"."""
+    return file_check_list([(name, FULL_CHECK_LABELS.get(kind, kind.lower())) for name, kind in result["problems"]],
+                           limit, translate)
+
+
+def full_check_message(result: dict) -> str:
+    """The dialog's and the Output panel's text at the end (in the window's language)."""
+    if result["state"] == "cancelled":
+        return t("The file check was cancelled.")
+    if result["state"] == "no_folder":
+        return t("{exe} is not in the game folder: choose it in Settings first.", exe=EXPECTED_EXE)
+    if result["state"] == "no_manifest":
+        return t("This copy has no game/xbox-1.0.2.1.json: the files cannot be checked.")
+    if result["state"] == "error":
+        return t("The file check could not run: {error}", error=result["error"])
+    lines = [full_check_summary(result)]
+    if result["problems"]:
+        lines += [*full_check_list(result, translate=True), "",
+                  t("Copy the whole game again from your own Xbox, then check again.")]
+    if result["new"]:
+        lines.append(t("{n} other files in the folder (caches, logs) are not in the list: that is fine.",
+                       n=len(result["new"])))
+    return "\n".join(lines)
+
+
+def full_check_file_text(result: dict, channel: str | None = None, now: float | None = None) -> str:
+    """The result file (English, names relative to the game folder, no folder path): when, which copy, the summary,
+    every file that differs, then the files the manifest does not list."""
+    lines = ["Mandy full game file check (SHA-256 of every file against game/xbox-1.0.2.1.json)",
+             "Checked: " + time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() if now is None else now)),
+             f"Channel: {CHANNEL if channel is None else channel}",
+             "Result: " + full_check_summary(result, translate=False),
+             f"Read: {result['bytes'] / 2**30:.1f} GiB in {result['seconds']:.0f} s"]
+    if result["problems"]:
+        lines.append("Files that differ:")
+        lines += [f"  {kind:<10} {name}" for name, kind in result["problems"]]
+    lines.append(f"Other files in the folder (not in the manifest, not a problem): {len(result['new'])}")
+    lines += [f"  {name}" for name in result["new"]]
+    return "\n".join(lines) + "\n"
+
+
+def write_full_check(result: dict, folder: str | None = None, channel: str | None = None) -> str:
+    """Writes full_check_file_text to the logs folder; its path, "" when it could not be written."""
+    folder = folder or logs_dir()
+    path = os.path.join(folder, FULL_CHECK_FILE)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(full_check_file_text(result, channel))
+    except OSError:
+        return ""
+    return path
+
+
+def full_check_info_lines(folder: str | None = None, limit: int | None = None) -> list:
+    """Copy info's lines on the last full check (the result file): its time and result, then the files that differ
+    (every one, or the first `limit` then "and N more"); the other files only as their count. [] without one."""
+    try:
+        with open(os.path.join(folder or logs_dir(), FULL_CHECK_FILE), encoding="utf-8") as f:
+            text = f.read(1024 * 1024)
+    except OSError:
+        return []
+    checked = result = ""
+    files, others = [], ""
+    for line in text.splitlines():
+        if line.startswith("Checked: "):
+            checked = line[len("Checked: "):]
+        elif line.startswith("Result: "):
+            result = line[len("Result: "):]
+        elif line.startswith("Other files in the folder"):
+            others = line.rsplit(": ", 1)[-1]
+            break
+        elif line.startswith("  ") and result:
+            files.append(line.strip())
+    if not result:
+        return []
+    shown = files if limit is None else files[:limit]
+    lines = [f"Full game file check ({checked}): {result}" + (":" if files else ""), *(f"  {f}" for f in shown)]
+    if len(files) > len(shown):
+        lines.append(f"  and {len(files) - len(shown)} more")
+    if others and others != "0":
+        lines.append(f"  ({others} other files in the folder, not in the manifest)")
+    return lines
+
+
 def mods_dir_of(settings: dict) -> str:
     return settings.get("mods_dir") or os.path.join(REPO, "mods")
 
@@ -4066,7 +4261,7 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
     chosen card) makes the switches the ones PLAY passes on it (for_card): no DLSS shown for an AMD or Intel card
     (#3336); without it an NVIDIA card is assumed, as card_facts does when nothing was read. With a game folder, the
     game file check's line at the end, with the first files that differ (file_check_info_lines; all of them are in Copy
-    my info and the play log)."""
+    my info and the play log), then the last full check's (Tools > Check game files: full_check_info_lines)."""
     info = _bug_report_module()
     menu = read_menu_settings(repo) if windows else {}
     values = launch_values(settings, menu, windows)
@@ -4084,10 +4279,11 @@ def bug_report_text(settings: dict, repo: str = REPO, logs: str | None = None, w
         nvidia=(card or {}).get("nvidia", True), branch=head_branch(repo, git),
         beta=beta_built_line(repo) if (CHANNEL if channel is None else channel) == "beta" else None,
         launch=info.launch_result(info.newest_logs(folder)[1]))
+    full = full_check_info_lines(folder, FILE_CHECK_SHOWN)
     if not game_exe_present(settings.get("game_dir", "")):
-        return text
+        return text + "".join(line + "\n" for line in full)
     check = check_game_files(settings, repo)
-    files = [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"])]
+    files = [check["note"] + (":" if check["problems"] else ""), *file_check_list(check["problems"]), *full]
     return text + "".join(line + "\n" for line in files if line)
 
 
@@ -5107,7 +5303,7 @@ Licence: GPL-3.0-or-later (the LICENSE file in the repository). The launcher is 
 # The states the bar under PLAY shows (state_for_line and the buttons), translated when shown.
 STATE_TEXTS = ("Ready", "Starting", "Running", "Preparing shaders", "Building the runtime", "Updating",
                "Fetching the DLSS files", "Fetching the FidelityFX files", "Fetching the files your card needs",
-               "Rebuilding the runtime", "Could not start")
+               "Rebuilding the runtime", "Could not start", "Checking the game files")
 
 
 def help_steps() -> list[tuple[str, str]]:
@@ -7181,6 +7377,7 @@ def run_gui() -> int:
             round corners. No shadow: a stippled one shows as dots."""
             canvas, px = self.play_canvas, self.px
             canvas.delete("button")
+            self.sync_full_check_button()   # greyed while the game runs: every start and end comes through here
             running = self.process is not None
             text = ("\u25a0  " + t("Stop")) if running else t("PLAY")
             w, h = px(250), px(60)
@@ -7322,6 +7519,10 @@ def run_gui() -> int:
 
         def play(self, diagnostic=False, checked=False):
             if self.process is not None:
+                return
+            if getattr(self, "full_check_cancel", None) is not None:   # the full file check reads the game's files
+                messagebox.showinfo(t("Play"), t("The game files are being checked: wait until the check ends, or "
+                                                 "cancel it in Tools."))
                 return
             if not checked:   # the build tools first (with_build_tools), then this start
                 self.open_play_log(diagnostic)
@@ -7601,7 +7802,7 @@ def run_gui() -> int:
             chain["then"]()
 
         def run(self, command, kind, what, state, clear=True):
-            if self.process is not None:
+            if self.process is not None or getattr(self, "full_check_cancel", None) is not None:
                 messagebox.showinfo("Mandy", t("Something is already running. Stop it first."))
                 return
             if clear:
@@ -7674,6 +7875,9 @@ def run_gui() -> int:
                     continue
                 if kind == "deps":
                     self.show_deps(value)
+                    continue
+                if kind == "fullcheck":
+                    self.full_check_update(*value)
                     continue
                 if kind == "news":
                     self.apply_news(*value)
@@ -8214,7 +8418,7 @@ def run_gui() -> int:
                                      f"{platform.system()} {platform.release()} ({platform.version()})",
                                      (commit_limit_bytes(), physical_memory_bytes()),
                                      channel_lines(CHANNEL, head_branch(), beta_built_line(REPO)),
-                                     file_check_info_lines(check_game_files(settings)))
+                                     file_check_info_lines(check_game_files(settings)) + full_check_info_lines())
                 except Exception as exc:
                     text = f"Mandy launcher info\n(could not be read: {exc})\n"
                 self.lines.put(("info", None, text))
@@ -10283,14 +10487,112 @@ def run_gui() -> int:
                       self.copy_report),
                      (t("Clear shader cache"), t("Deletes the shaders and pipelines made so far; your saves stay"),
                       self.clear_cache),
+                     (t("Check game files (full, a few minutes)"),
+                      t("Reads every game file and compares its SHA-256 with the list; the result goes in Copy info"),
+                      self.full_check),
                      (t("Open the logs folder"), t("The files -Log and the diagnostic mode write"),
                       lambda: self.open(logs_dir())),
                      (t("Open the screenshots folder"), t("The F4 menu's screenshots, else the F9 captures"),
                       self.open_screenshots))
             for row, (title, note, command) in enumerate(items, start=1):
-                ttk.Button(inner, text=title, command=command).grid(row=row, column=0, sticky="ew", pady=(0, px(8)))
+                button = ttk.Button(inner, text=title, command=command)
+                button.grid(row=row, column=0, sticky="ew", pady=(0, px(8)))
                 ttk.Label(inner, text=note, style="Muted.TLabel").grid(row=row, column=1, sticky="w", padx=(px(16), 0),
                                                                        pady=(0, px(8)))
+                if command == self.full_check:
+                    self.full_check_button = button
+            self.sync_full_check_button()
+
+        # Tools > Check game files (LAUNCHER-FULL-CHECK): full_check_game_files on a worker thread, its progress and
+        # result through the output queue ("fullcheck" items); the same button cancels it.
+        def sync_full_check_button(self):
+            """The button's text and state: Cancel while the check runs, greyed while the game runs."""
+            button = getattr(self, "full_check_button", None)
+            if button is None or not button.winfo_exists():   # pages rebuilt (language, update card): made again
+                return
+            if getattr(self, "full_check_cancel", None) is not None:
+                button.configure(text=t("Cancel the file check"), state="normal")
+            else:
+                game = self.process is not None and getattr(self, "kind", "") == "game"
+                button.configure(text=t("Check game files (full, a few minutes)"),
+                                 state="disabled" if game else "normal")
+
+        def full_check(self):
+            cancel = getattr(self, "full_check_cancel", None)
+            if cancel is not None:
+                cancel.set()
+                self.set_status_note(t("Cancelling the file check ..."))
+                return
+            title = t("Check game files (full, a few minutes)")
+            self.collect_settings()
+            if self.process is not None:
+                messagebox.showinfo(title, t("Close the game first: its files are in use.")
+                                    if getattr(self, "kind", "") == "game" else
+                                    t("Something is already running. Stop it first."))
+                return
+            if game_running():
+                messagebox.showinfo(title, t("Close the game first: its files are in use."))
+                return
+            if not game_exe_present(self.settings["game_dir"]) and not self.choose_game_folder():
+                return
+            settings = dict(self.settings)
+            cancel = threading.Event()
+            self.full_check_cancel = cancel
+            self.sync_full_check_button()
+            self.show("Play")
+            self.append("\n" + t("Checking every game file against the list (SHA-256). This takes a few minutes; "
+                                 "PLAY waits until it is done.") + "\n")
+            self.log.mark_set("fullcheck", "end-1c")
+            self.log.mark_gravity("fullcheck", "left")
+            self.set_state("Checking the game files")
+
+            def work():
+                last = [0.0]
+
+                def progress(p):
+                    now = time.monotonic()
+                    if now - last[0] >= 0.5:
+                        last[0] = now
+                        self.lines.put(("fullcheck", None, ("progress", p)))
+                try:
+                    result = full_check_game_files(settings, progress=progress, cancel=cancel)
+                except Exception as exc:   # never left running: the window must get its button back
+                    result = {"state": "error", "total": 0, "problems": [], "new": [], "bytes": 0, "seconds": 0.0,
+                              "error": f"{type(exc).__name__}: {exc}"}
+                if result["state"] in ("ok", "bad"):
+                    result["file"] = write_full_check(result)
+                self.lines.put(("fullcheck", None, ("done", result)))
+            threading.Thread(target=work, daemon=True).start()
+
+        def full_check_update(self, what, value):
+            """A "fullcheck" item of the output queue: the progress line rewritten in place, or the end."""
+            if what == "progress":
+                self.log.configure(state="normal")
+                if "fullcheck" not in self.log.mark_names():   # the Output panel was built again meanwhile
+                    self.log.mark_set("fullcheck", "end-1c")
+                    self.log.mark_gravity("fullcheck", "left")
+                self.log.delete("fullcheck", "fullcheck lineend")
+                self.log.insert("fullcheck", full_check_progress_text(value))
+                self.log.see("end")
+                self.log.configure(state="disabled")
+                return
+            self.full_check_cancel = None
+            self.sync_full_check_button()
+            message = full_check_message(value)
+            if value.get("file"):
+                message += "\n\n" + t("Full list: {path}", path=value["file"])
+            self.append("\n" + message + "\n")
+            self.state = "Ready"
+            self.status_var.set(full_check_summary(value) if value["state"] in ("ok", "bad") else message)
+            title = t("Check game files (full, a few minutes)")
+            if value["state"] == "ok":
+                messagebox.showinfo(title, message)
+            elif value["state"] == "cancelled":
+                return
+            elif value["state"] == "bad":
+                messagebox.showerror(title, message)
+            else:
+                messagebox.showwarning(title, message)
 
         def fetch_dlss(self):
             if not messagebox.askokcancel(t("Fetch NVIDIA DLSS files"), t(
