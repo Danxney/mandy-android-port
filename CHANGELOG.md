@@ -1,10 +1,10 @@
 # Changelog
 
 What changed for players, day by day. Everything merged into `main` reaches players at their next **Update Mandy**
-in the launcher, so this file goes by date (UTC), newest first. Whoever merges a pull request adds its line here
+in the launcher, so this file goes by day (UTC), newest first, one section per day. Whoever merges a pull request adds its line here
 ([CONTRIBUTING.md](CONTRIBUTING.md#maintainer-quick-guide)). Setup installer versions are noted where they were made.
 
-## 2026-12-04
+## December 4, 2026
 
 ### Crashes and device losses
 - Fewer device losses (0x887A0005):
@@ -50,6 +50,6 @@ in the launcher, so this file goes by date (UTC), newest first. Whoever merges a
   `LEONIDA_PROMPTS_PAD=xbox` (keyboard icons) or `LEONIDA_PROMPTS=xbox`.
 - Cards without shader model 6.6 and mesh shaders (for example the RX 500 series) are not supported.
 
-## 2026-12-03
+## December 3, 2026
 
 - Setup v1.0.1 (first installer).
