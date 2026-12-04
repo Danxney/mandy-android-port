@@ -23,6 +23,7 @@ fn probe() {
     for file in files {
         let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let shader = HostShader {
+            ray_queries: Default::default(),
             stage: HwStage::Cs,
             dxil: std::fs::read(&file).expect("the file"),
             user_data: (0..4)
@@ -35,6 +36,7 @@ fn probe() {
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
+            mesh_out: None,
         };
         let (root, pso) = match host.compute_pipeline(&shader) {
             Ok(made) => made,
