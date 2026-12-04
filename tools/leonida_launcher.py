@@ -1166,6 +1166,61 @@ def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProc
                           stdin=subprocess.DEVNULL, check=False, **kwargs)
 
 
+# Git for Windows talks HTTPS through Windows' own TLS (schannel) by default. Antivirus HTTPS scanning, a VPN or a
+# proxy can make it refuse the connection (SEC_E_INVALID_TOKEN, a failed handshake), and a PC that cannot reach the
+# certificate's revocation list fails with CRYPT_E_NO_REVOCATION_CHECK. Each is retried once with a per-command
+# option (`git -c`); the player's global Git configuration is never changed.
+SCHANNEL_OPENSSL = "http.sslBackend=openssl"
+SCHANNEL_NO_REVOKE = "http.schannelCheckRevoke=false"
+TLS_RETRY_NOTES = {
+    SCHANNEL_OPENSSL: "Windows TLS (schannel) refused the connection: retried with Git's own TLS (OpenSSL)",
+    SCHANNEL_NO_REVOKE: "Windows TLS (schannel) could not check the certificate's revocation: retried without that "
+                        "check",
+}
+REVOCATION_MARKERS = ("crypt_e_no_revocation_check", "crypt_e_revocation_offline", "0x80092012", "0x80092013",
+                      "revocation")
+
+
+def tls_retry_option(output: str) -> str | None:
+    """The `git -c` option a failed network command is retried with once, from Git's error text: the revocation
+    check off for schannel's CRYPT_E_NO_REVOCATION_CHECK, Git's own TLS (OpenSSL) for any other schannel error, None
+    for everything else (no retry)."""
+    low = (output or "").lower()
+    if "schannel" not in low and "crypt_e_" not in low:
+        return None
+    if any(marker in low for marker in REVOCATION_MARKERS):
+        return SCHANNEL_NO_REVOKE
+    return SCHANNEL_OPENSSL if "schannel" in low else None
+
+
+def tls_retry(run, args, log=print) -> subprocess.CompletedProcess:
+    """Runs a network git command (`run(args)`: the arguments after `git` or `git -C repo`) and, when it failed on
+    Windows' TLS (tls_retry_option), runs it once more with `-c <option>` in front, saying so in one line. Once only:
+    the retry's result is returned as it is, with the antivirus/VPN hint logged when it failed on schannel again."""
+    done = run(tuple(args))
+    if done.returncode == 0:
+        return done
+    option = tls_retry_option((done.stderr or "") + (done.stdout or ""))
+    if option is None:
+        return done
+    log(TLS_RETRY_NOTES[option])
+    again = run(("-c", option, *args))
+    if again.returncode != 0 and tls_retry_option((again.stderr or "") + (again.stdout or "")):
+        log(tls_blocked_hint())
+    return again
+
+
+def git_network(git, repo: str, *args: str, **kw) -> subprocess.CompletedProcess:
+    """`git(repo, *args)` for a command that talks to the server (fetch, pull, ls-remote): tls_retry around it."""
+    return tls_retry(lambda a: git(repo, *a, **kw), args, log=lambda line: print(line, flush=True))
+
+
+def tls_blocked_hint() -> str:
+    """What to try when Windows' TLS refused Git's connection even after the retry."""
+    return t("Your antivirus's HTTPS/web scanning, a VPN or a proxy may be blocking Git: turn it off for a moment and "
+             "try again.")
+
+
 # What git or an HTTP server answers when the update source itself is gone (taken down, deleted, made private): no
 # retry helps, the player is told calmly and pointed at Settings > Mandy repository. Network trouble (offline, DNS,
 # a timeout) is told apart: it passes once the PC is back online.
@@ -1284,6 +1339,8 @@ def git_error_hint(detail: str) -> str:
     resolve is most often the DNS, a VPN or a proxy."""
     if "could not resolve host" in (detail or "").lower():
         return t("The address could not be found: try another DNS (such as 1.1.1.1), or turn off your VPN or proxy.")
+    if tls_retry_option(detail):
+        return tls_blocked_hint()
     return ""
 
 
@@ -1328,7 +1385,7 @@ def update_status(repo: str = REPO, git=_git, fetch: bool = True, branch: str | 
             current = git(repo, "rev-parse", "--abbrev-ref", "HEAD")
             if current.returncode == 0 and current.stdout.strip() != branch:
                 # Another branch chosen in the settings: Update Mandy moves the copy there if origin has it.
-                found = git(repo, "ls-remote", "--heads", "origin", branch)
+                found = git_network(git, repo, "ls-remote", "--heads", "origin", branch)
                 if found.returncode != 0:
                     return classify_failure(found.stderr or found.stdout)
                 if not found.stdout.strip():
@@ -1337,7 +1394,7 @@ def update_status(repo: str = REPO, git=_git, fetch: bool = True, branch: str | 
         if git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").returncode != 0:
             return {"kind": "noupstream", "behind": 0}
         if fetch:
-            done = git(repo, "fetch", "--quiet")
+            done = git_network(git, repo, "fetch", "--quiet")
             if done.returncode != 0:
                 return classify_failure(done.stderr or done.stdout)
         # First-parent only: one per pull request merged (or commit pushed) on the followed branch, the same as the
@@ -2002,7 +2059,7 @@ def zip_to_clone(repo: str, git=_git, backup: str | None = None, url: str = REPO
             if done.returncode != 0:
                 return give_up(what, done)
         print(f"Downloading {url} ({branch}): a few minutes the first time ...", flush=True)
-        done = git(repo, "fetch", "--quiet", "origin", branch, timeout=3600)
+        done = git_network(git, repo, "fetch", "--quiet", "origin", branch, timeout=3600)
         if done.returncode != 0:
             if source_gone(done.stderr + done.stdout):
                 print(gone_text(), flush=True)
@@ -2401,7 +2458,7 @@ def switch_branch(repo: str, branch: str, git=_git, build=None, windows: bool = 
         return 1
     print(f"Moving this copy to the branch {branch} ...", flush=True)
     before = git(repo, "rev-parse", "HEAD").stdout.strip()
-    fetched = git(repo, "fetch", "origin", branch, timeout=600)
+    fetched = git_network(git, repo, "fetch", "origin", branch, timeout=600)
     if fetched.returncode != 0:
         print("The update stopped: git could not fetch the branch. Nothing was changed. "
               + (fetched.stderr or fetched.stdout).strip()[:300], flush=True)
@@ -2421,7 +2478,10 @@ def switch_branch(repo: str, branch: str, git=_git, build=None, windows: bool = 
     else:
         steps = (("checkout", "-b", branch, "--track", f"origin/{branch}"),)
     for step in steps:
-        done = git(repo, *step, timeout=600)
+        if step[0] == "pull":
+            done = git_network(git, repo, *step, timeout=600)
+        else:
+            done = git(repo, *step, timeout=600)
         if done.returncode != 0:
             print(f"The update stopped: git {step[0]} failed. " + (done.stderr or done.stdout).strip()[:300],
                   flush=True)
@@ -2492,7 +2552,7 @@ def run_update(repo: str, git=_git, build=None, windows: bool = WINDOWS, install
             print(LAUNCHER_UPDATED, flush=True)
         changed = git(repo, "diff", "--quiet", before, after, "--", "d3d12").returncode != 0
         return rebuild_if_changed(changed, repo, build, windows)
-    pulled = git(repo, "pull", "--ff-only", timeout=600)
+    pulled = git_network(git, repo, "pull", "--ff-only", timeout=600)
     print((pulled.stdout + pulled.stderr).strip(), flush=True)
     if pulled.returncode != 0:
         if source_gone(pulled.stderr + pulled.stdout):
@@ -8466,9 +8526,18 @@ def run_gui() -> int:
                     if git_now:
                         os.makedirs(os.path.dirname(folder), exist_ok=True)
                         kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}
-                        cloned = subprocess.run(clone_command(git_now, folder, url, branch), capture_output=True,
-                                                text=True,
-                                                stdin=subprocess.DEVNULL, check=False, **kwargs)
+                        command = clone_command(git_now, folder, url, branch)
+
+                        def clone(args):
+                            return subprocess.run([command[0], *args], capture_output=True, text=True,
+                                                  stdin=subprocess.DEVNULL, check=False, **kwargs)
+
+                        def retried(line):
+                            print(line, flush=True)
+                            # A half-made folder from the first try would stop the second clone.
+                            if os.path.isdir(folder) and not is_mandy_repo(folder):
+                                shutil.rmtree(folder, ignore_errors=True)
+                        cloned = tls_retry(clone, command[1:], log=retried)
                         if cloned.returncode != 0:
                             raise GitCloneFailed((cloned.stderr or cloned.stdout or "git clone failed").strip()[-300:])
                     else:

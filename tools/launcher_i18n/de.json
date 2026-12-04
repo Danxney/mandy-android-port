@@ -540,5 +540,6 @@
   "Frame generation {n}x on a card of 8 GB or less can freeze the game: 2x is safer": "Bildgenerierung {n}x auf einer Karte mit 8 GB oder weniger kann das Spiel einfrieren: 2x ist sicherer",
   "The download failed.": "Der Download ist fehlgeschlagen.",
   "Git said: {detail}": "Git meldet: {detail}",
-  "The address could not be found: try another DNS (such as 1.1.1.1), or turn off your VPN or proxy.": "Die Adresse wurde nicht gefunden: Versuchen Sie einen anderen DNS-Server (etwa 1.1.1.1) oder schalten Sie VPN oder Proxy aus."
+  "The address could not be found: try another DNS (such as 1.1.1.1), or turn off your VPN or proxy.": "Die Adresse wurde nicht gefunden: Versuchen Sie einen anderen DNS-Server (etwa 1.1.1.1) oder schalten Sie VPN oder Proxy aus.",
+  "Your antivirus's HTTPS/web scanning, a VPN or a proxy may be blocking Git: turn it off for a moment and try again.": "Die HTTPS-/Web-Prüfung Ihres Virenscanners, ein VPN oder ein Proxy blockiert Git womöglich: Schalten Sie sie kurz aus und versuchen Sie es erneut."
 }

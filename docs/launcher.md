@@ -96,6 +96,15 @@ fails, the window keeps its line on the kind of error (no connection, server bus
 ... port 443`, `SSL certificate problem: ...`), without your user folder or any password in a URL and at most 120
 characters; a name that does not resolve also gets a hint: another DNS, or the VPN or proxy turned off.
 
+**Windows TLS (schannel) errors.** Git for Windows uses Windows' own TLS by default, which antivirus HTTPS scanning, a
+VPN or a proxy can break (`schannel: ... SEC_E_INVALID_TOKEN`, `failed to receive handshake`). When the first
+download's `git clone` or Update Mandy's `fetch`, `pull` or `ls-remote` fails that way, the launcher runs the same
+command once more with `-c http.sslBackend=openssl` (Git's own TLS) and says so in one line; for
+`CRYPT_E_NO_REVOCATION_CHECK` (the certificate's revocation list cannot be reached) the retry is
+`-c http.schannelCheckRevoke=false`. Only that one command gets the option: your global Git configuration is never
+changed. If the retry fails too, the error says what Git said and that the antivirus's HTTPS scanning, a VPN or a
+proxy may be blocking Git.
+
 **The desktop shortcut** (from the repository only; Mandy Setup makes the installed app's). Once, when the desktop
 has no `Mandy.lnk`, the launcher asks **Add a Mandy shortcut to your desktop?** (Add, or No thanks: kept as
 `shortcut_offered`). The shortcut starts `Launcher.bat` in the repository, its console minimized, with Mandy's icon

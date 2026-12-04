@@ -3801,6 +3801,116 @@ class SourceGoneTests(unittest.TestCase):
         self.assertEqual(launcher.git_error_hint("Failed to connect to git.leonida.now port 443"), "")
         self.assertEqual(launcher.git_error_hint(""), "")
 
+    SCHANNEL_ERRORS = (
+        "fatal: unable to access 'https://git.leonida.now/leonida/mandy.git/': schannel: next "
+        "InitializeSecurityContext failed: SEC_E_INVALID_TOKEN (0x80090308) - The token supplied to the function is "
+        "invalid",
+        "fatal: unable to access 'https://git.leonida.now/leonida/mandy.git/': schannel: failed to receive handshake, "
+        "SSL/TLS connection failed",
+        "fatal: unable to access 'https://git.leonida.now/leonida/mandy.git/': schannel: next "
+        "InitializeSecurityContext failed: SEC_E_ILLEGAL_MESSAGE (0x80090326) - This error usually occurs when a fatal "
+        "SSL/TLS alert is received (e.g. handshake failed).",
+    )
+    REVOCATION_ERRORS = (
+        "fatal: unable to access 'https://git.leonida.now/leonida/mandy.git/': schannel: next "
+        "InitializeSecurityContext failed: Unknown error (0x80092012) - The revocation function was unable to check "
+        "revocation for the certificate.",
+        "fatal: unable to access 'https://git.leonida.now/x.git/': schannel: next InitializeSecurityContext failed: "
+        "CRYPT_E_NO_REVOCATION_CHECK (0x80092012) - The revocation function was unable to check revocation for the "
+        "certificate.",
+    )
+
+    def test_tls_retry_option_by_error(self):
+        for text in self.SCHANNEL_ERRORS:
+            self.assertEqual(launcher.tls_retry_option(text), "http.sslBackend=openssl", text)
+        for text in self.REVOCATION_ERRORS:
+            self.assertEqual(launcher.tls_retry_option(text), "http.schannelCheckRevoke=false", text)
+        for text in ("fatal: unable to access 'https://x/': SSL certificate problem: unable to get local issuer "
+                     "certificate", "fatal: unable to access 'https://x/': Could not resolve host: x",
+                     "fatal: early EOF", ""):
+            self.assertIsNone(launcher.tls_retry_option(text), text)
+
+    @staticmethod
+    def _runner(results):
+        calls = []
+
+        def run(args):
+            calls.append(tuple(args))
+            code, err = results[len(calls) - 1]
+            return subprocess.CompletedProcess(args, code, "", err)
+        return run, calls
+
+    def test_tls_retry_adds_the_option_once(self):
+        for text, option in ((self.SCHANNEL_ERRORS[0], "http.sslBackend=openssl"),
+                             (self.REVOCATION_ERRORS[0], "http.schannelCheckRevoke=false")):
+            run, calls = self._runner([(128, text), (0, "")])
+            logged = []
+            done = launcher.tls_retry(run, ("clone", "--branch", "main", "u", "f"), log=logged.append)
+            self.assertEqual(done.returncode, 0)
+            self.assertEqual(calls, [("clone", "--branch", "main", "u", "f"),
+                                     ("-c", option, "clone", "--branch", "main", "u", "f")])
+            self.assertEqual(logged, [launcher.TLS_RETRY_NOTES[option]])
+        self.assertEqual(launcher.TLS_RETRY_NOTES["http.sslBackend=openssl"],
+                         "Windows TLS (schannel) refused the connection: retried with Git's own TLS (OpenSSL)")
+        # The retry fails on schannel too: not a third try, and the hint is said.
+        run, calls = self._runner([(128, self.SCHANNEL_ERRORS[0]), (128, self.SCHANNEL_ERRORS[1]), (0, "")])
+        logged = []
+        done = launcher.tls_retry(run, ("fetch",), log=logged.append)
+        self.assertEqual(done.returncode, 128)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(sum(1 for c in calls for a in c if a == "-c"), 1)
+        self.assertIn("antivirus", logged[-1])
+        # Success first time, or another error: no retry.
+        for results in ([(0, "")], [(128, "fatal: Could not resolve host: x")]):
+            run, calls = self._runner(results)
+            launcher.tls_retry(run, ("fetch",), log=self.fail)
+            self.assertEqual(len(calls), 1)
+
+    def test_tls_retry_never_touches_the_global_config(self):
+        seen = []
+
+        def git(repo, *args, **kw):
+            seen.append(args)
+            failed = "-c" not in args
+            return subprocess.CompletedProcess(args, 1 if failed else 0, "", self.SCHANNEL_ERRORS[0] if failed else "")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            done = launcher.git_network(git, "repo", "pull", "--ff-only", timeout=5)
+        self.assertEqual(done.returncode, 0)
+        self.assertEqual(seen, [("pull", "--ff-only"), ("-c", "http.sslBackend=openssl", "pull", "--ff-only")])
+        self.assertIn("retried with Git's own TLS", out.getvalue())
+        for args in seen:
+            self.assertNotIn("config", args)
+            self.assertNotIn("--global", args)
+        source = Path(launcher.__file__).read_text(encoding="utf-8")
+        self.assertNotIn('"config", "--global"', source)
+
+    def test_update_retries_a_schannel_pull(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.mkdir(os.path.join(tmp, ".git"))
+            pulls = []
+
+            def git(repo, *args, **kw):
+                if "pull" in args:
+                    pulls.append(args)
+                    if "-c" not in args:
+                        return subprocess.CompletedProcess(args, 1, "", self.SCHANNEL_ERRORS[0])
+                if args[:1] == ("rev-list",) and "--count" in args:
+                    return subprocess.CompletedProcess(args, 0, "1\n", "")
+                if args[:1] == ("merge-base",):
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return subprocess.CompletedProcess(args, 0, "", "")
+            with contextlib.redirect_stdout(io.StringIO()):
+                launcher.run_update(tmp, git, build=lambda *a, **k: 0, windows=False)
+            self.assertEqual(pulls, [("pull", "--ff-only"), ("-c", "http.sslBackend=openssl", "pull", "--ff-only")])
+
+    def test_schannel_hint_after_the_retry(self):
+        text = launcher.download_error_text(launcher.GitCloneFailed(self.SCHANNEL_ERRORS[0]))
+        lines = text.splitlines()
+        self.assertTrue(lines[1].startswith("Git said: schannel:"), lines)
+        self.assertLessEqual(len(lines[1]), len("Git said: ") + launcher.GIT_DETAIL_MAX)
+        self.assertIn("antivirus", lines[2])
+        self.assertIn("antivirus", launcher.git_error_hint(self.REVOCATION_ERRORS[1]))
+
     def test_update_says_the_source_is_gone_and_changes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.mkdir(os.path.join(tmp, ".git"))
