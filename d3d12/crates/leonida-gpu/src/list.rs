@@ -3769,9 +3769,10 @@ mod tests {
         }
 
         /// A 32-bit wait masks the value it reads and compares it with the
-        /// reference as the call gives it (`3`, equal here): the bytes above
-        /// the mask do not count. The call's engine is kept, up to the fourth;
-        /// one past it is the fourth.
+        /// reference as the call gives it, the reference itself not passed
+        /// through the mask (`3`, equal here): the bytes above the mask do not
+        /// count. The call's engine is kept, up to the fourth; one past it is
+        /// the fourth.
         #[test]
         fn a_narrow_wait_compares_the_value_through_the_calls_mask() {
             if !in_a_child!(
@@ -3784,22 +3785,40 @@ mod tests {
             let at = std::ptr::from_ref(&value) as usize;
             wait_value(std::ptr::null(), at as u64, 3, 0x34, 0xff, 2);
             wait_value(std::ptr::null(), at as u64, 3, 0x34, 0xff, 9);
+            // The reference keeps its own bits: only the value read is masked.
+            wait_value(std::ptr::null(), at as u64, 3, 0x134, 0xff, 2);
             let waits = the_kept_waits();
-            assert_eq!(waits.len(), 2, "both waits were kept");
+            assert_eq!(waits.len(), 3, "all three waits were kept");
             let wait = waits[0];
             assert_eq!(wait.place(), (at, 4), "the wait reads the call's address, four bytes");
             assert_eq!(wait.engine, 2, "the call's engine is kept");
             assert_eq!(wait.mask, 0xff, "the call's mask is kept");
             assert!(wait.holds_for(0x34), "the value itself meets the wait");
             assert!(wait.holds_for(0x134), "0x134 under a 0xff mask is 0x34");
-            assert!(wait.holds_for(0x1000_0134), "the bytes above 32 bits are not read");
+            assert!(
+                wait.holds_for(0x1000_0134),
+                "0x1000_0134 & 0xff is 0x34: it meets the wait through the call's mask, not through the 32-bit width"
+            );
             assert!(!wait.holds_for(0x135), "0x135 under a 0xff mask is 0x35");
             assert_eq!(waits[1].engine, 3, "an engine past the last known one is 'other'");
+            let unmasked = waits[2];
+            assert_eq!(unmasked.place(), (at, 4), "the third wait reads the same place");
+            assert_eq!(unmasked.mask, 0xff, "its mask is the call's");
+            assert!(
+                !unmasked.holds_for(0x134),
+                "the reference is not passed through the mask: 0x134 & 0xff is 0x34, which is not 0x134"
+            );
+            assert!(
+                !unmasked.holds_for(0x34),
+                "even 0x34 does not meet it: the reference kept 0x134, where a masked one would be 0x34"
+            );
         }
 
         /// A 64-bit wait is given no mask (`wait_value64` passes all ones) and
         /// compares unsigned: `0xffff_ffff_ffff_ffff` is above
-        /// `0xffff_ffff_ffff_fffe`; the engine at the last known one is kept.
+        /// `0xffff_ffff_ffff_fffe`, and `0x7fff_ffff_ffff_ffff` is below it —
+        /// a signed comparison would meet that one, i64::MAX against -2. The
+        /// engine at the last known one is kept.
         #[test]
         fn a_wide_wait_reads_no_mask_and_compares_unsigned() {
             if !in_a_child!(
@@ -3820,6 +3839,10 @@ mod tests {
             assert!(wait.holds_for(0xFFFF_FFFF_FFFF_FFFE), "all ones meets it, so no mask was applied");
             assert!(wait.holds_for(u64::MAX), "0xffff_ffff_ffff_ffff is above the reference, unsigned");
             assert!(!wait.holds_for(0xFFFF_FFFF_FFFF_FFFD), "0xfffd is below it");
+            assert!(
+                !wait.holds_for(0x7FFF_FFFF_FFFF_FFFF),
+                "0x7fff_ffff_ffff_ffff is below the reference, unsigned; signed, i64::MAX is above -2"
+            );
         }
 
         /// With `LEONIDA_LIST_VALUE_PRODUCERS=0`, a 32-bit wait takes neither
