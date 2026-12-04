@@ -17,11 +17,12 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
-    MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER, MEM_FREE,
+    MEM_IMAGE, MEM_MAPPED, MEM_PRESERVE_PLACEHOLDER, MEM_PRIVATE, MEM_RELEASE,
+    MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION,
+    MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3, MemExtendedParameterAddressRequirements,
+    PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc,
+    VirtualAlloc2, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -258,13 +259,24 @@ pub extern "system" fn XMemVirtualAlloc(
         if kind & MEM_COMMIT != 0 {
             commit_refused(size, "virtual memory", error);
         } else {
+            // An address range that is refused (ERROR_NOT_ENOUGH_MEMORY) holds no aligned free run
+            // of `size`: say how large the largest one is, to tell a fragmented range from a full one.
+            let largest = constrained.then(|| largest_free_in(lowest, highest));
             tracing::warn!(
                 size,
+                alignment = requirements.Alignment,
                 kind = format_args!("{kind:#x}"),
                 flags = format_args!("{flags:#x}"),
+                lowest = format_args!("{lowest:#x}"),
+                highest = format_args!("{highest:#x}"),
+                largest_free = format_args!("{largest:x?}"),
                 %error,
                 "XMemVirtualAlloc refused"
             );
+            // In the low 4 GiB, which nothing holds for the title (#3337): what fills it, once.
+            if constrained && flags & ADDRESS_32BIT != 0 {
+                log_low_window_once(lowest, highest);
+            }
         }
     }
     if base.is_null() {
@@ -298,6 +310,258 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// The largest run of free address space inside `lowest..=highest` among `regions` (base, size,
+/// free), in address order, as `(base, size)`; `None` with no free run. Regions are clamped to the
+/// bounds and free neighbours join.
+fn largest_free_run(
+    regions: impl Iterator<Item = (usize, usize, bool)>,
+    lowest: usize,
+    highest: usize,
+) -> Option<(usize, usize)> {
+    let mut best: Option<(usize, usize)> = None;
+    let mut run: Option<(usize, usize)> = None; // (start, end exclusive)
+    for (base, size, free) in regions {
+        let start = base.max(lowest);
+        let end = base.saturating_add(size).min(highest.saturating_add(1));
+        if !free || start >= end {
+            run = None;
+            continue;
+        }
+        let from = match run {
+            Some((from, last)) if last == start => from,
+            _ => start,
+        };
+        run = Some((from, end));
+        if best.is_none_or(|(_, len)| end - from > len) {
+            best = Some((from, end - from));
+        }
+    }
+    best
+}
+
+/// [`largest_free_run`] over the host's regions in `lowest..=highest` ([`host_regions`]).
+fn largest_free_in(lowest: usize, highest: usize) -> Option<(usize, usize)> {
+    let regions = host_regions(lowest, highest).map(|r| (r.base, r.size, r.state == MEM_FREE));
+    largest_free_run(regions, lowest, highest)
+}
+
+/// One region of the host's address space as `VirtualQuery` gives it: base, size, the base of
+/// the allocation it is part of, state (`MEM_FREE`, `MEM_RESERVE`, `MEM_COMMIT`) and type
+/// (`MEM_IMAGE`, `MEM_MAPPED`, `MEM_PRIVATE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Region {
+    base: usize,
+    size: usize,
+    allocation: usize,
+    state: u32,
+    kind: u32,
+}
+
+/// The host's regions from `lowest` to past `highest` (`VirtualQueryEx`, at most `MAX_REGIONS` of
+/// them: the walk is for a refusal's log, not a hot path).
+fn host_regions(lowest: usize, highest: usize) -> impl Iterator<Item = Region> {
+    const MAX_REGIONS: usize = 1 << 16;
+    let mut next = Some(lowest);
+    std::iter::from_fn(move || {
+        let at = next.filter(|&at| at <= highest)?;
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: the buffer and size describe a writable MEMORY_BASIC_INFORMATION.
+        let got = unsafe {
+            VirtualQueryEx(
+                GetCurrentProcess(),
+                at as *const c_void,
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if got == 0 {
+            next = None;
+            return None;
+        }
+        let base = info.BaseAddress as usize;
+        next = base.checked_add(info.RegionSize);
+        Some(Region {
+            base,
+            size: info.RegionSize,
+            allocation: info.AllocationBase as usize,
+            state: info.State,
+            kind: info.Type,
+        })
+    })
+    .take(MAX_REGIONS)
+}
+
+/// An allocation that takes room in a window: the base of the allocation, its part inside the
+/// window, how much of that is committed, and its type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Taken {
+    allocation: usize,
+    base: usize,
+    size: usize,
+    committed: usize,
+    kind: u32,
+}
+
+/// What fills `lowest..=highest`: its free runs (neighbours joined) and its allocations (the
+/// neighbouring regions of one allocation joined), each clamped to the bounds, in address order.
+fn window_map(
+    regions: impl Iterator<Item = Region>,
+    lowest: usize,
+    highest: usize,
+) -> (Vec<(usize, usize)>, Vec<Taken>) {
+    let mut free: Vec<(usize, usize)> = Vec::new();
+    let mut taken: Vec<Taken> = Vec::new();
+    // Whether the last region kept was free (its run may grow) or taken (its allocation may).
+    let mut last_free = None;
+    for r in regions {
+        let start = r.base.max(lowest);
+        let end = r.base.saturating_add(r.size).min(highest.saturating_add(1));
+        if start >= end {
+            continue;
+        }
+        let len = end - start;
+        if r.state == MEM_FREE {
+            match free.last_mut() {
+                Some((base, size)) if last_free == Some(true) && *base + *size == start => {
+                    *size += len;
+                }
+                _ => free.push((start, len)),
+            }
+            last_free = Some(true);
+        } else {
+            let committed = if r.state == MEM_COMMIT { len } else { 0 };
+            match taken.last_mut() {
+                Some(t)
+                    if last_free == Some(false)
+                        && t.allocation == r.allocation
+                        && t.base + t.size == start =>
+                {
+                    t.size += len;
+                    t.committed += committed;
+                }
+                _ => taken.push(Taken {
+                    allocation: r.allocation,
+                    base: start,
+                    size: len,
+                    committed,
+                    kind: r.kind,
+                }),
+            }
+            last_free = Some(false);
+        }
+    }
+    (free, taken)
+}
+
+/// The `n` largest of `items` by `size`, largest first (the lower address first among equals,
+/// as `items` are in address order).
+fn largest<T: Copy>(items: &[T], n: usize, size: impl Fn(&T) -> usize) -> Vec<T> {
+    let mut v = items.to_vec();
+    v.sort_by_key(|t| std::cmp::Reverse(size(t)));
+    v.truncate(n);
+    v
+}
+
+/// The name of a type of memory, as the log says it.
+fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        MEM_IMAGE => "image",
+        MEM_MAPPED => "mapped",
+        MEM_PRIVATE => "private",
+        _ => "?",
+    }
+}
+
+/// The log's lines for a window's map: the `n` largest free runs, then the `n` largest
+/// allocations with who holds them (`owner`: a module's file name, the title's own, or none).
+fn window_report(
+    free: &[(usize, usize)],
+    taken: &[Taken],
+    n: usize,
+    owner: impl Fn(&Taken) -> Option<String>,
+) -> Vec<String> {
+    let mib = |bytes: usize| bytes as f64 / MIB as f64;
+    let mut lines = Vec::new();
+    for (base, size) in largest(free, n, |r| r.1) {
+        lines.push(format!("free  {base:#011x} {:>9.1} MiB", mib(size)));
+    }
+    for t in largest(taken, n, |t| t.size) {
+        lines.push(format!(
+            "taken {:#011x} {:>9.1} MiB, {:.1} MiB committed, {} {}",
+            t.base,
+            mib(t.size),
+            mib(t.committed),
+            kind_name(t.kind),
+            owner(&t).as_deref().unwrap_or("-"),
+        ));
+    }
+    lines
+}
+
+/// The file name of the module or file mapped at `at` (`GetMappedFileNameW`; the name only, not
+/// its folders).
+fn mapped_file_name(at: usize) -> Option<String> {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    let mut name = [0u16; 512];
+    // SAFETY: the buffer and its length in characters describe `name`.
+    let len = unsafe {
+        K32GetMappedFileNameW(
+            GetCurrentProcess(),
+            at as *const c_void,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } as usize;
+    let path = String::from_utf16_lossy(&name[..len.min(name.len())]);
+    let file = path.rsplit('\\').next()?;
+    (!file.is_empty()).then(|| file.to_owned())
+}
+
+/// Says once in the log what fills the low window `lowest..=highest` when the title's 32-bit
+/// reservation there is refused (#3337: 185 MB refused with a 27.8 MiB free run left, on an
+/// RX 7800 XT, then the title stopped): its largest free runs and allocations, with committed
+/// bytes, type and owner (a module's file name, or the title's own 32-bit reservations). Only addresses,
+/// sizes and module names of this process. (After VIctory-SandBar's log of what lies around a
+/// heap that did not land, SandBar-developer/VIctory-SandBar c05de7d, GPL-3.0.)
+fn log_low_window_once(lowest: usize, highest: usize) {
+    const SHOWN: usize = 32;
+    static DONE: std::sync::Once = std::sync::Once::new();
+    DONE.call_once(|| {
+        let (free, taken) = window_map(host_regions(lowest, highest), lowest, highest);
+        let title = LOW_RESERVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // An image is named by its file first: a 32-bit reservation the title gave back may since
+        // hold a library (nothing leaves `LOW_RESERVATIONS`).
+        let owner = |t: &Taken| {
+            if t.kind == MEM_IMAGE || t.kind == MEM_MAPPED {
+                mapped_file_name(t.base)
+            } else if title
+                .iter()
+                .any(|&(at, size)| t.base.wrapping_sub(at) < size)
+            {
+                Some("title's 32-bit reservation".to_owned())
+            } else {
+                None
+            }
+        };
+        tracing::warn!(
+            lowest = format_args!("{lowest:#x}"),
+            highest = format_args!("{highest:#x}"),
+            free_mb = free.iter().map(|r| r.1).sum::<usize>() >> 20,
+            free_runs = free.len(),
+            taken_mb = taken.iter().map(|t| t.size).sum::<usize>() >> 20,
+            allocations = taken.len(),
+            "the title's low window when its 32-bit reservation was refused (its largest {SHOWN} \
+             free runs and allocations follow; said once)"
+        );
+        for line in window_report(&free, &taken, SHOWN, owner) {
+            tracing::warn!("low window: {line}");
+        }
+    });
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -2533,6 +2797,177 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn largest_free_run_clamps_and_joins() {
+        let r = [
+            (0, 10, true),
+            (10, 5, false),
+            (15, 20, true),
+            (35, 10, true),
+            (45, 100, false),
+        ];
+        assert_eq!(largest_free_run(r.into_iter(), 0, 200), Some((15, 30)));
+        // Bounds cut the regions; the run starting before them counts from the bound.
+        assert_eq!(largest_free_run(r.into_iter(), 5, 19), Some((5, 5)));
+        assert_eq!(largest_free_run([(0, 8, false)].into_iter(), 0, 7), None);
+        assert_eq!(largest_free_run(std::iter::empty(), 0, 7), None);
+    }
+
+    fn region(base: usize, size: usize, allocation: usize, state: u32, kind: u32) -> Region {
+        Region {
+            base,
+            size,
+            allocation,
+            state,
+            kind,
+        }
+    }
+
+    /// The low window's map: free neighbours join, the regions of one allocation join (reserved
+    /// and committed parts alike), two allocations side by side stay two, and the bounds cut.
+    #[test]
+    fn window_map_joins_runs_and_allocations_and_clamps() {
+        let regions = [
+            region(0, 0x10_0000, 0, MEM_FREE, 0),
+            region(0x10_0000, 0x1_0000, 0x10_0000, MEM_COMMIT, MEM_IMAGE),
+            region(0x11_0000, 0x3_0000, 0x10_0000, MEM_RESERVE, MEM_IMAGE),
+            region(0x14_0000, 0x2_0000, 0x14_0000, MEM_RESERVE, MEM_PRIVATE),
+            region(0x16_0000, 0x1_0000, 0, MEM_FREE, 0),
+            region(0x17_0000, 0x9_0000, 0, MEM_FREE, 0),
+            region(0x20_0000, 0x100_0000, 0x20_0000, MEM_COMMIT, MEM_MAPPED),
+        ];
+        let (free, taken) = window_map(regions.into_iter(), 0x8_0000, 0x27_ffff);
+        assert_eq!(free, vec![(0x8_0000, 0x8_0000), (0x16_0000, 0xa_0000)]);
+        assert_eq!(
+            taken,
+            vec![
+                Taken {
+                    allocation: 0x10_0000,
+                    base: 0x10_0000,
+                    size: 0x4_0000,
+                    committed: 0x1_0000,
+                    kind: MEM_IMAGE,
+                },
+                Taken {
+                    allocation: 0x14_0000,
+                    base: 0x14_0000,
+                    size: 0x2_0000,
+                    committed: 0,
+                    kind: MEM_PRIVATE,
+                },
+                Taken {
+                    allocation: 0x20_0000,
+                    base: 0x20_0000,
+                    size: 0x8_0000,
+                    committed: 0x8_0000,
+                    kind: MEM_MAPPED,
+                },
+            ]
+        );
+        assert_eq!(window_map(std::iter::empty(), 0, 0xffff), (vec![], vec![]));
+        // One allocation on both sides of a free run stays two entries.
+        let split = [
+            region(0, 0x1_0000, 0, MEM_RESERVE, MEM_PRIVATE),
+            region(0x1_0000, 0x1_0000, 0, MEM_FREE, 0),
+            region(0x2_0000, 0x1_0000, 0, MEM_RESERVE, MEM_PRIVATE),
+        ];
+        let (free, taken) = window_map(split.into_iter(), 0, 0x2_ffff);
+        assert_eq!(free, vec![(0x1_0000, 0x1_0000)]);
+        assert_eq!(
+            taken.iter().map(|t| (t.base, t.size)).collect::<Vec<_>>(),
+            vec![(0, 0x1_0000), (0x2_0000, 0x1_0000)]
+        );
+    }
+
+    /// The report: the largest first, at most `n` of each, the lower address first among equals,
+    /// and the owner said (or `-`).
+    #[test]
+    fn window_report_lists_the_largest_with_their_owner() {
+        let free = [
+            (0x1_0000, 0x10_0000),
+            (0x40_0000, 0x1bc_cccc),
+            (0x300_0000, 0x10_0000),
+        ];
+        let taken = [
+            Taken {
+                allocation: 0x100_0000,
+                base: 0x100_0000,
+                size: 0xb90_0000,
+                committed: 0,
+                kind: MEM_PRIVATE,
+            },
+            Taken {
+                allocation: 0x7000_0000,
+                base: 0x7000_0000,
+                size: 0x20_0000,
+                committed: 0x20_0000,
+                kind: MEM_IMAGE,
+            },
+            Taken {
+                allocation: 0x8000_0000,
+                base: 0x8000_0000,
+                size: 0x1_0000,
+                committed: 0x1_0000,
+                kind: MEM_MAPPED,
+            },
+        ];
+        let owner = |t: &Taken| match t.kind {
+            MEM_IMAGE => Some("driver.dll".to_owned()),
+            MEM_PRIVATE => Some("title's 32-bit reservation".to_owned()),
+            _ => None,
+        };
+        let lines = window_report(&free, &taken, 2, owner);
+        assert_eq!(
+            lines,
+            vec![
+                "free  0x000400000      27.8 MiB",
+                "free  0x000010000       1.0 MiB",
+                "taken 0x001000000     185.0 MiB, 0.0 MiB committed, private title's 32-bit reservation",
+                "taken 0x070000000       2.0 MiB, 2.0 MiB committed, image driver.dll",
+            ]
+        );
+        let lines = window_report(&free, &taken, 8, |_| None);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(
+            lines[5],
+            "taken 0x080000000       0.1 MiB, 0.1 MiB committed, mapped -"
+        );
+        assert!(window_report(&[], &[], 32, |_| None).is_empty());
+    }
+
+    /// A walk of this process's low 4 GiB covers it whole: its free runs and allocations add up
+    /// to the window, none overlap, and the report says at most 32 of each.
+    #[test]
+    fn the_hosts_low_window_is_mapped_whole() {
+        let (lowest, highest) = address_range(ADDRESS_32BIT);
+        let (free, taken) = window_map(host_regions(lowest, highest), lowest, highest);
+        let mut parts: Vec<(usize, usize)> = free
+            .iter()
+            .copied()
+            .chain(taken.iter().map(|t| (t.base, t.size)))
+            .collect();
+        parts.sort_unstable();
+        let mut at = lowest;
+        for (base, size) in parts {
+            assert_eq!(base, at, "the parts follow one another");
+            at = base + size;
+        }
+        assert_eq!(at, highest + 1);
+        assert!(taken.iter().all(|t| t.committed <= t.size));
+        assert!(window_report(&free, &taken, 32, |_| None).len() <= 64);
+    }
+
+    /// The process's own image is named by its file name only, with no folders.
+    #[test]
+    fn mapped_file_name_is_the_file_name_only() {
+        let at = mapped_file_name as *const () as usize;
+        let name = mapped_file_name(at).expect("our own image is mapped");
+        assert!(!name.contains('\\') && !name.is_empty(), "{name}");
+        assert!(name.to_ascii_lowercase().ends_with(".exe"), "{name}");
+        // A free address has no file.
+        assert_eq!(mapped_file_name(0x1_0000 - 0x1000), None);
+    }
 
     const G: usize = 1 << 30;
 
