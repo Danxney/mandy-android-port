@@ -1646,19 +1646,33 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// Slots of a queue's table: the console's has 38 (0 to 37), so a call to the last two lands on a
+/// method of ours and not past the table.
+const QUEUE_SLOTS: usize = 38;
+
+/// `WaitX(fence, value, options)`: the wait with the options of the top of the pipe, which a queue
+/// that runs what it is given in order has no use for: it is the queue's wait.
+extern "system" fn wait_x(this: This, fence: This, value: u64, _options: *const ()) -> HRESULT {
+    wait(this, fence, value)
+}
+
+const fn queue_table(newer: bool) -> [*const (); QUEUE_SLOTS] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, QUEUE_SLOTS>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
+    if newer {
+        // 36 (live debug) stays the logged failure of the missing methods.
+        f[37] = wait_x as *const ();
+    }
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1730,6 +1744,32 @@ mod tests {
         assert_eq!(old[14], new[16]); // signal 0x70 → 0x80
         assert_eq!(old[30], new[32]); // present 0xf0 → 0x100
         assert_eq!(new[35], execute_x as *const ()); // 0x118
+    }
+
+    /// The last two slots of a newer queue (36, 37) are in the table: a call to either lands on a
+    /// method, 37 being the wait, 36 the logged failure. Red before: the table had 36 slots.
+    #[test]
+    fn newer_queues_have_the_slots_36_and_37() {
+        let table = queue_table(true);
+        assert_eq!(table.len(), 38);
+        assert_eq!(FUNCTIONS.0.len(), 38);
+        assert_eq!(NEWER_FUNCTIONS.0.len(), 38);
+        assert_eq!(table[37], wait_x as *const ());
+        let (live_debug, wait_options): (
+            extern "system" fn(This) -> HRESULT,
+            extern "system" fn(This, This, u64, *const ()) -> HRESULT,
+        ) =
+            // SAFETY: the slots hold methods of these shapes.
+            unsafe {
+                (
+                    std::mem::transmute::<*const (), extern "system" fn(This) -> HRESULT>(table[36]),
+                    std::mem::transmute::<*const (), extern "system" fn(This, This, u64, *const ()) -> HRESULT>(table[37]),
+                )
+            };
+        let null = std::ptr::null();
+        assert_eq!(live_debug(null), object::E_NOTIMPL);
+        // The wait of a null fence is refused as the queue's wait refuses it.
+        assert_eq!(wait_options(null, null, 1, std::ptr::null()), E_INVALIDARG);
     }
 
     #[test]
