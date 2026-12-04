@@ -152,6 +152,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_BAKE_AHEAD` | see the code | yes |  | yes | `leonida-gpu/draw.rs` | ...e air, waiting for the uploads and showing the slots then (`LEONIDA_BAKE_AHEAD=1`, or by turns with `LEONIDA_AB`; off by default).... |
 | `LEONIDA_BAKE_EXACT` | see the code |  |  |  | `leonida-gpu/draw.rs` | Whether a draw of the title's bake finds the textures it picks by index as title memory has them at that moment (`LEONIDA_BAKE_EXACT=0`: as the pass leaves them, as before). |
 | `LEONIDA_BAKE_TEXTURES_MS` | see the code |  |  |  | `leonida-gpu/draw.rs` | ...ay take just before a draw of the title's decoration bake (`LEONIDA_BAKE_TEXTURES_MS`, 1500; 0: nothing special).... |
+| `LEONIDA_BARRIER_CONSOLE_FLAGS` | on, `0` turns it off | yes |  |  | `leonida-gpu/list.rs` | `LEONIDA_BARRIER_CONSOLE_FLAGS=0` passes the flags on again (the earlier behaviour). |
 | `LEONIDA_BARRIER_MERGE` | off unless set and not `0` | yes |  | yes | `leonida-gpu/draw.rs` +1 | ... no command since that can write through unordered access (`LEONIDA_BARRIER_MERGE=1`; off by default; `LEONIDA_AB` can name it).... |
 | `LEONIDA_BARRIER_TEST` | see the code |  |  |  | `leonida-gpu/copystat.rs` +2 | Whether an experiment on barriers is on (`LEONIDA_BARRIER_TEST`): bit 0 for `groups` (the title's barrier groups record no wait for earlier shader writes), bit 1 for `indirect` (the pass that bounds an indirect command r... |
 | `LEONIDA_BARRIER_WAITS` | on, `0` turns it off | yes |  | yes | `leonida-gpu/copystat.rs` | `LEONIDA_AB=&lt;s&gt;,LEONIDA_BARRIER_WAITS` (off: both kinds of waits left out, as `both`). |
@@ -202,6 +203,8 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_COMPARE_ON_SENDER` | off unless set and not `0` | yes |  |  | `leonida-gpu/host.rs` | Whether the compare of a submission sent ahead is recorded by the sender thread (`LEONIDA_COMPARE_ON_SENDER=1`, off by default; only where submissions are sent ahead by the sender thread, [`Host::send_late`], which sends... |
 | `LEONIDA_COMPILER_GUARD` | see the code |  |  |  | `leonida-gpu/pipeline/guard.rs` | `LEONIDA_COMPILER_GUARD=0` leaves the crash uncaught, as before. |
 | `LEONIDA_COMPOSE_NAN` | see the code |  |  |  | `leonida-gpu/compose.rs` | A clamp to [0,1] that is safe for NaN and infinity (CLEAN, set when the pass is made from LEONIDA_COMPOSE_NAN): saturate() makes a NaN 0, which showed as black specks and a black sun where the upscaler or frame generatio... |
+| `LEONIDA_CONSOLE_SAMPLER_COMPARE_ALL` | off unless set and not `0` | yes |  |  | `leonida-gpu/sampler.rs` | ...6 to 8 fall back to `CLAMP` and the flag word is not read; `LEONIDA_CONSOLE_SAMPLER_COMPARE_ALL=1` makes never and always comparison samplers too, which stays off until a run shows these functions on samplers that are co... |
+| `LEONIDA_CONSOLE_SAMPLER_WORDS` | on, `0` turns it off | yes |  |  | `leonida-gpu/sampler.rs` | What of the console's sampler words the host description follows (`LEONIDA_CONSOLE_SAMPLER_WORDS=0` gives back the old description: the address modes 6 to 8 fall back to `CLAMP` and the flag word is not read; `LEONIDA_CO... |
 | `LEONIDA_CONSTANTS_ONCE` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` +1 | ... whose slots any other table showing the same bytes joins (`LEONIDA_CONSTANTS_ONCE`).... |
 | `LEONIDA_CONSTANT_MARKS` | see the code |  |  |  | `leonida-gpu/shader_cache.rs` +1 | `LEONIDA_CONSTANT_MARKS=1` turns it on. |
 | `LEONIDA_CONSTANT_SLOT_INLINE` | off unless set and not `0` | yes |  |  | `leonida-gpu/host.rs` |  |
@@ -218,7 +221,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_COPY_SCOPED` | see the code | yes | yes | yes | `leonida-gpu/host.rs` +1 | ...t its place and wherever else the title shows their pages (`LEONIDA_COPY_SCOPED=1`; off by default; `LEONIDA_AB` can name it).... |
 | `LEONIDA_CROSS_COPY` | see the code | yes |  | yes | `leonida-gpu/host/cross.rs` | Leonida: copies in the card's memory that a submission refreshes while a flight in the air writes the same title memory through another copy of it (`LEONIDA_CROSS_COPY`, on by default; `0` off; `LEONIDA_AB` can name it). |
 | `LEONIDA_CROSS_PC` | see the code |  |  |  | `leonida-gpu/host/cross.rs` | With `LEONIDA_CROSS_PC=0` only copies whose both sides are in the card's memory. |
-| `LEONIDA_CUT_WAITS` | see the code |  |  |  | `leonida-gpu/queue.rs` | `LEONIDA_CUT_WAITS=0` holds whole lists, as before. |
+| `LEONIDA_CUT_WAITS` | see the code |  |  |  | `leonida-gpu/list.rs` +1 | The parent runs `test` (its name in the harness) in a child test process with `settings` and `LEONIDA_CUT_WAITS=0` — a wait is kept in `VALUE_WAITS` only when lists are not cut at it — and fails with the child's output i... |
 | `LEONIDA_CUT_WRITES` | see the code |  |  |  | `leonida-gpu/list.rs` | The title wrote a value at the bottom of the pipe (not a timestamp, not a query result): listed (diagnostics), and with `LEONIDA_CUT_WRITES=1` the host list is cut right behind it, so that the value is stored when the ca... |
 | `LEONIDA_D3D12_BACKGROUND` | see the code |  |  | yes | `leonida-gpu/host.rs` | `LEONIDA_D3D12_BACKGROUND`: the driver's background shader work is off by default on NVIDIA cards when Windows Developer Mode is already on, `0` switches it off on any card, `1` keeps it (another value counts as unset). |
 | `LEONIDA_D3D12_DEBUG` | off unless set and not `0` |  |  |  | `leonida-gpu/host.rs` +7 | With `LEONIDA_D3D12_DEBUG` set (diagnostics builds): the debug layer's messages. |
@@ -266,6 +269,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_FAST_CORES` | see the code |  |  |  | `leonida-gpu/cores.rs` | `LEONIDA_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for one by one; 2 (the default): the threads they share their work with too; 3: those that work beside the rest as well (lists translated, descriptors... |
 | `LEONIDA_FAULT_BOOK` | see the code |  |  |  | `leonida-gpu/faultbook.rs` | A book of the title's write faults on guarded view memory (`LEONIDA_FAULT_BOOK=&lt;file&gt;`; builds with diagnostics): which block, when in the frame, what it waited for, and what else happened to the block (taken by a refres... |
 | `LEONIDA_FAULT_BOOK_AT` | see the code |  |  |  | `leonida-gpu/faultbook.rs` | ...efresh, asked about), for 40 frames from each of the times `LEONIDA_FAULT_BOOK_AT` gives (seconds after the start; 150,210,270 unless given).... |
+| `LEONIDA_FENCE_BLOCK` | on, `0` turns it off | yes |  |  | `leonida-gpu/fence.rs` | `LEONIDA_FENCE_BLOCK=0` gives back what was before: fail at once (or after 250 ms when submissions are `late`). |
 | `LEONIDA_FENCE_CHECK` | see the code |  |  |  | `leonida-gpu/host.rs` | `LEONIDA_FENCE_CHECK=0`: goes on, as before. |
 | `LEONIDA_FETCH_CHECK` | see the code |  | yes | yes | `leonida-gpu/host/menu.rs` +3 | Pieces of card copies that came down while a later flight was writing them (`LEONIDA_FETCH_CHECK`, with `LEONIDA_RELAY_COPY`). |
 | `LEONIDA_FG_GBUFFER` | see the code |  |  | yes | `leonida-gpu/fg.rs` +1 | Whether the G-buffer pass's depth and velocity targets are frame generation's inputs where no upscale hands any over (`LEONIDA_FG_GBUFFER=0`: not, as before). |
@@ -283,7 +287,9 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_FPS_CAP` | see the code |  |  |  | `leonida-gpu/frame.rs` +6 | What `LEONIDA_FPS_CAP` says, read as `crate::frame` reads it. |
 | `LEONIDA_FPS_LINE` | see the code |  |  |  | `leonida-gpu/host/menu.rs` | Whether the frame-rate line is shown at the top while the menu is closed (`LEONIDA_FPS_LINE=0`: not; the menu changes it). |
 | `LEONIDA_FRAME_GEN` | see the code |  | yes | yes | `leonida-gpu/dlss.rs` +4 | `LEONIDA_FRAME_GEN=2\|3\|4` (frames shown per rendered one; unset or 1: off) with the SDK's signed DLLs in `LEONIDA_STREAMLINE_DIR` (sl.interposer, sl.common, sl.dlss_g, sl.reflex, sl.pcl, nvngx_dlssg). |
+| `LEONIDA_FRAME_HANDLES` | on, `0` turns it off | yes |  |  | `leonida-gpu/frame.rs` | The handles the title lists are set once, at the next tick of the kind (`LEONIDA_FRAME_HANDLES=0`: ignored, as before); they are not kept after (a handle the title closed may be another object's by then). |
 | `LEONIDA_FRAME_PEEK` | see the code |  |  |  | `leonida-gpu/draw.rs` | With `peek` the shared word is read first and written only when the frame changed (`LEONIDA_FRAME_PEEK=0`: swapped at every ask, as before). |
+| `LEONIDA_FRAME_PERIOD_LOG` | on, `0` turns it off | yes |  |  | `leonida-gpu/frame.rs` | Its meaning is not measured (it may be a divisor of the rate: 30 a second as a period of 2 at 60 Hz), so it is only logged, once per value (`LEONIDA_FRAME_PERIOD_LOG=0` does not). |
 | `LEONIDA_FRAME_TIMES` | see the code |  |  | yes | `leonida-gpu/capture.rs` +1 | Leonida: with `LEONIDA_FRAME_TIMES=&lt;file&gt;`, every present's number and time (microseconds since 1970) as a line `&lt;frame&gt; &lt;us&gt;`, written a second's worth at a time: the frame-rate line gives averages over five seconds, an... |
 | `LEONIDA_FRONTS_LEAN` | on, `0` turns it off | yes |  | yes | `leonida-gpu/host.rs` | ... thread ([`fronts_let_go`]), not on the submitting thread (`LEONIDA_FRONTS_LEAN=0`: as before; `LEONIDA_AB` can turn it on and off while the title runs).... |
 | `LEONIDA_FSR_FRAMEGEN` | see the code |  | yes |  | `leonida-gpu/fsr.rs` +4 | ... tree's presenter and to the inputs [`crate::fg`] keeps. - `LEONIDA_FSR_FRAMEGEN=1` at the start: the presenter's swap chain is FidelityFX's frame interpolation swap chain, and each present is told the depth and motion v... |
@@ -376,7 +382,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_LIST_LOCK_FAST` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor.rs` +1 | `LEONIDA_LIST_LOCK_FAST=0` takes the locks as before; by turns under A/B (the table is published either way, so a reader finds all of it whenever this comes on). |
 | `LEONIDA_LIST_POOL` | see the code |  |  |  | `leonida-gpu/list.rs` | Whether host lists that have run are used again (on by default; `LEONIDA_LIST_POOL=0`: each is made new and thrown away, as before). |
 | `LEONIDA_LIST_SLOTS` | see the code |  |  |  | `leonida-gpu/draw.rs` | For the frame listing, after a draw whose shader `LEONIDA_LIST_SLOTS` names: the heap slots it will pick textures from by index, and what the title and the host hold there (one `~slot` line each), with the words they wer... |
-| `LEONIDA_LIST_VALUE_PRODUCERS` | see the code |  |  | yes | `leonida-gpu/host.rs` +2 | `LEONIDA_LIST_VALUE_PRODUCERS=0` is as before: those methods are only seen, a wait takes no mask. |
+| `LEONIDA_LIST_VALUE_PRODUCERS` | see the code |  |  | yes | `leonida-gpu/host.rs` +2 | `call.mask` and `call.engine` are the call's own arguments; with `LEONIDA_LIST_VALUE_PRODUCERS=0` they are not read (no mask, engine unknown). |
 | `LEONIDA_LIST_VIEWS` | on, `0` turns it off | yes |  |  | `leonida-gpu/descriptor/host.rs` | Whether a list makes a view its tables hold once (`LEONIDA_LIST_VIEWS=0`: for every table). |
 | `LEONIDA_MAPPED_BY_PAGE` | see the code |  |  |  | `leonida-gpu/texture.rs` | ... pass over the heap's views at 90-160 ms a frame (run 81). `LEONIDA_MAPPED_BY_PAGE=1`: by page.... |
 | `LEONIDA_MAPPED_BY_VIEWS` | see the code |  |  |  | `leonida-gpu/texture.rs` | `LEONIDA_MAPPED_BY_VIEWS=0`: the host is asked, as before. |
@@ -722,6 +728,7 @@ every pull request changes is a merge conflict for all the others. One name, one
 | `LEONIDA_CVT_SATURATE` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_CVT_SATURATE=0` restores the old lowering. |
 | `LEONIDA_DESC_WHY` | see the code |  |  |  | `leonida-shader/emit/lower.rs` |  |
 | `LEONIDA_DIV_FIXUP_ZERO_FIRST` | see the code |  |  |  | `leonida-shader/emit/lower.rs` | `LEONIDA_DIV_FIXUP_ZERO_FIRST=0` restores the old lowering. |
+| `LEONIDA_GFX_SPILL_PTR` | see the code |  |  |  | `leonida-shader/spill.rs` | `LEONIDA_GFX_SPILL_PTR=&lt;sgpr&gt;`: arms the graphics rewrite ([`graphics_user_data`]); the SGPR number (`s&lt;n&gt;`, `s&lt;n+1&gt;`) where a graphics program finds the address of its overflow memory. |
 | `LEONIDA_GROUP_SYNC` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | `LEONIDA_GROUP_SYNC`: - unset or `2`: every barrier waits, as before. - `1`: the title's `s_barrier` waits only in a block every lane runs, in a program no lane can be cut out of at the iteration limit. - `0`: no barrier... |
 | `LEONIDA_HDR_CLAMP` | see the code |  |  |  | `leonida-shader/emit/lower.rs` +1 | Whether the float colours a pixel program writes are held to what every HDR format of the console can hold, [-65024, 65024] (on; `LEONIDA_HDR_CLAMP=0`: written as they are, as before). |
 | `LEONIDA_HOST_FLOAT` | see the code |  |  | yes | `leonida-shader/emit/mod.rs` | `LEONIDA_HOST_FLOAT`: a set of those bits (decimal or `0x` hex); unset: [`HOST_FLOAT_DEFAULT`], `0` none (the forms spelled out for every host, as before). |
@@ -802,6 +809,7 @@ Read by test code alone, or made up by it, one per line:
 - `LEONIDA_TEST_WARM_CHILD`
 - `LEONIDA_TILES_TEST_CARD`
 - `LEONIDA_TRAP_LOG`
+- `LEONIDA_WAIT_TEST_CHILD`
 - `LEONIDA_XMA_REFERENCE`
 - `LEONIDA_XMA_STREAMS`
 
