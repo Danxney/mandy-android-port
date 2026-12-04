@@ -236,20 +236,38 @@ static PENDING_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 /// ours that does it (made at the first).
 fn arm_handles(kind: u32, handles: Vec<usize>) {
     static WORKER: std::sync::Once = std::sync::Once::new();
+    static WORKER_MADE: AtomicBool = AtomicBool::new(false);
     let (_, until) = next_tick(kind);
     WORKER.call_once(|| {
         let made = std::thread::Builder::new()
             .name("frame-handles".into())
             .spawn(set_when_due);
-        if made.is_err() {
-            tracing::warn!("frame handles: no thread to set them");
+        match made {
+            Ok(_) => WORKER_MADE.store(true, Ordering::Relaxed),
+            Err(e) => {
+                tracing::warn!(%e, "frame handles: no thread to set them; they are left alone")
+            }
         }
     });
+    enqueue(
+        WORKER_MADE.load(Ordering::Relaxed),
+        Instant::now() + until,
+        handles,
+    );
+}
+
+/// Queues `handles` for the worker; with no worker nothing is queued (it
+/// would only grow), and the handles are left alone, as before.
+fn enqueue(worker: bool, at: Instant, handles: Vec<usize>) -> bool {
+    if !worker {
+        return false;
+    }
     PENDING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((Instant::now() + until, handles));
+        .push((at, handles));
     PENDING_MOVED.notify_one();
+    true
 }
 
 fn set_when_due() {
@@ -588,6 +606,15 @@ mod tests {
     /// A title's block: count, handles, and the field after them (not read).
     fn block_of(handles: &[usize]) -> Vec<u64> {
         vec![handles.len() as u64, handles.as_ptr() as u64, 0]
+    }
+
+    #[test]
+    fn nothing_is_queued_without_a_worker() {
+        // A handle value of its own, found in no other test.
+        let mine = 0x7f7f_0001usize;
+        assert!(!enqueue(false, Instant::now(), vec![mine]));
+        let has = |h: usize| PENDING.lock().unwrap().iter().any(|(_, v)| v.contains(&h));
+        assert!(!has(mine));
     }
 
     #[test]
