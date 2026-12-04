@@ -255,8 +255,9 @@ pub(crate) const COALESCE_SLOTS: u64 = 64;
 /// whose start is not a multiple of `step` has a record across a page's start,
 /// and such a record, like one across a page's end, is a part of its own, so a
 /// page that cannot be read does not take its neighbour's records with it. A
-/// record two pages both hold is one part. Slots past `mirrored_count` and
-/// bytes outside `[start, end)` are left out.
+/// record two pages both hold is one part. `pages` are aligned on `page_size`
+/// (the watch's pages are). Slots past `mirrored_count` and bytes outside
+/// `[start, end)` are left out.
 pub(crate) fn plan_parts(start: u64, end: u64, step: u64, mirrored_count: u32, runs: &[(u32, u32)], pages: &[usize], page_size: usize) -> Vec<(usize, usize, bool)> {
     let mirrored = u64::from(mirrored_count);
     // (first slot, past the last slot, a fallback page)
