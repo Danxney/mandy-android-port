@@ -537,5 +537,8 @@
   "{key} was on {action}: moved here.": "{key} estaba en {action}: movida aquí.",
   "{key} was on {action}: swapped, {action} now has {old}.": "{key} estaba en {action}: intercambiadas, {action} ahora tiene {old}.",
   "{key}: free": "{key}: libre",
-  "Frame generation {n}x on a card of 8 GB or less can freeze the game: 2x is safer": "Generación de fotogramas {n}x en una tarjeta de 8 GB o menos puede congelar el juego: 2x es más seguro"
+  "Frame generation {n}x on a card of 8 GB or less can freeze the game: 2x is safer": "Generación de fotogramas {n}x en una tarjeta de 8 GB o menos puede congelar el juego: 2x es más seguro",
+  "The download failed.": "La descarga ha fallado.",
+  "Git said: {detail}": "Git dijo: {detail}",
+  "The address could not be found: try another DNS (such as 1.1.1.1), or turn off your VPN or proxy.": "No se encontró la dirección: pruebe otro DNS (por ejemplo 1.1.1.1) o desactive su VPN o proxy."
 }

@@ -1237,18 +1237,79 @@ def check_due(seen: dict | None, manual: bool) -> bool:
     return manual or (seen or {}).get("kind") != "gone"
 
 
+class GitCloneFailed(OSError):
+    """The first start's git clone failed: its text is the tail of Git's own output (git_error_detail reads it)."""
+
+
+GIT_DETAIL_MAX = 120
+# Git's lines that say what it was doing, not what went wrong: never the detail shown to the player.
+GIT_NOISE_PREFIXES = ("cloning into", "remote:", "receiving objects", "resolving deltas", "updating files",
+                      "hint:", "warning:")
+
+
+def scrub_user_text(text: str, home: str | None = None) -> str:
+    """A text shown or logged without the player's private parts: credentials in a URL (user:pass@ or a token@) are
+    dropped, the home folder becomes ~ and another C:\\Users\\<name> (or /home/<name>, /Users/<name>) loses its name."""
+    text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s'\"]+@", r"\1", text or "")
+    home = home if home is not None else os.path.expanduser("~")
+    if home and len(home) > 3:
+        for form in {home, home.replace("\\", "/"), home.replace("/", "\\")}:
+            text = re.sub(re.escape(form), "~", text, flags=re.IGNORECASE)
+    text = re.sub(r"(?i)([a-z]:[\\/]+users[\\/]+)[^\\/\s'\"]+", r"\1…", text)
+    return re.sub(r"(?<![\w.])(/home/|/Users/)[^/\s'\"]+", r"\1…", text)
+
+
+def git_error_detail(output: str, home: str | None = None) -> str:
+    """The last meaningful line of Git's own error output, for the player: what it said went wrong ("Could not
+    resolve host: …", "Failed to connect to … port 443", "SSL certificate problem: …"), without its "fatal:" prefix
+    or the "unable to access '<url>':" in front, scrubbed (scrub_user_text) and at most GIT_DETAIL_MAX characters.
+    Empty when Git said nothing useful."""
+    for raw in reversed((output or "").replace("\r", "\n").splitlines()):
+        line = raw.strip()
+        if not line or line.lower().startswith(GIT_NOISE_PREFIXES):
+            continue
+        line = re.sub(r"^(fatal|error):\s*", "", line, flags=re.IGNORECASE)
+        line = re.sub(r"^unable to access '[^']*':\s*", "", line, flags=re.IGNORECASE)
+        line = scrub_user_text(line, home).strip()
+        if not line:
+            continue
+        if len(line) > GIT_DETAIL_MAX:
+            line = line[:GIT_DETAIL_MAX - 1].rstrip() + "…"
+        return line
+    return ""
+
+
+def git_error_hint(detail: str) -> str:
+    """One line of what to try for a Git error the player can fix on their side, or "": a name that does not
+    resolve is most often the DNS, a VPN or a proxy."""
+    if "could not resolve host" in (detail or "").lower():
+        return t("The address could not be found: try another DNS (such as 1.1.1.1), or turn off your VPN or proxy.")
+    return ""
+
+
 def download_error_text(exc: BaseException) -> str:
     """The first start's download error, told by kind (download_failure): a source that is gone, no connection, or
-    the error itself."""
+    the error itself. After a failed git clone (GitCloneFailed), a second line says what Git said (git_error_detail)
+    and a third, for some errors, what to try (git_error_hint)."""
     kind = download_failure(exc)
+    detail = git_error_detail(str(exc)) if isinstance(exc, GitCloneFailed) else ""
     if kind == "gone":
-        return t("The download source is unavailable. If the project announces a new address, set it in Settings > "
+        text = t("The download source is unavailable. If the project announces a new address, set it in Settings > "
                  "Mandy repository; or use a Mandy folder you already have.")
-    if kind == "busy":
-        return busy_text()
-    if kind == "offline":
-        return t("No connection: the download could not start. Check your internet, then try again.")
-    return t("The download failed: {error}", error=exc)
+    elif kind == "busy":
+        text = busy_text()
+    elif kind == "offline":
+        text = t("No connection: the download could not start. Check your internet, then try again.")
+    elif detail:
+        text = t("The download failed.")
+    else:
+        return t("The download failed: {error}", error=scrub_user_text(str(exc)))
+    if detail:
+        text += "\n" + t("Git said: {detail}", detail=detail)
+        hint = git_error_hint(detail)
+        if hint:
+            text += "\n" + hint
+    return text
 
 
 def update_status(repo: str = REPO, git=_git, fetch: bool = True, branch: str | None = None) -> dict:
@@ -8409,7 +8470,7 @@ def run_gui() -> int:
                                                 text=True,
                                                 stdin=subprocess.DEVNULL, check=False, **kwargs)
                         if cloned.returncode != 0:
-                            raise OSError((cloned.stderr or cloned.stdout or "git clone failed").strip()[-300:])
+                            raise GitCloneFailed((cloned.stderr or cloned.stdout or "git clone failed").strip()[-300:])
                     else:
                         archive = os.path.join(os.path.dirname(folder), "mandy-source.zip")
                         os.makedirs(folder, exist_ok=True)

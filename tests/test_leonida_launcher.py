@@ -3731,6 +3731,76 @@ class SourceGoneTests(unittest.TestCase):
         self.assertIn("No connection", launcher.download_error_text(no_answer))
         self.assertEqual(launcher.download_failure(OSError(self.GONE[0])), "gone")   # a failed git clone
 
+    GIT_ERRORS = (
+        # (Git's output on a failed clone, the detail the first-run window shows)
+        ("Cloning into 'C:\\Users\\alice\\AppData\\Local\\Mandy\\mandy'...\n"
+         "fatal: unable to access 'https://git.leonida.now/leonida/mandy.git/': Could not resolve host: "
+         "git.leonida.now\n", "Could not resolve host: git.leonida.now"),
+        ("Cloning into 'mandy'...\nfatal: unable to access 'https://git.leonida.now/leonida/mandy.git/': Failed to "
+         "connect to git.leonida.now port 443 after 21038 ms: Couldn't connect to server",
+         "Failed to connect to git.leonida.now port 443 after 21038 ms: Couldn't connect to server"),
+        ("fatal: unable to access 'https://git.leonida.now/leonida/mandy.git/': SSL certificate problem: unable to "
+         "get local issuer certificate", "SSL certificate problem: unable to get local issuer certificate"),
+        ("Cloning into 'mandy'...\r\nfatal: unable to access 'https://git.leonida.now/leonida/mandy.git/': "
+         "Connection timed out after 300000 milliseconds\r\n", "Connection timed out after 300000 milliseconds"),
+        ("Cloning into 'mandy'...\nremote: Enumerating objects: 9, done.\nerror: RPC failed; curl 92 HTTP/2 stream "
+         "5 was not closed cleanly: CANCEL (err 8)\nerror: 1234 bytes of body are still expected\nfetch-pack: "
+         "unexpected disconnect while reading sideband packet\nfatal: early EOF\nhint: try again\n", "early EOF"),
+    )
+
+    def test_git_error_detail_is_the_last_meaningful_line(self):
+        for output, detail in self.GIT_ERRORS:
+            self.assertEqual(launcher.git_error_detail(output, home=""), detail, output)
+        self.assertEqual(launcher.git_error_detail("", home=""), "")
+        self.assertEqual(launcher.git_error_detail("Cloning into 'x'...\nhint: nothing\n", home=""), "")
+
+    def test_git_error_detail_hides_the_user_and_credentials(self):
+        home = "C:\\Users\\alice"
+        out = ("fatal: could not create work tree dir 'C:\\Users\\alice\\AppData\\Local\\Mandy\\mandy': "
+               "Permission denied")
+        detail = launcher.git_error_detail(out, home=home)
+        self.assertNotIn("alice", detail)
+        self.assertIn("~\\AppData", detail)
+        other = launcher.git_error_detail("fatal: destination path 'C:/Users/bob/mandy' already exists", home=home)
+        self.assertNotIn("bob", other)
+        self.assertIn("C:/Users/…", other)
+        creds = ("fatal: unable to access 'https://bob:hunter2@git.leonida.now/leonida/mandy.git/': The requested "
+                 "URL returned error: 401 at https://bob:hunter2@git.leonida.now/leonida/mandy.git")
+        detail = launcher.git_error_detail(creds, home=home)
+        self.assertNotIn("hunter2", detail)
+        self.assertNotIn("bob", detail)
+        self.assertIn("https://git.leonida.now/", detail)
+        token = launcher.git_error_detail("fatal: Authentication failed for 'https://ghp_abc123@x.org/r.git/'", "")
+        self.assertNotIn("ghp_abc123", token)
+
+    def test_git_error_detail_is_short(self):
+        detail = launcher.git_error_detail("fatal: " + "x" * 500, home="")
+        self.assertLessEqual(len(detail), launcher.GIT_DETAIL_MAX)
+        self.assertTrue(detail.endswith("…"))
+
+    def test_first_run_error_keeps_its_category_and_adds_what_git_said(self):
+        exc = launcher.GitCloneFailed(self.GIT_ERRORS[0][0])
+        text = launcher.download_error_text(exc)
+        lines = text.splitlines()
+        self.assertIn("No connection", lines[0])
+        self.assertEqual(lines[1], "Git said: Could not resolve host: git.leonida.now")
+        self.assertIn("DNS", lines[2])
+        self.assertIn("VPN", lines[2])
+        self.assertNotIn("alice", text)
+        busy = launcher.download_error_text(launcher.GitCloneFailed(self.GIT_ERRORS[3][0])).splitlines()
+        self.assertIn("busy", busy[0])
+        self.assertEqual(busy[1], "Git said: Connection timed out after 300000 milliseconds")
+        self.assertEqual(len(busy), 2)   # no hint: only a name that does not resolve has one
+        other = launcher.download_error_text(launcher.GitCloneFailed("fatal: something new")).splitlines()
+        self.assertEqual(other, ["The download failed.", "Git said: something new"])
+        # Not a git clone (the zip): the error itself, as before, without "Git said".
+        self.assertNotIn("Git said", launcher.download_error_text(OSError("disk full")))
+
+    def test_git_error_hint_only_for_a_name_that_does_not_resolve(self):
+        self.assertIn("DNS", launcher.git_error_hint("Could not resolve host: git.leonida.now"))
+        self.assertEqual(launcher.git_error_hint("Failed to connect to git.leonida.now port 443"), "")
+        self.assertEqual(launcher.git_error_hint(""), "")
+
     def test_update_says_the_source_is_gone_and_changes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.mkdir(os.path.join(tmp, ".git"))

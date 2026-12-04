@@ -90,7 +90,11 @@ again, and probes once more). At the first start with something missing, the lau
 there.
 
 **The installed app's first start** downloads Mandy's folder with Git; without Git, it installs Git first. Only when
-that install fails does it offer **Download a zip instead** (Update Mandy then still waits for Git).
+that install fails does it offer **Download a zip instead** (Update Mandy then still waits for Git). When the clone
+fails, the window keeps its line on the kind of error (no connection, server busy, source unavailable) and adds
+**Git said: ...**, the last meaningful line of Git's own error (`Could not resolve host: ...`, `Failed to connect to
+... port 443`, `SSL certificate problem: ...`), without your user folder or any password in a URL and at most 120
+characters; a name that does not resolve also gets a hint: another DNS, or the VPN or proxy turned off.
 
 **The desktop shortcut** (from the repository only; Mandy Setup makes the installed app's). Once, when the desktop
 has no `Mandy.lnk`, the launcher asks **Add a Mandy shortcut to your desktop?** (Add, or No thanks: kept as
