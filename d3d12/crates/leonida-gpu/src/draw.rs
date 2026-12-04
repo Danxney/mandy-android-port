@@ -4443,7 +4443,11 @@ impl State {
                 let backlog = catchup && LAST_ON_TIME.load(Ordering::Relaxed) >= 1024;
                 let (cap, own) = if backlog { (cap.saturating_mul(3), span_ms.saturating_mul(3)) } else { (cap, span_ms) };
                 let ms_us = |ms: u64| u32::try_from(ms.saturating_mul(1000)).unwrap_or(u32::MAX);
-                match FRAME_TIME.reserve(frame, ms_us(cap), ms_us(own)) {
+                // One pass asks for half of the ceiling at most (review: the
+                // frame's first pass took all of it, and the passes running at
+                // once found none left): what it does not use goes back when it
+                // ends (`settle`).
+                match FRAME_TIME.reserve(frame, ms_us(cap), ms_us(own).min(ms_us(cap) / 2).max(1)) {
                     Some(slice) => Some(FrameTimeGuard { slice, began: std::time::Instant::now() }),
                     // The frame's time is used up: the slots' bookkeeping below
                     // still runs (it notes what changed), but the pass stops
