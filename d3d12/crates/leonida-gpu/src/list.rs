@@ -3753,7 +3753,7 @@ mod tests {
             let output = command.output().expect("the child test run");
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                output.status.success() && stdout.contains("1 passed"),
+                output.status.success() && stdout.contains("test result: ok. 1 passed"),
                 "the child run of {test} failed:\n{stdout}\n{}",
                 String::from_utf8_lossy(&output.stderr)
             );
