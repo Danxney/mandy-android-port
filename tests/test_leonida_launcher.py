@@ -3783,5 +3783,175 @@ class AutoPresetTests(unittest.TestCase):
             self.assertFalse(os.path.exists(none))
 
 
+class BranchMenuTests(unittest.TestCase):
+    """The status corner's main/beta menu: two copies side by side, main's never touched by beta."""
+
+    HOME = os.path.abspath(os.path.join("C:\\", "Mandy", "repo"))
+
+    def test_menu_shows_main_beta_and_a_custom_branch(self):
+        self.assertEqual(launcher.branch_menu(settings(), "main"), ("main", ["main", "beta"]))
+        self.assertEqual(launcher.branch_menu(settings(), "beta"), ("beta", ["main", "beta"]))
+        custom = settings(repo_url="https://example.org/me/mandy", repo_branch="feature/x")
+        self.assertEqual(launcher.branch_menu(custom, "main"), ("feature/x", ["main", "beta", "feature/x"]))
+        self.assertEqual(launcher.branch_menu(custom, "beta"), ("beta", ["main", "beta", "feature/x"]))
+        self.assertEqual(launcher.branch_menu(settings(repo_branch="main"), "main"), ("main", ["main", "beta"]))
+
+    def test_popup_rows_mark_the_one_in_use_and_explain_beta(self):
+        rows = launcher.branch_menu_rows(settings(), "main")
+        self.assertEqual([(r["value"], r["active"], r["beta"]) for r in rows],
+                         [("main", True, False), ("beta", False, True)])
+        self.assertEqual([r["help"] for r in rows], ["", "changes under test"])
+        on_beta = launcher.branch_menu_rows(settings(repo_branch="feature/x"), "beta")
+        self.assertEqual([(r["value"], r["active"]) for r in on_beta],
+                         [("main", False), ("beta", True), ("feature/x", False)])
+
+    def test_popup_keyboard_wraps(self):
+        self.assertEqual(launcher.menu_step(-1, 1, 2), 0)
+        self.assertEqual(launcher.menu_step(-1, -1, 2), 1)
+        self.assertEqual(launcher.menu_step(1, 1, 2), 0)
+        self.assertEqual(launcher.menu_step(0, -1, 3), 2)
+        self.assertEqual(launcher.menu_step(0, 1, 0), -1)
+
+    def test_plan_asks_only_for_beta(self):
+        first = launcher.branch_menu_plan(settings(), "main", "beta", beta_present=False)
+        self.assertEqual((first["action"], first["confirm"], first["changes"], first["then"]),
+                         ("clone", True, {}, "clone"))
+        again = launcher.branch_menu_plan(settings(), "main", "beta", beta_present=True)
+        self.assertEqual((again["action"], again["confirm"], again["changes"], again["then"]),
+                         ("beta", True, {"channel": "beta"}, "restart"))
+        back = launcher.branch_menu_plan(settings(), "beta", "main", beta_present=True)
+        self.assertEqual((back["action"], back["confirm"], back["changes"], back["then"]),
+                         ("main", False, {"channel": "main"}, "restart"))
+        for same in (("main", "main"), ("beta", "beta")):
+            self.assertEqual(launcher.branch_menu_plan(settings(), *same, beta_present=True)["action"], "none")
+        self.assertEqual(launcher.branch_menu_plan(settings(), "main", "nope", True)["action"], "none")
+
+    def test_plan_with_a_custom_branch(self):
+        custom = settings(repo_branch="feature/x")
+        to_main = launcher.branch_menu_plan(custom, "main", "main", beta_present=True)
+        self.assertEqual((to_main["action"], to_main["then"], to_main["confirm"]), ("main_update", "update", False))
+        self.assertEqual(to_main["changes"], {"channel": "main", "repo_branch": "main"})
+        from_beta = launcher.branch_menu_plan(custom, "beta", "main", beta_present=True)
+        self.assertEqual(from_beta["then"], "restart")
+        own = launcher.branch_menu_plan(custom, "beta", "feature/x", beta_present=True)
+        self.assertEqual((own["action"], own["changes"]), ("main", {"channel": "main"}))
+
+    def test_choosing_runs_the_existing_update_path(self):
+        calls = []
+        write = lambda changes: calls.append(("write", changes))   # noqa: E731
+        update, restart, clone = (lambda n=n: calls.append(n) for n in ("update", "restart", "clone"))
+        plan = launcher.branch_menu_plan(settings(repo_branch="feature/x"), "main", "main", True)
+        self.assertEqual(launcher.apply_branch_plan(plan, write, update, restart, clone), "update")
+        self.assertEqual(calls, [("write", {"channel": "main", "repo_branch": "main"}), "update"])
+        calls.clear()
+        launcher.apply_branch_plan(launcher.branch_menu_plan(settings(), "main", "beta", False), write, update,
+                                   restart, clone)
+        self.assertEqual(calls, ["clone"])   # the channel is written only once the download succeeded
+        calls.clear()
+        launcher.apply_branch_plan(launcher.branch_menu_plan(settings(), "main", "beta", True), write, update,
+                                   restart, clone)
+        self.assertEqual(calls, [("write", {"channel": "beta"}), "restart"])
+
+    def test_settings_written_are_the_ones_settings_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "launcher.json")
+            saved = launcher.load_settings(path)
+            saved.update(launcher.branch_menu_plan(settings(repo_branch="feature/x"), "main", "main", True)["changes"])
+            launcher.save_settings(saved, path)
+            loaded = launcher.load_settings(path)
+            self.assertEqual((loaded["channel"], loaded["repo_branch"]), ("main", "main"))
+            self.assertEqual(launcher.chosen_branch(loaded), "main")
+        self.assertEqual(launcher.normalise({"channel": "nightly"})["channel"], "")
+
+    def test_beta_has_its_own_folder_and_main_is_untouched(self):
+        home = self.HOME
+        beta = home + "-beta"
+        self.assertEqual(launcher.beta_folder(settings(), home), beta)
+        self.assertEqual(launcher.beta_folder(settings(beta_dir="D:\\Beta"), home), os.path.abspath("D:\\Beta"))
+        there = lambda folder: launcher.same_folder(folder, beta)   # noqa: E731
+        on_beta = settings(channel="beta")
+        self.assertEqual(launcher.channel_repo(on_beta, home, there), beta)
+        self.assertEqual(launcher.active_channel(on_beta, home, there), "beta")
+        # Not downloaded (yet): the main copy stays in use.
+        self.assertEqual(launcher.channel_repo(on_beta, home, lambda _f: False), home)
+        # Back to main: the main copy again, and nothing names the beta folder to change.
+        back = dict(on_beta, **launcher.branch_menu_plan(on_beta, "beta", "main", True)["changes"])
+        self.assertEqual(launcher.channel_repo(back, home, there), home)
+        self.assertEqual(launcher.followed_branch(back, "main"), None)
+        self.assertEqual(launcher.followed_branch(on_beta, "beta"), "beta")
+        # The launcher started from the beta folder itself (recorded as beta_dir by the download) is on beta.
+        self.assertEqual(launcher.active_channel(settings(beta_dir=beta), beta, there), "beta")
+        self.assertEqual(launcher.channel_repo(settings(beta_dir=beta), beta, there), beta)
+
+    def test_first_beta_download_is_a_clone_of_beta(self):
+        command = launcher.clone_command("git", "C:\\Mandy\\repo-beta", launcher.REPO_URL, launcher.BETA_BRANCH)
+        self.assertEqual(command, ["git", "clone", "--branch", "beta", launcher.REPO_URL, "C:\\Mandy\\repo-beta"])
+        with tempfile.TemporaryDirectory() as tmp:
+            main, beta = os.path.join(tmp, "repo"), os.path.join(tmp, "repo-beta")
+            os.makedirs(os.path.join(main, "d3d12"))
+            os.makedirs(os.path.join(beta, "d3d12"))
+            Path(main, "d3d12", "leonida-settings.txt").write_text("LEONIDA_X=1\n", encoding="utf-8")
+            Path(main, "game_path.txt").write_text("D:\\Games\\GameFolder\n", encoding="utf-8")
+            Path(beta, "game_path.txt").write_text("E:\\Other\n", encoding="utf-8")
+            self.assertEqual(launcher.seed_beta_copy(main, beta), ["d3d12/leonida-settings.txt"])
+            self.assertEqual(Path(beta, "game_path.txt").read_text(encoding="utf-8"), "E:\\Other\n")
+            self.assertEqual(Path(beta, "d3d12", "leonida-settings.txt").read_text(encoding="utf-8"), "LEONIDA_X=1\n")
+            self.assertEqual(Path(main, "game_path.txt").read_text(encoding="utf-8"), "D:\\Games\\GameFolder\n")
+
+    def test_each_channel_has_its_cache_and_shares_the_saves(self):
+        s = settings(data_dir="E:\\Leonida\\d3d12")
+        self.assertEqual(launcher.channel_data_root(s, "main"), "E:\\Leonida\\d3d12")
+        self.assertEqual(launcher.channel_data_root(s, "beta"), "E:\\Leonida\\d3d12-beta")
+        self.assertEqual(launcher.beta_saves_variable(s, "main"), {})
+        self.assertEqual(launcher.beta_saves_variable(s, "beta"),
+                         {"LEONIDA_DATA_DIR": os.path.join("E:\\Leonida\\d3d12", "data")})
+        self.assertEqual(launcher.beta_saves_variable(settings(advanced="LEONIDA_DATA_DIR=D:\\S"), "beta"), {})
+        main = launcher.play_command(s, repo="R", windows=True, channel="main")
+        self.assertEqual(main[6:], ["-Game", "D:/Games/TheGame", "-Data", "E:\\Leonida\\d3d12"])
+        beta = launcher.play_command(s, repo="R-beta", windows=True, channel="beta")
+        self.assertEqual(beta[4], "-Command")
+        self.assertIn("-Data 'E:\\Leonida\\d3d12-beta'", beta[5])
+        self.assertIn("LEONIDA_DATA_DIR='" + os.path.join("E:\\Leonida\\d3d12", "data") + "'", beta[5])
+        with patch.object(launcher, "CHANNEL", "beta"):
+            self.assertEqual(launcher.runtime_dir(s, "LEONIDA_CACHE_DIR", windows=True),
+                             os.path.join("E:\\Leonida\\d3d12-beta", "cache-2"))
+            self.assertEqual(launcher.runtime_dir(s, "LEONIDA_DATA_DIR", windows=True),
+                             os.path.join("E:\\Leonida\\d3d12", "data"))
+
+    def test_copy_info_names_branch_commit_and_beta_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.beta_built_line(tmp), "")
+            Path(tmp, "BETA.md").write_text("# Beta\n\n**Built on 2026-12-04 03:00 UTC from main at 528614662.**\n",
+                                            encoding="utf-8")
+            built = launcher.beta_built_line(tmp)
+        self.assertEqual(built, "Built on 2026-12-04 03:00 UTC from main at 528614662.")
+        lines = launcher.channel_lines("beta", "beta", built)
+        self.assertEqual(lines, ["Branch: beta", "Channel: beta", "Beta: " + built])
+        self.assertEqual(launcher.channel_lines("main", "main"), ["Branch: main"])
+        text = launcher.info_text(settings(), "abc1234 2026-12-04", [], "3.12", "8.6", "Windows 11",
+                                  channel=lines)
+        self.assertIn("Mandy: abc1234 2026-12-04\nBranch: beta\nChannel: beta\nBeta: Built on", text)
+        report = launcher._bug_report_module().build_report("abc1234 2026-12-04", "Windows 11", "Series X", [], {},
+                                                            None, None, branch="beta", beta=built)
+        self.assertIn("Version: abc1234 2026-12-04\nBranch: beta\nChannel: beta\nBeta: Built on 2026-12-04", report)
+        plain = launcher._bug_report_module().build_report("abc1234", "Windows 11", "Series X", [], {}, None, None,
+                                                           branch="main")
+        self.assertIn("Branch: main\n", plain)
+        self.assertNotIn("Channel:", plain)
+
+    def test_head_branch(self):
+        class Git:
+            def __init__(self, out):
+                self.out = out
+
+            def __call__(self, repo, *args, **kw):
+                return subprocess.CompletedProcess(args, 0, self.out + "\n", "")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(launcher.head_branch(tmp, Git("main")), "")   # not a clone
+            os.makedirs(os.path.join(tmp, ".git"))
+            self.assertEqual(launcher.head_branch(tmp, Git("beta")), "beta")
+            self.assertEqual(launcher.head_branch(tmp, Git("HEAD")), "")
+
+
 if __name__ == "__main__":
     unittest.main()
