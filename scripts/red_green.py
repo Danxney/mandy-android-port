@@ -14,8 +14,8 @@ The red side comes from the pull request's diff against its merge base with the 
   `tests.rs`;
 - in other Rust files, the hunks that change only `#[cfg(test)]` items (a `#[cfg(test)] mod x { ... }` block, a
   `#[cfg(test)] mod x_tests;` line, a `#[cfg(test)]` function), blank lines and comments around them allowed.
-That change is committed on the merge base, then cherry-picked onto the base. A conflict, or a pull request with no
-test, is "red not constructible".
+That change is committed on the merge base, then cherry-picked onto the base. A conflict, a head already included
+in the base, or a pull request with no test is "red not constructible".
 
 It runs `cargo test --no-fail-fast` for the D3D12 crates the pull request touches (from `d3d12/`, so the pinned
 toolchain applies) and the changed `tests/**/test*.py` files with unittest, on both sides, in one worktree and one
@@ -406,7 +406,8 @@ def apply_without_commit(tree: Path, *args: str, env: dict) -> list[str]:
 
 # --- running the tests --------------------------------------------------------------------------------------------
 
-UNIT = re.compile(r"^\s*(?:Running\s.*?([\w-]+?)-[0-9a-f]{16}(?:\.exe)?\)|Doc-tests\s+(\S+))\s*$")
+UNIT = re.compile(r"^\s*(?:Running\s.*?(?P<exe>(?P<unit>[\w-]+?)-[0-9a-f]{16}(?:\.exe)?)\)"
+                  r"|Doc-tests\s+(?P<doc>\S+))\s*$")
 CARGO_TEST = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)\b")
 CARGO_ERROR = re.compile(r"^error(?:\[E\d+\])?: ")
 
@@ -433,16 +434,45 @@ COMPILER_CRASH = re.compile(
     r"|(internal compiler error)|(the compiler unexpectedly panicked)|(memory allocation of \d+ bytes failed)")
 
 
+def cargo_integration_targets(lines: list[str], workspace: Path) -> dict[str, str]:
+    """Map built integration executables to stable labels, independent of Cargo's filename hash."""
+    labels = {}
+    for line in lines:
+        # Cargo reports artifacts before running tests. Their stdout is not a source of artifact metadata.
+        if UNIT.match(line):
+            break
+        if not line.startswith("{"):
+            continue
+        try:
+            artifact = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(artifact, dict) or artifact.get("reason") != "compiler-artifact":
+            continue
+        executable, manifest, target = artifact.get("executable"), artifact.get("manifest_path"), artifact.get("target")
+        if not executable or not manifest or not target or target.get("kind") != ["test"]:
+            continue
+        try:
+            package = Path(manifest).parent.relative_to(workspace)
+        except ValueError:
+            continue
+        labels[Path(executable).name] = f"{package.as_posix()}/{target['name']}"
+    return labels
+
+
 def cargo_once(tree: Path, crates: list[str], cargo: str, target: Path, timeout: float | None) -> dict:
     cmd = [sys.executable, cargo] if cargo.endswith(".py") else [cargo]
-    cmd += ["test", "--locked", "--no-fail-fast"] + [a for c in crates for a in ("-p", c)]
+    cmd += ["test", "--locked", "--no-fail-fast", "--message-format=json-render-diagnostics"] + [a for c in crates for a in ("-p", c)]
     env = dict(os.environ, CARGO_TARGET_DIR=str(target))
     code, out = run_output(cmd, tree / "d3d12", env, timeout)
     tests, unit, error, ran = {}, "?", None, False
-    for line in out.splitlines():
+    lines = out.splitlines()
+    integration_targets = cargo_integration_targets(lines, tree / "d3d12")
+    for line in lines:
         m = UNIT.match(line)
         if m:
-            unit, ran = m.group(1) or "doc:" + m.group(2), True
+            unit = integration_targets.get(m["exe"]) or m["unit"] or "doc:" + m["doc"]
+            ran = True
             continue
         m = CARGO_TEST.match(line)
         if m:
@@ -714,7 +744,9 @@ def check(repo: Path, work: Path, a, base: str, base_commit: str, head: str, mer
 
     red, red_why = None, None
     commit, red_files = red_commit(repo, merge_base, head)
-    if commit is None:
+    if head == merge_base:
+        red_why = "not constructible: the head is already included in the base"
+    elif commit is None:
         red_why = "not constructible: the pull request changes no test"
     else:
         stuck = apply_without_commit(tree, "cherry-pick", "--no-commit", commit, env=env)
@@ -821,7 +853,7 @@ def mutate(tree: Path, green: str, hunks: list[tuple[str, int, str]], targets: l
             entry["result"] = "timed out building"
         elif s["timed_out"]:
             entry["result"] = "caught by timeout"
-        elif not any(t in s["tests"] for t in targets):
+        elif s["no_build"] or not all(t in s["tests"] for t in targets):
             entry["result"] = "does not build"
         else:
             entry["result"] = "not caught"
