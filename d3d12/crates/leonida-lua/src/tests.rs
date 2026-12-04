@@ -28,15 +28,47 @@ struct Fake {
     logs: RefCell<Vec<String>>,
     /// The buffer standing for the title's image; its last 16 bytes are
     /// read-only.
-    memory: RefCell<Vec<u8>>,
+    memory: RefCell<Image>,
     base: Cell<usize>,
 }
 
 const READ_ONLY: usize = 16;
 
+/// The size of the fake image, and of a page.
+const IMAGE: usize = 4096;
+
+/// A buffer of `IMAGE` bytes that starts on a page, as a real image does: a
+/// scan reads by pages where a stretch is not all readable, and a page only
+/// part of which is the buffer would be skipped whole.
+struct Image {
+    buf: Vec<u8>,
+    at: usize,
+}
+
+impl Image {
+    fn new() -> Image {
+        let buf = vec![0u8; 2 * IMAGE];
+        let at = buf.as_ptr().align_offset(IMAGE);
+        Image { buf, at }
+    }
+}
+
+impl std::ops::Deref for Image {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.at..self.at + IMAGE]
+    }
+}
+
+impl std::ops::DerefMut for Image {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[self.at..self.at + IMAGE]
+    }
+}
+
 impl Fake {
     fn new() -> Rc<Fake> {
-        let memory = vec![0u8; 4096];
+        let memory = Image::new();
         let base = memory.as_ptr() as usize;
         Rc::new(Fake {
             keys: RefCell::default(),
@@ -166,7 +198,7 @@ fn rig_with(mods: &[(&str, &str)], config: Config) -> (tempfile::TempDir, Rc<Fak
     let all: Vec<(&str, &str, &str)> = mods.iter().map(|(n, c)| (*n, JSON, *c)).collect();
     let dir = folder(&all);
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), config).unwrap();
+    let mut rt = Runtime::new(fake.clone(), config);
     rt.load_dir(dir.path());
     (dir, fake, rt)
 }
@@ -262,6 +294,20 @@ fn a_mod_cannot_change_what_another_mod_sees() {
 }
 
 #[test]
+fn a_mod_that_holds_memory_does_not_starve_another() {
+    // A holds nearly the whole limit; B's ordinary allocation still succeeds,
+    // and B's count is its own memory, not A's.
+    let a = "Held = {} for i = 1, 120 do Held[i] = string.rep('a', 1 << 20) end";
+    let b = r#"
+        local ok, s = pcall(string.rep, "b", 40 << 20)
+        leonida.log(ok, ok and #s, collectgarbage("count") < 64 * 1024)
+    "#;
+    let (_d, fake, rt) = rig(&[("a", a), ("b", b)]);
+    assert_eq!(fake.of("b"), ["true 41943040 true"]);
+    assert_eq!(status(&rt, "a"), Status::Running);
+}
+
+#[test]
 fn frame_key_and_menu_events_reach_the_handlers_in_order() {
     let a = r#"
         local frames = 0
@@ -326,7 +372,7 @@ fn input_is_read_by_name() {
         lx: -1.0,
         ..Pad::default()
     });
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("a");
     assert_eq!(log[0], "keys true false false");
@@ -585,6 +631,18 @@ fn a_scan_without_a_size_reaches_the_end_of_the_image() {
     "#,
     )]);
     assert_eq!(fake.of("a"), ["tail 1 1"]);
+}
+
+#[test]
+fn the_fake_image_starts_on_a_page_like_a_real_one() {
+    // A scan reads by pages when a stretch is not all readable, and a page that
+    // is only partly the fake's buffer is not readable at all: on a real image,
+    // which is pages, that never happens. A buffer starting anywhere in a page
+    // made `a_scan_without_a_size_reaches_the_end_of_the_image` fail about one run in twenty.
+    let fake = Fake::new();
+    let (base, size) = fake.image().unwrap();
+    assert_eq!(base % 4096, 0, "the image starts at {base:#x}");
+    assert_eq!(size % 4096, 0);
 }
 
 #[test]
@@ -899,6 +957,56 @@ fn files_are_the_mods_own() {
 }
 
 #[test]
+fn write_file_replaces_hard_link_without_changing_outside_file() {
+    let dir = folder(&[(
+        "a",
+        JSON,
+        r#"
+        local l = leonida.log
+        l("w1", leonida.write_file("h.txt", "MOD"))
+        l("w2", leonida.write_file("h.txt", "MOD2"))
+        l("w3", leonida.write_file("sub/h2.txt", "NESTED"))
+        l("dir", leonida.write_file("occupied", "nope"))
+    "#,
+    )]);
+    let outside = dir.path().join("outside.txt");
+    std::fs::write(&outside, "KEEP").unwrap();
+    let at = dir.path().join("a");
+    std::fs::hard_link(&outside, at.join("h.txt")).unwrap();
+    std::fs::create_dir_all(at.join("sub")).unwrap();
+    std::fs::hard_link(&outside, at.join("sub/h2.txt")).unwrap();
+    std::fs::create_dir_all(at.join("occupied")).unwrap();
+
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+
+    let log = fake.of("a");
+    assert_eq!(log[0], "w1 true", "{log:?}");
+    assert_eq!(log[1], "w2 true", "{log:?}");
+    assert_eq!(log[2], "w3 true", "{log:?}");
+    assert!(log[3].starts_with("dir false "), "{log:?}");
+
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "KEEP");
+    assert_eq!(std::fs::read_to_string(at.join("h.txt")).unwrap(), "MOD2");
+    assert_eq!(
+        std::fs::read_to_string(at.join("sub/h2.txt")).unwrap(),
+        "NESTED"
+    );
+
+    for folder in [&at, &at.join("sub")] {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".leonida-write-"),
+                "leftover temp file in {}: {name}",
+                folder.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn require_loads_the_mods_own_modules_once() {
     let dir = folder(&[(
         "a",
@@ -921,7 +1029,7 @@ fn require_loads_the_mods_own_modules_once() {
     std::fs::write(at.join("pkg/sub.lua"), "return 'sub:' .. (...)").unwrap();
     std::fs::write(at.join("loop.lua"), "require('loop')").unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("a");
     assert_eq!(log[0], "m 43 true sub:pkg.sub", "{log:?}");
@@ -956,7 +1064,7 @@ fn a_link_out_of_the_mods_folder_is_not_a_module_and_not_a_script() {
         return;
     }
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("a");
     assert!(
@@ -976,7 +1084,7 @@ fn a_link_out_of_the_mods_folder_is_not_a_module_and_not_a_script() {
         return;
     }
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("b");
     assert!(
@@ -1014,7 +1122,7 @@ fn a_directory_link_out_of_the_mods_folder_is_not_a_module_and_not_a_script() {
         return;
     }
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("a");
     assert!(
@@ -1034,7 +1142,7 @@ fn a_directory_link_out_of_the_mods_folder_is_not_a_module_and_not_a_script() {
         return;
     }
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     rt.load_dir(dir.path());
     let log = fake.of("b");
     assert!(
@@ -1045,6 +1153,53 @@ fn a_directory_link_out_of_the_mods_folder_is_not_a_module_and_not_a_script() {
         status(&rt, "b"),
         crate::runtime::Status::Failed("`lib/main.lua` leads out of the mod's folder".to_owned())
     );
+}
+
+#[test]
+fn a_link_to_nothing_is_not_written_through() {
+    // A link inside the mod's folder whose target is missing: the old check walked past it to the
+    // folder that holds it, and `write_file` then made the target, out of the mod's folder. The
+    // file link is the case that escaped; it needs rights on Windows, so it runs only where links
+    // can be made. The junction (to a missing folder, no rights needed) never escaped (the write
+    // failed later, in `create_dir_all`): it pins that `inside()` itself refuses it.
+    let dir = folder(&[(
+        "a",
+        JSON,
+        r#"
+        leonida.log("file", leonida.write_file("out.txt", "x"))
+        leonida.log("dir", leonida.write_file("lib/x.txt", "x"))
+    "#,
+    )]);
+    let at = dir.path().join("a");
+    let outside = dir.path().join("outside.txt");
+    let made_file = link(&outside, &at.join("out.txt"));
+    let gone = dir.path().join("gone");
+    let made_dir = dir_link(&gone, &at.join("lib"));
+    if !made_file && !made_dir {
+        // No rights to make a link here: nothing to check.
+        return;
+    }
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    let log = fake.of("a");
+    for (i, (made, key, name)) in [
+        (made_file, "file", "out.txt"),
+        (made_dir, "dir", "lib/x.txt"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if made {
+            assert!(
+                log[i].starts_with(&format!(
+                    "{key} false `{name}` cannot be resolved inside the mod's folder"
+                )),
+                "{log:?}"
+            );
+        }
+    }
+    assert!(!outside.exists() && !gone.exists());
 }
 
 /// A link from `link` to `target`, when this machine allows one.
@@ -1118,7 +1273,7 @@ fn only_enabled_lua_mods_are_loaded() {
     std::fs::create_dir_all(dir.path().join("nojson")).unwrap();
     std::fs::write(dir.path().join("nojson/main.lua"), "").unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     let report = rt.load_dir(dir.path());
     let get = |n: &str| {
         report
@@ -1176,7 +1331,7 @@ fn the_example_mod_ships_disabled_and_runs_when_enabled() {
     std::fs::write(at.join("mod.json"), manifest.replace("false", "true")).unwrap();
     std::fs::copy(source.join("main.lua"), at.join("main.lua")).unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     let report = rt.load_dir(dir.path());
     assert_eq!(report, [("Example Lua mod".to_owned(), Status::Running)]);
     // Its page: a toggle, a number and two actions.
@@ -1272,7 +1427,7 @@ fn gate_driver_logs(scenario: &str) -> Vec<String> {
     .unwrap();
     std::fs::write(at.join("main.lua"), format!("{GATE_HARNESS}\n{scenario}\n")).unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     let report = rt.load_dir(dir.path());
     assert_eq!(
         report,
@@ -1421,7 +1576,7 @@ fn the_gate_driver_ships_disabled_and_loads_when_enabled() {
     )
     .unwrap();
     let fake = Fake::new();
-    let mut rt = Runtime::new(fake.clone(), Config::default()).unwrap();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
     assert_eq!(
         rt.load_dir(dir.path()),
         [("Gate driver".to_owned(), Status::Running)]
@@ -1431,4 +1586,87 @@ fn the_gate_driver_ships_disabled_and_loads_when_enabled() {
     pass(&mut rt, 1);
     pass(&mut rt, 2);
     assert_eq!(status(&rt, "Gate driver"), Status::Running);
+}
+
+/// The 8.3 short name Windows keeps for the file at `path`, when it has one
+/// apart from its own (`None` on a volume that makes none).
+#[cfg(windows)]
+fn short_name(path: &std::path::Path) -> Option<String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut buf = vec![0u16; 1024];
+    let len = u32::try_from(buf.len()).unwrap();
+    let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), len) } as usize;
+    if n == 0 || n >= buf.len() {
+        return None;
+    }
+    let short = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    let leaf = short.file_name()?.to_str()?.to_owned();
+    (leaf != path.file_name()?.to_str()?).then_some(leaf)
+}
+
+/// Runs a mod whose `main.lua` writes `x` through the short name of each of
+/// `files` (made in its folder first) and logs the result; `None` when the
+/// volume makes no 8.3 names.
+#[cfg(windows)]
+fn write_by_short_names(files: &[&str]) -> Option<(tempfile::TempDir, Vec<String>)> {
+    let dir = folder(&[("a", JSON, "")]);
+    let at = dir.path().join("a");
+    let mut code = String::new();
+    for file in files {
+        if !at.join(file).exists() {
+            std::fs::write(at.join(file), "orig").unwrap();
+        }
+        let Some(alias) = short_name(&at.join(file)) else {
+            eprintln!("skipped: no 8.3 short names on this volume");
+            return None;
+        };
+        code += &format!("leonida.log(\"{file}\", leonida.write_file(\"{alias}\", \"x\"))\n");
+    }
+    std::fs::write(at.join("main.lua"), code).unwrap();
+    let fake = Fake::new();
+    let mut rt = Runtime::new(fake.clone(), Config::default());
+    rt.load_dir(dir.path());
+    let log = fake.of("a");
+    Some((dir, log))
+}
+
+/// On a volume that keeps 8.3 short names, `mod.json` is also `MOD~1.JSO`:
+/// a plain name that is neither `mod.json` nor of a blocked extension, which
+/// Windows opens as the manifest.
+#[cfg(windows)]
+#[test]
+fn the_manifest_is_not_written_by_its_short_name() {
+    let Some((dir, log)) = write_by_short_names(&["mod.json", "long-notes.txt"]) else {
+        return;
+    };
+    assert!(
+        log[0].starts_with("mod.json nil ") || log[0].starts_with("mod.json false "),
+        "{log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a/mod.json")).unwrap(),
+        JSON
+    );
+    // The short name of an ordinary file is still written.
+    assert_eq!(log[1], "long-notes.txt true", "{log:?}");
+}
+
+/// The short name of a file of a blocked extension keeps the extension's
+/// first three letters, so it is refused too.
+#[cfg(windows)]
+#[test]
+fn a_blocked_file_is_not_written_by_its_short_name() {
+    let Some((dir, log)) = write_by_short_names(&["helper-tool.exe"]) else {
+        return;
+    };
+    assert!(
+        log[0].starts_with("helper-tool.exe nil ") || log[0].starts_with("helper-tool.exe false "),
+        "{log:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a/helper-tool.exe")).unwrap(),
+        "orig"
+    );
 }
