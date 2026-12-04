@@ -244,6 +244,23 @@ pub(crate) fn take(start: u64) -> Option<Vec<(u32, u32)>> {
 /// compare with the records last seen leaves the slots between as they are.
 pub(crate) const COALESCE_SLOTS: u64 = 64;
 
+/// The runs of the records `[first, last)` (slots of `step` bytes from
+/// `start`) that a page boundary does not cross: each begins at a record and
+/// holds as many as the page its first record starts in leaves room for, at
+/// least one, so a record across a page's end is alone in its run. The
+/// fallback's pages (`plan_parts`) and a written range's whole records
+/// (`descriptor`'s `sync_record_parts`) are split this one way.
+pub(crate) fn each_page_run(start: u64, step: u64, first: u64, last: u64, page_size: usize, mut run: impl FnMut(u64, u64)) {
+    let mut index = first;
+    while index < last {
+        let at = start + index * step;
+        let within = page_size as u64 - at % page_size as u64;
+        let n = (within / step).max(1).min(last - index);
+        run(index, index + n);
+        index += n;
+    }
+}
+
 /// The parts of the heap `sync_heaps` looks at, `(from, to, fallback)` in
 /// bytes, in order and apart from one another (parts that read the same slots
 /// at once would race on the records last seen).
@@ -278,14 +295,9 @@ pub(crate) fn plan_parts(start: u64, end: u64, step: u64, mirrored_count: u32, r
         // one across its end. One across either end is a part of its own.
         let first = (from - start) / step;
         let last = ((to - start).div_ceil(step)).min(mirrored);
-        let mut index = first;
-        while index < last {
-            let at = start + index * step;
-            let within = page_size as u64 - at % page_size as u64;
-            let n = (within / step).max(1).min(last - index);
-            parts.push((index, index + n, true));
-            index += n;
-        }
+        each_page_run(start, step, first, last, page_size, |index, end| {
+            parts.push((index, end, true));
+        });
     }
     parts.sort_unstable_by_key(|&(first, last, _)| (first, last));
     let mut merged: Vec<(u64, u64, bool)> = Vec::with_capacity(parts.len());
