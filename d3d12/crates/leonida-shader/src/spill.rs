@@ -84,9 +84,12 @@ pub fn user_data(p: &mut Program, native: &NativeProgram) -> usize {
     rewrite(p, &spilled, FIRST, 0)
 }
 
-/// User registers of a graphics stage (`d3d12_xs.h`: 32 per stage, of which
-/// the compiler keeps 8): a layout entry at this user-data index or above
-/// has no register.
+/// User registers of a graphics stage (32 per stage, the compiler keeping 8:
+/// `docs/d3d12_vulkan.md`, from Mandy's census of the s8 base): a layout
+/// entry at this user-data index or above has no register. The threshold is
+/// the same for every non-compute stage, but a mesh program may receive its
+/// registers shifted by 8 (undecided), so its true threshold may differ: the
+/// log line names the stage so mesh can be filtered out.
 pub const GRAPHICS_USER_REGISTERS: u32 = 32;
 
 /// `LEONIDA_GFX_SPILL_PTR=<sgpr>`: arms the graphics rewrite
@@ -140,7 +143,7 @@ fn note_graphics_overflow(native: &NativeProgram, overflow: &[(u32, u32)]) {
         .is_ok_and(|mut s| s.insert(hash));
     if fresh {
         eprintln!(
-            "graphics overflow: program {hash:016x} ({:?}) has {} parameters ({} dwords) in overflow memory",
+            "graphics overflow: program {hash:016x} stage={:?} has {} parameters ({} dwords) in overflow memory",
             native.stage,
             overflow.len(),
             overflow.iter().map(|e| e.1).sum::<u32>()
