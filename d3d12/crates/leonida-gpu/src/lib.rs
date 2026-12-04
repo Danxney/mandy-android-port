@@ -42,6 +42,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod mesh_fallback;
 #[cfg(any(windows, test))]
 mod drops;
 #[cfg(windows)]
@@ -131,6 +133,8 @@ mod tdr;
 #[cfg(windows)]
 mod texture;
 pub mod timeline;
+#[cfg(windows)]
+pub mod title_range;
 #[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
