@@ -327,6 +327,15 @@ pub fn save_library() {
     super::library::save(true);
 }
 
+/// Leonida: as [`save_library`], and tells what was written: the size in bytes of the library as
+/// last serialised (0 if none was yet) and how many pipelines this process made or loaded. Used
+/// by the warm's periodic save, which logs both.
+pub fn save_library_report() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    super::library::save(true);
+    (super::library::SAVED.load(Relaxed), super::library::MADE.load(Relaxed) + super::library::LOADED.load(Relaxed))
+}
+
 /// Leonida: as [`make`], on `threads` threads (as the game's pipeline workers), with the pipeline
 /// library in use ([`use_library`]), as the game makes pipelines: each is loaded from the library by
 /// the name the game looks it up by, or made (from the driver's cache, which [`make`]'s processes
