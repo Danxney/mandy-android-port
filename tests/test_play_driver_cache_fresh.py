@@ -1,7 +1,8 @@
 """d3d12/scripts/play-nvidia.ps1, the fresh driver cache block: before the precompile, this game's NVIDIA cache files
-(those driver-cache-files.txt notes) are removed and warm-done.txt is put aside when the translation was never
-precompiled here or the last precompile found the cache full. The block is run alone in Windows PowerShell with a
-stand-in for `leonida warm --limit 0` and temporary folders: no game, no driver cache of this PC is touched."""
+(those driver-cache-files.txt notes) are removed and warm-done.txt is put aside when the last precompile found that
+cache full, and only then: a new translation alone leaves the cache as it is, and a precompile that started afresh
+does not mark it full again (no hour-long precompile at every start). The block is run alone in Windows PowerShell
+with a stand-in for leonida.exe and temporary folders: no game, no driver cache of this PC is touched."""
 
 import json
 import os
@@ -76,15 +77,12 @@ class FreshDriverCacheTests(unittest.TestCase):
     def left(self) -> set:
         return {p.name for p in self.cache.iterdir()}
 
-    def test_a_new_translation_starts_the_cache_afresh(self):
+    def test_a_new_translation_alone_keeps_the_cache(self):
         ran = self.start(made_before=0)
-        self.assertEqual(self.left(), {"ffffother.nvph", "not-a-cache-file.txt"})
-        self.assertIn("--again", ran["args"])
-        self.assertEqual(ran["before"], 0)
-        self.assertFalse((self.pipes / "warm-done.txt").exists())
-        self.assertTrue((self.pipes / "warm-done.txt.old").exists())
-        self.assertFalse((self.pipes / "driver-cache-files.txt").exists())
-        self.assertIn("2 old files removed", ran["said"])
+        self.assertEqual(len(self.left()), 4)
+        self.assertNotIn("--again", ran["args"])
+        self.assertTrue((self.pipes / "warm-done.txt").exists())
+        self.assertTrue((self.pipes / "driver-cache-files.txt").exists())
 
     def test_a_translation_made_here_before_keeps_the_cache(self):
         ran = self.start(made_before=90000)
@@ -92,28 +90,38 @@ class FreshDriverCacheTests(unittest.TestCase):
         self.assertNotIn("--again", ran["args"])
         self.assertTrue((self.pipes / "warm-done.txt").exists())
 
-    def test_a_cache_seen_full_is_started_afresh_without_asking_the_translation(self):
+    def test_a_cache_seen_full_is_started_afresh(self):
         (self.pipes / "driver-cache-full.txt").write_text("0002aaaa1111.nvph", encoding="ascii")
         ran = self.start(made_before=90000)
         self.assertEqual(self.left(), {"ffffother.nvph", "not-a-cache-file.txt"})
         self.assertIn("--again", ran["args"])
+        self.assertEqual(ran["before"], 0)
         self.assertFalse((self.pipes / "driver-cache-full.txt").exists())
+        self.assertFalse((self.pipes / "warm-done.txt").exists())
+        self.assertTrue((self.pipes / "warm-done.txt.old").exists())
+        self.assertFalse((self.pipes / "driver-cache-files.txt").exists())
+        self.assertIn("2 old files removed", ran["said"])
         self.assertIn("it was full", ran["said"])
 
     def test_the_switch_turns_it_off(self):
+        (self.pipes / "driver-cache-full.txt").write_text("0002aaaa1111.nvph", encoding="ascii")
         ran = self.start(made_before=0, env_off=True)
         self.assertEqual(len(self.left()), 4)
         self.assertNotIn("--again", ran["args"])
 
     def test_nothing_happens_without_a_note_of_the_files(self):
+        (self.pipes / "driver-cache-full.txt").write_text("0002aaaa1111.nvph", encoding="ascii")
         (self.pipes / "driver-cache-files.txt").unlink()
         ran = self.start(made_before=0)
         self.assertEqual(len(self.left()), 4)
         self.assertNotIn("--again", ran["args"])
 
-    def test_the_precompile_says_when_the_cache_is_full_and_marks_it(self):
+    def test_the_precompile_marks_a_full_cache_unless_it_started_afresh(self):
+        # Marked full after an ordinary precompile only: a cache emptied just before that one translation fills
+        # again would otherwise be emptied at every start.
         text = SCRIPT.read_text(encoding="utf-8-sig")
-        self.assertIn("Set-Content -Path $fullMark", text)
+        self.assertIn("if ($fullMark -and -not $freshWhy) { Set-Content -Path $fullMark", text)
+        self.assertEqual(text.count("Set-Content -Path $fullMark"), 1)
 
 
 if __name__ == "__main__":
