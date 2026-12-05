@@ -73,6 +73,18 @@ pub(super) fn folder() -> Option<PathBuf> {
 /// started at creation, since the start.
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
+
+std::thread_local! {
+    /// Leonida: whether the last pipeline this thread asked [`pipeline`] for by name is in the library now
+    /// (loaded from it, or made and stored), for `leonida warm`'s store ([`super::known::store`]). Plain
+    /// data, no destructor.
+    static LAST_KEPT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Leonida: [`LAST_KEPT`], which goes back to false.
+pub(crate) fn take_last_kept() -> bool {
+    LAST_KEPT.with(|kept| kept.replace(false))
+}
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
@@ -582,6 +594,7 @@ pub(crate) fn pipeline(
     let refused = match loaded {
         Ok(pso) => {
             LOADED.fetch_add(1, Ordering::Relaxed);
+            LAST_KEPT.with(|kept| kept.set(true));
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
                 format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
@@ -610,6 +623,7 @@ pub(crate) fn pipeline(
     // differs) is refused, which leaves the library as it was.
     if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
         library.added.fetch_add(1, Ordering::Relaxed);
+        LAST_KEPT.with(|kept| kept.set(true));
     }
     Ok(pso)
 }
@@ -644,6 +658,10 @@ fn in_play_most() -> u64 {
     })
 }
 
+/// How the last [`save`] ended, for whoever asks right after: 0 nothing was written (nothing was
+/// added, or the library is left to the end of the run), 1 the library was written, 2 a write failed.
+pub(crate) static SAVE_OUTCOME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
@@ -655,8 +673,10 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
+    SAVE_OUTCOME.store(0, Ordering::Relaxed);
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
+        SAVE_OUTCOME.store(2, Ordering::Relaxed);
         return;
     }
     let tmp = dir.join(LIBRARY_FILE).with_extension("tmp");
@@ -697,6 +717,7 @@ pub(crate) fn save(now: bool) {
             if let Err(e) = serialise(&library.library, &tmp, size) {
                 tracing::warn!(error = %e, "host pipeline library not serialised");
                 let _ = std::fs::remove_file(&tmp);
+                SAVE_OUTCOME.store(2, Ordering::Relaxed);
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
@@ -726,6 +747,7 @@ pub(crate) fn save(now: bool) {
     let written = library_written
         .and_then(|()| write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes()))
         .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+    SAVE_OUTCOME.store(if written.is_err() { 2 } else { u8::from(bytes > 0) }, Ordering::Relaxed);
     match written {
         Ok(()) => tracing::info!(
             bytes,

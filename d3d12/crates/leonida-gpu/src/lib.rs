@@ -42,6 +42,8 @@ pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod mesh_fallback;
 #[cfg(any(windows, test))]
 mod drops;
 #[cfg(windows)]
@@ -69,6 +71,10 @@ mod fg;
 mod fsr;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod smooth;
+/// Hardware ray tracing (`LEONIDA_HW_RT=1`): DXR 1.1 structures for the
+/// title's `XboxBvhBuilder` calls (`leonida-hle`'s `xboxbvh` module).
+#[cfg(windows)]
+pub mod hwrt;
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
@@ -128,6 +134,8 @@ mod tdr;
 mod texture;
 pub mod timeline;
 #[cfg(windows)]
+pub mod title_range;
+#[cfg(windows)]
 pub mod titlewrite;
 #[cfg(windows)]
 mod upload;
@@ -154,7 +162,10 @@ pub fn frame_phase() -> u32 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
-pub use shadow::{title_memory_gpu_read_only, title_memory_write_combined};
+pub use shadow::{
+    title_memory_gpu_read_only, title_memory_is_gpu_read_only, title_memory_is_write_combined,
+    title_memory_write_combined,
+};
 #[cfg(windows)]
 pub use watch::{
     kernel_writing, remap_boost, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,

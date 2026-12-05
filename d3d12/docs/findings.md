@@ -400,6 +400,11 @@ card. It does not take the two programs of 256 threads (`CS_AlphTransmissionPref
 `...DepthTileGenerationMip1`: its host waves would have to meet), which keep their form.
 For the water: `...GenerateTiles` named, with `LEONIDA_WATER_TRANSMISSION=1` in the window's
 environment so that the family runs.
+Done (RTX 5070, 2026-11-29 and 30): in its own form the tile list left 8 x 8 groups of the volumetrics' output
+unwritten at random, black blocks that moved over the water from frame to frame; named, none. With the loop
+convergence on 32-lane hosts on by default (`LEONIDA_LOOPS_WAVE`, #2662) its own form has none either, unnamed
+(Series X, 1440 lines, under the water and seen from above), so it is not named. The launcher runs the family by
+default (`LEONIDA_WATER_TRANSMISSION=0` drops it).
 
 **Every compute program of that run by form, and the approximate ones by name
 (2026-11-27).** `translate_cdxil --census` with `LEONIDA_WAVE_WHY=1` (the host settings of
@@ -562,6 +567,46 @@ stops at 1,000. If something makes static samplers on the device before the list
 runs and not in others, those runs fall back to the driver; the log then names the file
 to delete to begin anew.
 
+### The precompile and the game's pipelines (2026-12-01)
+
+Right after a precompile (`leonida warm`) that had just made the 4,875 pipelines earlier runs drew
+with, the game compiled 1,100 to 2,300 of them again in the world (runs d257, d285, d286, d287): a
+few to thirty a second, frames of 2 to 10 s for minutes (the launcher waits up to 10 s a frame for a
+pipeline), up to 3,800 draws a frame dropped in the first world frames. Two causes, both fixed:
+
+- **The precompile's processes had no places.** `places::start` took the list's folder from the
+  library's, which only the title's run sets, so in those processes a static sampler took the place
+  its first pipeline gave it, and the driver kept their pipelines under other places than the
+  game's. They now make the listed samplers first, as the game does, and write nothing to the list
+  (`places::use_list`). On the card (`what_a_precompile_makes_the_game_finds_in_the_drivers_cache`):
+  precompiled with the list, a compute and a graphics pipeline took 11.0 and 4.4 ms and a game-like
+  process then 1.1 and 0.8 ms; without it, 12.8 and 4.5, then 9.0 and 5.3 (compiled again).
+- **The driver's cache on disk does not keep what the precompile compiles.** Of 400 pipelines the
+  precompile of run d287 had made, 116 were compiled again by the next process to ask for them (138 s
+  in all; the other 284 about 2 ms each), with the launcher's own settings and with none alike; and in
+  the four minutes run d287's game compiled 1,700 pipelines, none of the driver's files for it was
+  written. The pipeline library is ours, and the game looks there first (a run of 2026-11-27: 2,338
+  loaded, none made), but only a run that ends normally writes it, so test runs never did, and on
+  this PC it was last written on 2026-11-29. The precompile now puts its pipelines into the library
+  itself (`warm --store`: one process with the library and the list in use as the game has them, on
+  8 threads; `library-done.txt`; `LEONIDA_WARM_LIBRARY=0` leaves it alone). The first store after a
+  change of the translator took 388 s for 4,875 (the driver's cache still had about 70 % of them),
+  and the library grew from 1.64 to 2.02 GB. In the run after it (d289) the game loaded 3,540
+  pipelines from the library and made 74; some 700 were still being loaded when the world came up,
+  at 112 to 122 ms a frame instead of seconds, against 2,000 being compiled in d287.
+
+The checks of a precompile against a fresh driver cache use test runs that end by a forced stop,
+which writes neither the library nor (it seems) the driver's cache: a storm in the run after one is
+what the next start of the game would meet too.
+
+A load from the library is quick once the driver's cache for the process's name has seen the pipeline:
+400 loaded as `leonida_sm.exe` (the launcher's name with frame generation off) took 43 s together the
+first time (90th percentile 214 ms), 16 s the next; as `leonida.exe` 28 s. With the precompile's notes
+by translation alone, a start as `leonida_sm.exe` after one as `leonida.exe` made nothing and came up
+with 1,700 pipelines still loading, 5.4 s a frame (run d291). The notes are per name now and the store
+loads what the library has under the new name (61 s for 4,875 instead of a 10-minute compile); the next
+start (d293) came up with 505 loading, at 74 to 110 ms a frame, none left after two and a half minutes.
+
 ## What is next
 
 1. The preparing thread: split what one submission does over two threads in a row; ask
@@ -603,7 +648,7 @@ and 82.1 ms). "A/B" means the switch turned every 20 s inside one run (`LEONIDA_
 | What | How measured | Result |
 |---|---|---|
 | `LEONIDA_PLACED_UNDECLARED` (a copy at its place whose destination no flight declares is the title's own) | A/B, 8 phases | 73.9 ms median with it, 88.5 without; the submitting thread's wait for flights 2 to 4 ms a frame against 6 to 21. On by default. |
-| `LEONIDA_PORT_GUARD`, `LEONIDA_PORT_JOURNAL` | A/B, 22 phases | 83.7 ms with neither, 87.4 with the guard, 91.4 with the journal, 88.9 with both. No gain here; off. (The guard measured again on 2026-11-29 in 147 phases: -0.47 +-0.18 ms; on in the launcher since.) |
+| `LEONIDA_PORT_GUARD`, `LEONIDA_PORT_JOURNAL` | A/B, 22 phases | 83.7 ms with neither, 87.4 with the guard, 91.4 with the journal, 88.9 with both. No gain here; off. (The guard measured again on 2026-11-29 in 147 phases: -0.47 +-0.18 ms; on in the launcher since. The journal measured again on 2026-12-02, RTX 4070 Laptop, Series S, walking, two runs of 38 pairs in turns of 8 s: the frame's median -1.43 +-1.96 and -1.38 +-1.29 ms; on in the launcher since.) |
 | `LEONIDA_JOIN_PARTS` (8 against 1), with thin lists off | A/B, 11 phases | 112.3 against 114.0 ms: none. |
 | `LEONIDA_THIN=0` | one run | 117.1 ms at 9,500 draws, against 95 to 104 at 9,000 to 11,000 with thin lists. Worse; the launcher keeps them on. |
 | `LEONIDA_D3D12_BACKGROUND=0` (the driver's background shader work off) | one run | 118.6 ms at 7,200 draws against about 80. Worse: the card keeps the shaders' first versions. |
@@ -1057,7 +1102,9 @@ the card's own 55 ms.
   9,216 copies and 52 MB in a run of 8 minutes) cost the frame's median -0.33 +-0.50 and +0.34 +-0.25 ms, the
   submitting thread +0.06 +-0.33 and +0.28 +-0.17: on. And 16 parts against 8 (runs d49, 147 phases): the frame's
   median -0.05 +-0.40 and +0.12 +-0.31 ms, the submitting thread -0.43 +-0.31 and -0.40 +-0.21; the frame does not
-  stand at that thread alone, so the launcher keeps 8.
+  stand at that thread alone, so the launcher keeps 8. And 8 against 4 (run d296, 2026-12-01, 112 phases; at most 4
+  is what ImTaneax/VIctory-RTX3050-4gb 2b3030f measured faster than 16 on a laptop RTX 3050): with 8 the frame's
+  median -0.43 +-0.88 ms, means +0.37 +-0.98, the card +0.12 +-0.35, the submitting thread -3.18 +-0.32: 8 stays.
 - **What a frame waits for, from a timeline of three frames standing (run d46, 50 ms a frame; the first start of a
   new translation, so the driver's background thread was still compiling, 39 ms a frame):** the card ran 27.5 ms a
   frame and stood 22.4 ms between submissions, behind a DirectStorage thread (7.6 ms of that idle chain), textures'
@@ -1167,6 +1214,16 @@ the card's own 55 ms.
   and -1.00 +-0.90, the submitting thread -2.88 +-0.50 and -2.62 +-0.49, the card -0.58 and -0.27. A gain of about a
   millisecond a frame, three of the submitting thread; what it risks is a quiet texture's change seen up to 16 turns
   late, which a tour with it on is to show.
+  The hash itself (`texture::digest`, over a texture's memory at every check that is not skipped, and over all of it the
+  first time it is seen) was a fold of 64x64-bit multiplications that ran at 23.5 GB/s at every size from 16 KiB to
+  256 MiB: the multiplications were its limit, not the memory. Eight lanes of AES rounds (`texture::digest_aes`, with
+  AES-NI, the folded one without) run at 139, 121, 108, 114 and 70 GB/s on 16 KiB, 256 KiB, 2 MiB, 32 MiB and 256 MiB
+  (best of five, `digest_speeds`, a Ryzen 7 7800X3D: 4.6-5.9 times from cache, 2.9 times from memory). A first version,
+  whose lanes met by one round, had pairs of one-bit changes with one digest (1,328 in a million with four lanes; the
+  test of pairs has the eight-lane form as its negative control, 83 in its pairs); with each lane through two rounds before they meet, none in 2.2 million pairs (the
+  test as first run, with every third bit of the 520 bytes; it keeps every seventh to take 7 s), as with the folded
+  one. No frame time was taken with it: the 38 to 40 MB of guarded textures the code counted for one
+  save a frame are 1.7 ms at 23.5 GB/s and 0.3 to 0.6 ms at the speeds above, on the submitting thread.
 - **Open: the copies behind aliased views could go.** The title reads R32_UINT textures its compute programs write
   through R9G9B9E5 views it places over them, and the host copies the texels into a texture of the view's format
   through a buffer (`texture::alias`; 1.0 ms of a timing run's frame for the 2560x1440 one, about 1.6 ms with the
@@ -1391,6 +1448,54 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
 
 ### Where the card's time is not (2026-11-30)
 
+- **NVIDIA's own forms of max/min/med3 and the legacy product (`LEONIDA_HOST_FLOAT`, on) cost and gain nothing in
+  the standing scene** (2026-12-01; KyleS98/VIctory-Neo e23accf from readmet3xt-lab/foxhound 9b11fac5). Timing runs
+  at 1,080 lines, no generated frames: d294 before, 51.82 ms of the card's timed work a frame; d306 with them, the
+  second run of their pipelines, 51.81. (The first run, d303, right after compiling all 4,875 of them, gave 54.51,
+  and the clamp passes, which the change does not touch, were 0.55 ms slower in it too: the driver's background
+  compiles of new pipelines, as after every translation change; a timing run of a new translation is to be the
+  second.) Every form gives the console's bits on this card (`host_forms_give_what_the_spelled_out_ones_give`).
+  Left on: the code is shorter, and the source measured the title's pipelines 50.7 -> 40.3 ms in replays of the night
+  drive on an RTX 4070 SUPER where the old forms spilled.
+- **Near surfaces taking the light stand-in's estimate (`LEONIDA_AMBIENT_NEAR=1`, off) is not shown to be needed
+  here** (2026-12-01, runs d304 without and d305 with, the tour recorded, no generated frames). Its source
+  (DoubleGhosty/cool_fox b0906d4, NoLogicAlan's fix of its issue #151) saw stale 16x16 probe tiles kept on faces
+  and hair by the pass's larger-of-two; Leonida's pass caps what was there by the estimate already, and no such
+  mosaic was found in the frames without it. The two tours ended their moves in other places (the frames of a move
+  are not the same views from run to run), so the comparison is of the frames each has: faces and hair clean with
+  it, a corridor by a window very dark with it (the source's own caution: it may darken rooms that are right).
+  Left off; a standing comparison of one view is what would settle it.
+- **Up to 6 GB of title memory windows in card memory the CPU maps instead of 3 moves almost nothing on this PC**
+  (2026-12-01, run d314, `LEONIDA_WINDOWS_BAR_MB=6144`, standing, no generated frames). With 3 GB (run d309) 759
+  windows lay there (3,156 MB) and 340 in the PC's memory alone (1,500 MB, read over the bus); with 6 GB, 798
+  (3,344 MB) and 413 (1,744 MB). The windows' line (80 hundredths of the card's budget) stopped them, not the cap:
+  the budget was 12.2 GB, 10.1 GB of it in use, as other programs held 4.4 GB of the card's 16 (counted with
+  nothing of ours running: `\GPU Adapter Memory(*)\Dedicated Usage`). The frame's median 76.2 ms against 73.7 in
+  d309 (other views of the idle camera). The launcher's 3 GB stays; with the card's memory free, more windows
+  would go there under the same line. Over that run the card received 3.9 GB/s over PCIe at the median (10.3 at
+  p90) and sent 5.1 GB/s (11.3 at p90; `nvidia-smi dmon -s t`, the samples at 80 % use or more), on a PCIe 4.0 x8
+  link.
+- **The paired form for the heaviest single compute passes is no clear gain** (2026-12-01, timing runs d312
+  without and d316 with 16 of them added to `LEONIDA_PAIRED_FOR`, the second run of their pipelines). The
+  screen probes' temporal resolve, the biggest at 2.0 ms, is the same either way, as are TAA and the shadow
+  masks; the bent cones (0.51 -> 0.24 ms) and the probes' injection (0.48 -> 0.24) gain, the probes' spatial
+  filter (0.42 -> 0.63), the material masks (0.34 -> 0.69), the deep ocean texture (0.63 -> 0.89) and one final
+  gather (1.03 -> 1.31) lose. The classified passes moved both ways with what the idle camera faced (the terrain
+  and foliage of the two runs differed by 1.5 ms each). Not taken.
+- **A clamp pass waiting only for its record buffers is no quicker than one waiting for every shader write**
+  (2026-12-01, run d302, `LEONIDA_AB=4,LEONIDA_EXP_BATCH_WAIT_SOURCES`, 109 phases standing, no generated frames):
+  with it the frame's median +0.07 +-0.39 ms, means +0.10 +-0.39, the card busy +0.26 +-0.37, the submitting thread
+  +0.01 +-0.23. A barrier on the record buffers costs the card what one on every resource does. Left as it was.
+
+- **Legacy multiplies as plain products where the zero rule cannot apply are worth about 1 %** (2026-12-01,
+  `LEONIDA_LEGACY_PLAIN=1`, off). Timing runs standing at 1,080 lines, no generated frames, the same build, with
+  every pipeline loaded from the library (d294 without, 81 reports; d297 with, 85): the card's timed work 51.82 ->
+  51.25 ms a frame, the heaviest kinds moving both ways by up to 0.17 ms (as much as two runs of one build differ:
+  d283 and d294, 51.75 and 51.82). In the heaviest mesh programs compares and selects run one to one with the
+  multiplies (the foliage skin program, `89a622617919c92a`: 14,872 DXIL instructions, 1,468 compares, 1,408 selects,
+  1,018 multiplies, 627 raw loads), so taking part of them away is little for a card that waits inside its work
+  rather than computing (below). Left off.
+
 - **The card runs at full speed and well under its power.** Sampled every second through a tour (run d234,
   `nvidia-smi`, the 269 samples at 80 % use or more): graphics clock 2,715 to 2,730 MHz, memory 9,001 MHz (its
   most), P0 throughout, 101 W median (62 to 105) of its 165 W limit, 54 C, use 99 %, memory controller 37 %; the
@@ -1489,6 +1594,119 @@ either a rendered one (mean grey difference 0.05 to 0.3 of 255 against its own r
   +0.77 +-0.33, means +0.87 +-0.32, p90 +0.99 +-0.72: the submitting thread holds the frame as much as the card does,
   and the compare and the ranges cost it more than the card saves. A recorded tour with it on (run d265, 468 frames)
   had no fault (rooms lit, no torn geometry; the flagged cells were reflections and edges in a fast turn). Off.
+- **What the card compares after submissions is nearly all one range** (run d272: the five-second lines count the
+  compares of copies in the card's memory now): 0x3d330000+0x9300000, the 147 MB of the title's heap that views of
+  the whole heap declare written (the skinning passes', `host/card_steps.rs`), 4 times a frame, 624 of some 660 MB a
+  frame; every other range 1 MB a frame or less. Comparing only the pieces found written lately would leave what
+  shaders wrote elsewhere out of title memory until a later compare, and other copies refreshed from title memory
+  after the flight has landed (when no crossing is seen any more) would take the older bytes: the torn geometry
+  again. Not done.
+- **Parts of submissions joined, measured again with thin lists on** (as the launcher has them since; the table
+  above has 8 against 1 with them off at nothing). 8 against 1 by turns of 4 s standing (run d273, 111 phases at
+  7,500 to 15,000 draws): the frame's median -8.93 +-0.39 ms, means -10.42 +-0.40, p90 -15.67 +-0.86, the card
+  busy -9.69 +-0.35, the submitting thread -12.61 +-0.38; 63 parts a frame, 43 of them joined to the one before.
+  A recorded tour with it (run d274, 507 frames) had no fault (the flagged cells were fast turns). 16 against 8 (run
+  d275, 108 phases): the frame's median +0.02 +-0.40 ms, means -0.18 +-0.40, the card -0.16 +-0.31, the submitting
+  thread -0.65 +-0.32: nothing more to join. The launcher's 8 stays; the code's default stays 1 for starts without
+  it.
+- **Batches of indirect records stay open past programs that only read through views picked from the heap: 928
+  clamp passes a frame become 175 to 186, the card 3.7 ms a frame lighter** (`LEONIDA_BATCH_HEAP_READS`, on;
+  2026-12-01). With `LEONIDA_INDIRECT_BATCH=4` a batch ended at any storing program that picks buffer views from
+  the heap by an index it computes (`draw.rs` `stores_declared`: its use of the table of strides), 793 of the 928
+  batches a frame standing (run d275, `LEONIDA_BATCH_WHY`): the meshlet culling passes and, behind them, the 934
+  `CS_RaytracingResolve` dispatches a frame (265 programs, 1.4 ms of the card's timed work), each of which ended
+  the batch the next one read its record from. But `pipeline::stores_bound` already says no of every store that
+  goes through a view not found at a fixed place of a table or around a root view, a picked one among them: what
+  the extra rule left out was programs that only read through picked views (bindless material data). Without it
+  (run d311): 175 to 186 batches a frame, 8 of them ended for stores not declared (scalar stores, code not
+  known), 44 to 47 for a record declared written since the pass (the culling passes store their records through
+  views their binds declare: 27 before) and 50 to 53 for a full table or another source; 8,300 to 9,000
+  executions read from an open batch. By turns of 4 s standing (run d310, 53 phases): the frame's median -2.11
+  +-0.69 ms, means -1.86 +-0.86, the card busy -3.67 +-0.43, the submitting thread +0.48 +-0.73. A timing run
+  with it (d312) has the card's timed work 60.5 ms a frame against 63.2 (d306), the clamp passes 5.2 ms in 205
+  against 7.0 in 930 (each pass now clamps more records, and a timing run counts its wait for what came before
+  in it). The recorded tour (d313, 520 frames): 37 frames with one-frame cells, 67 cells, all in fast turns (the
+  camera through the player's head, palm trunks and the house's wall sweeping by), at the low end of the tours
+  before (29 to 62 frames, 91 to 176 cells); terrain, foliage, the house and the player drawn.
+  The batch pass also reads its job, the job count, the experiments' bits and the budget at once now (the job
+  waited for the count, and the budget took an atomic read of its own and a compare and exchange: four trips to
+  memory one behind the other), and a pass whose jobs fit in one group and all fit in what is left of the budget
+  adds them with one atomic it does not wait for; what it writes and charges is the same (the batched clamp's
+  WARP tests: budget charging, cut dispatches, the clamp of one execution against the batch).
+- **The write-combined part of a mixed copy is left out of the copy-back too: the card and the submitting thread
+  1 ms a frame lighter each** (`LEONIDA_WC_SUBRANGE_NO_BACK`, f85d1790a by hardly-relevant, on since 2026-12-01).
+  The copy the compares behind submissions go over most (147 MB of the 32-bit graphics heap, four times a frame)
+  spans the heap's GPU read-write parts: 47 MB write-combined (`0x2404`) and 100 MB cached (`0x2004`). The rule
+  for whole write-combined copies (`LEONIDA_WC_NO_BACK`) never took it; this one subtracts the write-combined
+  part, as `LEONIDA_GPU_READ_ONLY_NO_BACK` does the read-only ones, so what shaders write there stays on the card
+  (the console's CPU reads such memory uncached, rarely). By turns of 4 s standing (run d317, 55 phases): the card
+  busy -0.99 +-0.40 ms a frame, the submitting thread -0.99 +-0.40, the frame's median -0.68 +-0.61, means -0.48
+  +-0.68. The recorded tour with it (d318, 581 frames): 49 frames with one-frame cells, 79 cells, all where the
+  camera swings (faces close by, palm fronds against the sky), as in the tours before; nothing torn.
+- **Mesh executions launched by an amplification stage, with no clamp pass** (`LEONIDA_MESH_AMPLIFY`,
+  `indirect/amplify.rs`). The title's mesh draws are indirect executions of one record each, written by its culling
+  passes: 8,600 a frame standing at the waterside, clamped by 955 batch passes (run d275, `LEONIDA_BATCH_WHY`: 802 of
+  them ended by programs whose stores are not all declared). A benchmark on the card (9,000 mesh draws of about a
+  microsecond each; not committed): records clamped every 9 draws 23.9 ms, read as they are 10.8 ms, through an
+  amplification stage that reads the record itself 10.7 to 11.5 ms. A wait for every earlier shader write every 9
+  draws costs nothing there (11.1 ms) unless the stage declares a writable view: with the list budget's view, 4.4 ms
+  against 1.1 for the lightest draws and 241 against 200 for heavy ones, the view merely declared and never written
+  as much. So the stage writes nothing: with the switch, mesh pipelines are made twice, the second time with a stage
+  that reads the record through a root view appended to the root signature and launches X groups, Y and Z as 1, none
+  past 65,535 (the batched clamp's rule for a mesh record), and the execution waits for earlier writes alone where a
+  batch would have opened; mesh shaders declare the stage's payload with the switch (D3D12 refuses the stage in front
+  of one that declares none: E_INVALIDARG; one that declares it runs without the stage too). The list's budget is not
+  charged for these records (the largest of the title's in 55 runs with batches asked for 2,828 groups). In the
+  world (run d276) 7,540 mesh executions a frame went through the stage with 18 waits a frame: the batches still
+  opened for the other indirect executions carry the waits the mesh ones need. A recorded tour with it (d276, 419
+  frames) drew the terrain, foliage, the house and the people as without it (the flagged cells were fast turns).
+  **By turns of 4 s standing it is slower** (run d279, 108 phases): the frame's median +4.42 +-0.40 ms, means +6.52
+  +-1.27, the card +7.64 +-0.68, the submitting thread -0.00 +-0.35. The passes did not go: 860 batches opened a
+  frame in that run against 871 without the stage (d275). They open for the indirect dispatches and vertex draws,
+  and the mesh executions only read from batches those had opened; what the stage adds, some 0.6 us of the card a
+  mesh draw (about 12,000 a frame through it in its phases), is all that changed. The benchmark's draws (one mesh
+  program of a few instructions) did not show that cost. Off; the switch stays, mesh pipelines are made only with
+  it, and translations are as before without it. (Its first runs also compiled some 570 of the stage's pipelines in
+  the game after a warm that had made them, not found why; with the switch off nothing of it is made.)
+- **The title told at its first signal, and three frames ahead, do nothing here** (after ImTaneax's
+  VIctory-RTX3050-4gb bd79bb1 and 5f0a1d5, measured there on a 4 GB laptop card where the title polled 32 to 81 ms
+  a frame for the card). Both by turns of 4 s in one run standing (d280, 112 phases): the relay landing up to the
+  title's first signal and telling it at once (`LEONIDA_RELAY_EACH`) the frame's median +0.73 +-0.46 ms, means +0.85
+  +-0.49, the card +0.32 +-0.28; three frames ahead against one (`LEONIDA_SUBMIT_FRAMES=3`) +0.60 +-0.46, means
+  -0.31 +-0.50, the card -0.06 +-0.28. Here the card is the wall (about 95 % busy): the title learning sooner, or
+  running further ahead, has nothing to win. Both off.
+- **Lists' scratch in the card's memory pays here, and its spare chunks are now kept to the card's budget**
+  (`LEONIDA_SCRATCH_CARD`, `LEONIDA_SPARE_CARD_GROW`). Main turned card scratch off by default (TheGeogeo's
+  f8ad7e245, #2819: on an RTX 3090 the card's pool of 256 MiB let go of every chunk given back past it, 1,158 were
+  made a second, 35 ms a frame of `MakeResident`, the frame 64.6 ms against 33.3 without). Here, by turns of 4 s
+  standing on that main (run d281, 103 phases, the old pool): on against off, the frame's median -1.15 +-0.36 ms,
+  means -0.84 +-0.38, the card -1.72 +-0.30, the submitting thread +0.45 +-0.34; 48 chunks a second made in the
+  card's memory (28,800 in 597 s) and 3.7 ms a frame waited for their residency (median of the five-second lines;
+  2.84 at p90 with it on all the time in d275). Some 500 MB of scratch stood in use or spare against the 256 MiB
+  kept. With the spare chunks kept up to a sixteenth of the card's budget (1 GiB at most), those kept longest let
+  go first, and a guard that sends new chunks to the PC's memory past 1,000 made in 10 s (run d282, the same A/B,
+  96 phases): on against off the frame's median -1.87 +-0.30 ms, means -1.61 +-0.40, the card -1.94 +-0.24, the
+  submitting thread +0.10 +-0.32; 19.5 chunks a second made in the card's memory (10,600 in 544 s), 1.0 ms a frame
+  waited for residency (2.96 at p90); the guard never tripped. So card scratch is on again by default where the
+  card's budget is 9 GiB or more. What the guard does on a card like TheGeogeo's is not measured here: past 100
+  chunks a second it puts new chunks in the PC's memory for the rest of the run, which was the default there.
+- **A full driver cache file made every start compile in the game, and the launcher stopped seeing it.** The
+  launcher's precompile makes the pipelines in eight processes, which NVIDIA's driver gives one cache file each; the
+  first of each series (`...cffeec2.nvph`, the runtime's) had reached the 4 GB "Shader Cache Size" cap, so the
+  pipelines its process made were never kept and some 600 compiled in the game at every start (run d276: 920 being
+  made as the world opened, 2,222 draws dropped in a frame, frames of up to 1.1 s). The 19 files were moved aside
+  (`G:\gta6port\DXCache-leonida-old-1201`, 29.3 GB). The start after that compiled all 4,875 in the game (d278):
+  the launcher's note of its cache files had been replaced by the one file a precompile with nothing to make had
+  touched (d277). The note now keeps what was noted before beside what a precompile wrote. The lasting fix stays the
+  driver setting: "Shader Cache Size" unlimited.
+- **Pages written since they were taken go up by the 4 KiB that changed: the frame 1.7 ms shorter**
+  (`LEONIDA_TAKE_BLOCKS`, on). A page of a copy in the card's memory that the copy held before and the title wrote
+  since is compared with the CPU's side 4 KiB at a time, as the pages a landing wrote were (`Shadow::take_landed`),
+  and only the blocks that differ go up: 10 MB a frame against 27 to 28, the sends with their hash passes 1.3 to
+  1.8 ms of the card against 2.8 to 3.7. By turns of 4 s standing (run d271, 106 phases): the frame's median -1.69
+  +-0.38 ms, means -1.87 +-0.39, p90 -2.48 +-0.68, the card -1.84 +-0.32, and the submitting thread -1.87 +-0.31 as
+  well (it writes the blocks that changed, not the page). The dwords alone (`LEONIDA_SEND_CHANGED`) saved the card as
+  much but made 280,000 ranges a frame; blocks are few.
 - **The submitting thread, sampled again** (run d267, `LEONIDA_PROFILE` on `leonida-submit` 300 to 360 s standing,
   9,347 samples): 45 % waits (26 % in the kernel's waits, 20 % on condition variables for the wide threads and the
   line), and the rest spread out: refreshes on the wide threads 15 % (`Batch::refresh_spans`), the merge under
@@ -1590,3 +1808,186 @@ container 19).
   818, 820 and 821 s.
 - Left: the `ite` itself (`masks_in_order`, `paths`, `finish`: 232 s), lowering of the compute programs (167 s) and
   `spill::build` (98 s).
+
+## Table constant buffers filled once per list (2026-12-01)
+
+RTX 3080 10 GB, driver 32.0.16.2140, Windows 11, Series S settings, standing in the world (from #2850).
+
+- **A table that holds a constant buffer view is made afresh on every draw, and each such view got a scratch piece and a
+  fill of its own at submission.** A diagnostics count (`constants_line`, the frame meter's lines): 11,578 fills a frame
+  (5.8 MB), of which 3,327 (28.7 % of fills; 1.6 MB) were the first of their bytes in their list; the others copied bytes
+  the same list had already filled, with no write of title memory between.
+- **`LEONIDA_CONSTANTS_ONCE`** (`HostList::constants`, on by default): the same (source, bytes) asked again before the list
+  next writes title memory gets the first fill's memory, and its slot joins that fill (`FillTo::Slots`: with
+  `LEONIDA_CARD_STEPS=2` the card re-points every slot of a fill it takes). Switched every 20 s in one run (on minus off,
+  13 pairs of phases): the lists' steps on the submitting thread -0.99 ms a frame (+-0.07), its copies and fills -0.85 ms
+  (+-0.02), steps done on the card -0.16 ms, the frame's median -0.39 ms (+-0.14). Per-arm means (14 phases each): card
+  idle 7.21 ms off to 6.44 ms on (-0.77 ms), card busy unchanged (30.49 ms off vs 30.48 ms on).
+- Independent check on RTX 5070 12 GB, driver 621.40, Windows 10 22H2, Series S settings, `-NoFrameGen`, switched every
+  20 s in one run (on minus off, 4 of 9 pairs valid, 5 dropped for draw jumps; 0 errors / 0 device lost):
+  `copies_fills_ms` -0.659 +- 0.053 ms, `steps_ms` -0.475 +- 0.159 ms, `card_steps_ms` -0.165 +- 0.012 ms, whole-frame
+  median -0.175 +- 0.411 ms (no clear difference).
+
+## The title's low 4 GiB when a 32-bit reservation is refused (2026-12-04, #3337)
+
+- **Nothing holds the low 4 GiB for the title.** `title_range::keep` (`apps/leonida/src/main.rs`, before Streamline and
+  DLSS load) holds only [4 GiB, 2^37 - 64 KiB) for the whole run, so the CUDA reservations DLSS's start makes there
+  (36 GB at 0xf00000000 and 16 GB at 0x1800000000, measured by SandBar-developer/VIctory-SandBar, their
+  `docs/memory.md`; `cuInit`'s 68 and 28 GiB from 8 GiB in `title_range.rs`) should land above it here (hypothesis,
+  not measured in Leonida), and SandBar's fence around DLSS's start is not ported. A 32-bit request (`XMemVirtualAlloc` flags bit 0x4) goes to the
+  host in [0, 4 GiB): on an RX 7800 XT (no CUDA) the title's 185 MB `flags 0x7` reservation was refused with a 27.8 MiB
+  free run left, then the title stopped with `0x80000003` (#3337, reported, no log here).
+- **The refusal now says what fills that window, once** (`xmem::log_low_window_once`): the 32 largest free runs and the
+  32 largest allocations (committed bytes, type, and the owning module's file name or the title's own 32-bit
+  reservation); only for a reservation refused without commit. Which
+  library takes the room is not measured yet: it needs a log of an affected run.
+
+## The 32-bit window [2 GiB, 4 GiB) held for the title (2026-12-04, #3337)
+
+- **What changes** (`title_range::keep_low_window`, called by `title_range::keep` at the same place as the title's range,
+  before Streamline, DLSS and the drivers load): the free places of [2 GiB, 4 GiB) are reserved with no access, in pieces
+  of 1 GiB at most, and `XMemVirtualAlloc` places a 32-bit request (flags bit 0x4, no base) in them, the lowest place
+  that fits, as it does for the title's range above 4 GiB. Per console behaviour a request of this kind gets an address in
+  that window, and nothing else of the process lies there. A request the window cannot place (full, or the part held is
+  too small) is made of the host as before, anywhere below 4 GiB, and the warning says so (a power-of-two count of
+  them); the first refusal there still lists what fills the low window (`log_low_window_once`).
+- **What is held is what was free.** If something loaded before `keep` lies in the window, the rest is held and one
+  line says how many MiB of 2048 (`32-bit window: only part of [2 GiB, 4 GiB) was free to hold`). The window is held as
+  plain reservations (like the title's range, whose header says why placeholders do not fit write-watched memory), not
+  as one placeholder: a 32-bit request is still a placeholder (kind 0x42000) once the host makes it inside a released piece.
+- **Switch:** `LEONIDA_XMEM_LOW_WINDOW=0` holds nothing there (32-bit requests go to [0, 4 GiB) as before).
+- **Predictions (not measured, no run was made for this change):** on the RX 7800 XT of #3337 the title's 185 MB
+  `flags 0x7` reservation is no longer refused at the start (the log has no `XMemVirtualAlloc refused` with `flags 0x7`
+  and no `low window:` lines) and the address it gets lies in 0x80000000-0xffffffff. Unknown: whether a library that
+  loads with the process and needs an address below 4 GiB (a 64-bit image without high-entropy ASLR) fails to load
+  with the window held; if a start fails right after this change, run once with `LEONIDA_XMEM_LOW_WINDOW=0`.
+- **Test in a game run (not done here):** the log has `32-bit window held ... 2048` (or the one line of shortfall) near
+  the start; `XMemVirtualAlloc` at debug level shows the 32-bit reservations at 0x8xxxxxxx-0xfxxxxxxx. Series X and
+  Series S profiles, on an 8 GB NVIDIA card and on an AMD card, 300 s in the game without a device loss, once with and
+  once with `=0`.
+
+## XMem: the 2 MiB commit error and the working-set statistics (2026-12-04)
+
+- **A refused commit of 2 MiB pages is told as "not enough system resources" (1450).** `XMemVirtualAlloc` with
+  `MEM_COMMIT` and 2 MiB pages (no 64 KiB bit) that the host refuses for lack of memory (8, 14, 1816) now ends with
+  error 1450; 1455 (commit limit) is already one the console's allocator retries on, a bad parameter (87) is a different
+  answer and stays. Per console behaviour its allocator then goes from 2 MiB to 64 KiB pages and asks again; any other
+  code is a failed allocation, which is where the title's `0x8007000E` came from (hypothesis, from the console's
+  documented behaviour; no run yet). The host's own error is also kept for every refused request now: the logging after
+  it asked the host for more and the title read whatever was left (a test saw 0). `LEONIDA_XMEM_FALLBACK_ERROR=0`: as before.
+- **`XMemGetWorkingSetStatistics` writes the console's 0x78 bytes to a caller that passes a partition mask** (first
+  argument with 0x20000000 set); a caller without the mark gets the 0x50 older titles knew. `LEONIDA_XMEM_STATS_V2=0`:
+  0x50 bytes for all, the first argument ignored, the whole process's commit as the use, and nothing counted. The first argument is
+  a mask of partitions (0x20000001 is the title's, at all seven FSR call sites; 0x2 tools, 0x4 stacks, 0x8 kernel pool,
+  0x10 page tables); a partition not asked for stays zero, and so does what we cannot tell (stacks, DirectStorage, page
+  tables, tools). New fields: kernel pool (4 MiB used, 16 MiB of margin above, as the console gives), the peak, the
+  number of 64 KiB pages `XMemAllocatePhysicalPages` has given.
+- **The use is the title's own now:** the bytes it committed through `XMemVirtualAlloc`, its own `VirtualAlloc` and the
+  host heap behind `XMemAlloc` (an estimate: committed address ranges, so a recommit counts once; a decommit or release
+  takes exactly what lay in its range, a size of 0 being the whole allocation), plus
+  its physical pages at 64 KiB each, never more than the limit. Images, stacks and the Win32 heaps are not counted
+  (ASSUMED small beside the rest). The bandwidth-optimal limit is the console's; its use is the title's up to that
+  limit (use is not told apart by class here); both are zero in standard mode.
+  The log line at the first asking and every 1,024th now has the mask, the peak, the pages and the process's commit.
+- **Predictions (not measured, no run made):** the log's `used_mb` falls from about 27 GB (the process's commit, run 60)
+  to the title's few GB, always under `limit_mb`; no 185 MB refusal at the
+  start (the window above) and, where the host cannot commit 2 MiB pages, a retry with 64 KiB pages instead of
+  `0x8007000E`. If the title still frees about 406 MB of pages and stops, the budget was not the trigger.
+- **Freeing pages that views still show is not changed**, only said once (`XMemFreePhysicalPages: pages freed while
+  views still show them`): the console documents the order unmap, free; what it does otherwise is not documented.
+- **Test in a game run (not done here):** Series X and Series S profiles, on an 8 GB NVIDIA card and on an AMD card, 300 s
+  in the game without a device loss, once with the defaults and once with `LEONIDA_XMEM_STATS_V2=0` and
+  `LEONIDA_XMEM_FALLBACK_ERROR=0` together; compare `used_mb` of the statistics line, the count of `0x8007000E`, and whether
+  the title's streaming frees or refuses less.
+
+## The driver's background shader work off by default on NVIDIA (2026-12-04)
+
+`LEONIDA_D3D12_BACKGROUND` (`host.rs`, `background_work`): unset, the host switches the runtime's background shader work
+off (`ID3D12Device6::SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK, KEEP_ALL)`) on an NVIDIA adapter (vendor
+0x10DE) when Windows Developer Mode is already on (`AllowDevelopmentWithoutDevLicense` = 1 under
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock`, read only). `0` switches it off on any card, `1` keeps
+it. Without Developer Mode the runtime does not accept the call; the log then says the work stays on and how to turn
+Developer Mode on. Mandy never changes that setting.
+
+- **Device losses (#2821, `DXGI_ERROR_DEVICE_REMOVED` 0x887A0005), MEASURED, about 14 runs with `=0` on 5 NVIDIA PCs,
+  0 losses:**
+  - RTX 4060 Laptop 8 GB, 621.47 ([comment 7868](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7868)):
+    without either switch 5 losses in 6 runs (3.7 to 8.5 min in the world); with `=0` 3 runs of 30 to 45 min (one with
+    the allocator trim switches too), no loss.
+  - RTX 4080 SUPER 16 GB, 621.40 ([7870](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7870)): 3
+    losses in 3 runs without it, 1 run of 35 min with it, no loss (n=1).
+  - RTX 4070 12 GB, 621.40 ([7871](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7871)): no loss in
+    2 runs with it (33 min and 1 h 36 min); the allocator trim switches without it lost the device after about 6.5 min.
+  - RTX 3070 8 GB, 621.47 ([25224](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25224)): with DLSS,
+    5 losses in 6 runs without it, 0 in 2 runs of 600 s with it (n=2, standing).
+  - RTX 4080, 617.42 ([25163](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25163)): runs with it
+    and DLSS, FG 2x, no loss (run count not given).
+  - The one loss report with Developer Mode off (RTX 4090 D, [7869](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-7869))
+    could not have had the work off.
+- **Cost on an RTX 3090, MEASURED (n=1 valid ABBA pair, 600 s each, Series X 2560x1440, DLSS quality, standing;
+  [25327](https://git.leonida.now/leonida/mandy/issues/2821#issuecomment-25327)):** 35.2 against 34.8 frames/s over
+  150-600 s (+0.4, inside the noise), median frame 27.85 against 28.50 ms, p99 43.3 against 46.3 ms; the other pair
+  went the same way but the PC was busier in it. No loss in any of the 4 runs, on or off: that card does not lose the
+  device in such runs, so they show the cost, not the cure.
+- **Against it:** one run on an RTX 4060 Ti on 2026-11-27 (table above, "Frame-rate switches measured on a six-core
+  PC") gave 118.6 ms at 7,200 draws against about 80 with the work on (n=1, before the 3090 pair and many runtime
+  changes). `LEONIDA_D3D12_BACKGROUND=1` gives it back on a PC where it costs frames.
+- Why the background recompiles end in a loss is not known (ASSUMED: the losses fall in load bursts, when many new
+  pipelines are made, #2821 comment 25306). Other vendors keep the work by default: no loss has been tied to it there.
+
+## Memory-value waits: the writers the list model left out (2026-12-04)
+
+- **Only ranks 71 and 72 (bottom-of-pipe writes) put a value in memory; the title's lists have five more methods that do**
+  (newer table: top of pipe 32/64 bits at 90 and 91, bottom of shader at 92, bottom of pipe "2X" at 137 and 138; per
+  console behaviour, not measured here). A wait whose value one of them writes was never met, and stood until a present
+  went ahead of it (`queue::forces`, `LEONIDA_WAIT_FORCE`), so the lists behind it ran early. Hypothesis, not measured:
+  those passed waits are part of the `0x887A0005` device losses (a consumer that reads indirect arguments or data not
+  written yet).
+- **The wait calls carry two more arguments than were read**, per console behaviour: the 32-bit wait is
+  `(address, comparison, reference, mask, engine)`, the 64-bit one `(address, comparison, reference, engine)` with no mask.
+  The "fourth word" every measured 64-bit wait had (value 1) is the engine (0 ME, 1 PFP, 2 CE). The mask is applied to the
+  value read, not to the reference; the compare is unsigned (already so).
+- **What changes** (`LEONIDA_LIST_VALUE_PRODUCERS`, on by default; `=0` is as before): ranks 90, 91, 92, 137 and 138 store
+  their value when the list has run, as 71 and 72 do (clock flags: 64-bit bottom of pipe 1 GPU / 2 system, top of pipe
+  bit 4 / 8); the 32-bit wait takes its mask; the engine is kept in the wait and counted; a wait at a fence's GPU address
+  is met by a signal of that fence behind the flights in the air (`host::late_met_known`), as it is by a write there. Not
+  changed: the passing of a wait at a present, the cuts, the "a wait holds back its whole list" shortcut when waits are
+  not cut, and the comparison "never" (1), which still never meets (logged once now).
+- **Diagnostic, always on** (`list/values.rs`): every wait passed unmet at a present is counted by address and by cause
+  (no write seen at the address; a write seen that does not meet it; a write by a method not modelled whose value would
+  have met it; one whose value would not), one cumulative line at most every 10 s and 30 a run ("memory-value waits
+  passed without being met ...", with the waits recorded by engine). Addresses and counters only.
+- **Prediction:** with the switch on, fewer waits are passed unmet (with it off, the "unmodelled writer's value would
+  meet" count says how many were these writers; on, that count is 0 by construction and the total should fall by about
+  that much), and fewer `0x887A0005` losses in runs that had them. If the total does not fall, "no write seen" waits
+  have a writer still not modelled (the CPU, or a method not listed).
+- **In-game test to do** (not run here): two runs, `LEONIDA_LIST_VALUE_PRODUCERS=0` against the default, each 300 s in the
+  world and in a cutscene, comparing the last "memory-value waits passed ..." line, the "a queue still stood at a wait at
+  a present" warning and the device losses. A rendering change: no merge before a run without device loss.
+
+## The upscaler's jitter phase count is never 0 (2026-12-04, LEONIDA_FFX_SAFE_JITTER)
+
+The crash 0xC0000094 (integer division by zero at title+0x28f03e8, right after the first upscale) is still reported
+after #3022 (RTX 5070 Ti, Series S, DLSS performance, so most likely a 960x540 to 1920x1080 context). Hypothesis, not
+measured: the title's DLL refuses the context (or the title's own `ffxCreateContext` is not found), the title keeps a
+null context, its jitter phase count query answers nothing, and its frame counter is taken modulo that 0.
+Two causes are possible and the log of the player separates them: a build without the 960x540 case of #3022, or a
+refusal whatever the sizes.
+
+- **What changes** (`modules/ffx.rs`, default on; `LEONIDA_FFX_SAFE_JITTER=0` gives back the old behaviour):
+  - a refused creation (result not 0, no context written, or no DLL function to call) gives the title a stand-in
+    context of ours, not null, and result 0. `ffxQuery`, `ffxDestroyContext` and `ffxConfigure` are ours as well while the
+    dispatch is ours, so that nothing hands the stand-in to the title's DLL; a dispatch on it still stretches or runs DLSS
+    through our own upscale, and is an error only where no stretch was recorded.
+  - the jitter phase count query (`ffxQueryDescUpscaleGetJitterPhaseCount`, 0x10004) is passed to the title's DLL; when
+    that answers an error or 0, or the context is the stand-in, the count is `ceil(8 * (display / render)^2)`, at least 1
+    (public FSR 2 formula, GPUOpen `ffxFsr2GetJitterPhaseCount`: 720 to 1080 gives 18, 540 to 1080 gives 32, 1080 to
+    1080 gives 8), with 8 for a width of 0 and at most 4096. The module computed nothing of this before: the DLL does the
+    arithmetic. The offset query (0x10005) on a stand-in is the public Halton (2, 3) sequence.
+  - one warning line the first time the fallback serves (widths and reason), and one per refused creation.
+- **Layout is the public header's** (`ffx_upscale.h` of the public FidelityFX SDK, read online: render width, display width, output pointer for the count; index,
+  phase count, two output pointers for the offset); 0x10002 and 0x10003 are the ratio and render resolution of a quality mode and are never answered for a stand-in (error, nothing written); not measured against the title's own calls. Whether the title
+  uses other queries as divisors is open.
+- **In-game test to do** (not run): Series S, DLSS performance, FG 2x, on an RTX 50 card if possible, 300 s in the
+  world with no device loss. The log must show whether the fallback serves: "upscale context: a stand-in context" or "upscale
+  jitter: the phase count is made here" means it did (and the cause); neither means the crash comes from elsewhere.

@@ -319,7 +319,6 @@ mod tests {
     /// (lane & 1 ? 3 : -1, lane & 2 ? 3 : -1) and primitive (0, 1, 2) as its own, which covers
     /// the target; lane 0 asks for 3 vertices and `prims` primitives first. On the console only
     /// the first `prims` primitive slots are drawn.
-    #[cfg(windows)]
     fn mesh(prims: u32, own: bool) -> crate::emit::HostShader {
         use crate::dxbc::{Container, FourCC};
         use crate::emit::container::{self, SigElement};
@@ -379,6 +378,66 @@ mod tests {
         let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
         with_on(own, || crate::emit::emit(&c, &native, &p, &st, &io, &res)).unwrap()
+    }
+
+    /// With the switch the module differs (a group-shared dword, a barrier, counts that are
+    /// With `LEONIDA_MESH_AMPLIFY` a mesh shader declares the payload of the host's amplification
+    /// stage in its entry's mesh state and in `PSV0` (`MSInfo.PayloadSizeInBytes`, at 8 of the
+    /// runtime info), and dxil.dll, where there is one, takes it though nothing reads it.
+    #[test]
+    #[cfg(windows)]
+    fn the_amplification_payload_validates() {
+        use crate::dxbc::{Container, FourCC};
+        use crate::emit::shader::{MESH_PAYLOAD_BYTES, MESH_PAYLOAD_HERE};
+        let made = |on: bool| {
+            MESH_PAYLOAD_HERE.set(Some(on));
+            let shader = mesh(1, false);
+            MESH_PAYLOAD_HERE.set(None);
+            shader
+        };
+        let (plain, carried) = (made(false), made(true));
+        assert_ne!(plain.dxil, carried.dxil);
+        let payload = |dxil: &[u8]| {
+            let c = Container::parse(dxil).unwrap();
+            let psv = c.part(FourCC::PSV0).expect("PSV0").data;
+            // The runtime info's size, then the info.
+            u32::from_le_bytes(psv[4 + 8..4 + 12].try_into().unwrap())
+        };
+        assert_eq!((payload(&plain.dxil), payload(&carried.dxil)), (0, MESH_PAYLOAD_BYTES));
+        let validator =
+            super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()).ok();
+        match validator {
+            Some(mut v) => v.validate(&mut carried.dxil.clone()).unwrap_or_else(|e| panic!("with the payload: {e}")),
+            None => eprintln!("no dxil.dll: emitted, not validated"),
+        }
+    }
+
+    /// Translated as compute (`D3D12-MESH-COMPUTE-FALLBACK`) the switch changes nothing: the
+    /// counts plan's `setMeshOutputCounts` and `emitIndices` are mesh-only operations a `cs_6_6`
+    /// module may not hold, and the compute prologue (the header's instance count) must stay.
+    /// dxil.dll, where there is one, takes the module.
+    #[test]
+    fn as_compute_the_program_keeps_the_maxima() {
+        super::super::lower::TEST_MESH_COMPUTE.set(Some(true));
+        let made = [0, 1, 3].map(|prims| (prims, mesh(prims, true), mesh(prims, false)));
+        super::super::lower::TEST_MESH_COMPUTE.set(None);
+        #[cfg(windows)]
+        let mut validator = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        )
+        .ok();
+        for (prims, own, maxima) in made {
+            assert!(own.mesh_out.is_some(), "{prims} primitives: not compute");
+            assert!(
+                own.dxil == maxima.dxil,
+                "{prims} primitives: the counts switch changed the compute module"
+            );
+            #[cfg(windows)]
+            if let Some(v) = validator.as_mut() {
+                v.validate(&mut own.dxil.clone())
+                    .unwrap_or_else(|e| panic!("{prims} primitives: {e}"));
+            }
+        }
     }
 
     /// With the switch the module differs (a group-shared dword, a barrier, counts that are
@@ -456,6 +515,8 @@ mod tests {
                         stride: 0,
                         size: (16, 16),
                         mesh_groups: 1,
+                        vertex_count: 0,
+                        instances: 0,
                     },
                 )
                 .unwrap_or_else(|e| panic!("draw: {e}"));

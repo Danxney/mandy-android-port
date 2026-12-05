@@ -655,6 +655,11 @@ impl Work for Job {
             _ => "the line: a wait that is met",
         });
         if forced {
+            if let Job::Value(wait) = &self
+                && !wait.met()
+            {
+                crate::list::wait_passed(wait);
+            }
             STATS[FORCED].fetch_add(1, Relaxed);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::Forced, 1);
@@ -943,12 +948,6 @@ fn alias_wait(number: u64) {
     while ALIAS_DONE.load(Relaxed) < number {
         held = ALIAS_WAITERS.1.wait_timeout(held, Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner()).0;
     }
-}
-
-/// For whoever must see every page mapping the title asked for so far (a read of title memory
-/// outside the line's order): until they are all done.
-pub(super) fn alias_drain() {
-    alias_wait(ALIAS_SENT.load(Relaxed));
 }
 
 /// This thread does work the line waits for.

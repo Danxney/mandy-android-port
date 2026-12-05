@@ -1150,6 +1150,27 @@ class TestVerifyCache(unittest.TestCase):
         leftover = [f for f in os.listdir(cache_dir) if f.startswith(".verify-cache-")]
         self.assertEqual(leftover, [])
 
+    def entries(self) -> list[tuple[str, int, str]]:
+        return [(os.path.join(self.game, r), len(d), hashlib.sha256(d).hexdigest().upper())
+                for r, d in self.data.items()]
+
+    def test_check_files_size_then_hash_then_cache(self) -> None:
+        mv.check_files(self.entries(), self.cache)
+        self.assertEqual(self.cached_names(), {"a.bin", "b.bin"})
+        with patch.object(mv, "sha256_file", side_effect=AssertionError("hashed again")):
+            mv.check_files(self.entries(), self.cache)
+        path = os.path.join(self.game, "a.bin")
+        with patch.object(mv, "sha256_file", side_effect=AssertionError("hashed for a size mismatch")):
+            with self.assertRaisesRegex(mv.ManifestError, r"a\.bin: size is 4096 bytes, expected 4095$"):
+                mv.check_files([(path, 4095, "0" * 64)], self.cache)
+        self.write("a.bin", b"x" * 4096)  # same size, new bytes and stamp: the cache entry no longer applies
+        actual = hashlib.sha256(b"x" * 4096).hexdigest()
+        expected = hashlib.sha256(self.data["a.bin"]).hexdigest()
+        with self.assertRaisesRegex(mv.ManifestError, rf"a\.bin: SHA-256 is {actual}, expected {expected}$"):
+            mv.check_files(self.entries(), self.cache)
+        with self.assertRaisesRegex(mv.ManifestError, r"missing\.dll: cannot read it"):
+            mv.check_files([(os.path.join(self.game, "missing.dll"), 1, "0" * 64)])
+
 
 class TestSaveVerifyCache(unittest.TestCase):
     def setUp(self) -> None:
@@ -1261,6 +1282,38 @@ class TestSaveVerifyCache(unittest.TestCase):
         os.unlink(self.cache)
         mv.save_cache(self.cache, self.entries)
         self.assertEqual(os.stat(self.cache).st_mode & 0o777, os.stat(self.neighbor).st_mode & 0o777)
+
+
+class FrozenAppWithoutConcurrentTests(unittest.TestCase):
+    """The installed app (Mandy.exe) runs this tool with its own frozen Python; one built without concurrent.futures
+    stopped the mod manager with "No module named 'concurrent'". Without it the files are hashed one at a time."""
+
+    def test_verifies_one_file_at_a_time_without_concurrent_futures(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            game = os.path.join(root, "game")
+            os.mkdir(game)
+            with open(os.path.join(game, "a.bin"), "wb") as f:
+                f.write(b"abc")
+            manifest = os.path.join(root, "m.json")
+            with open(manifest, "w", encoding="utf-8", newline="\n") as f:
+                json.dump({"a.bin": {"size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}}, f)
+            code = "\n".join([
+                "import sys",
+                "sys.modules['concurrent'] = None",
+                "sys.modules['concurrent.futures'] = None",
+                f"sys.path.insert(0, {ROOT!r})",
+                "import tools.manifest_verifier as mv",
+                "assert mv.ThreadPoolExecutor is None",
+                f"report = mv.verify_manifest({game!r}, {manifest!r}, jobs=4)",
+                "print('passed' if report.passed else 'failed')",
+            ])
+            run = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(run.stdout.strip(), "passed")
+
+    def test_the_installed_app_is_built_with_concurrent_futures(self) -> None:
+        with open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8") as f:
+            self.assertIn("--hidden-import concurrent.futures", f.read())
 
 
 if __name__ == "__main__":
