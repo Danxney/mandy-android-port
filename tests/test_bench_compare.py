@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
@@ -379,6 +380,12 @@ class Numbers(unittest.TestCase):
 
 
 class EndToEnd(unittest.TestCase):
+    # The stand-in gate replaces the game: pwsh need not be installed on the machine that runs the tests.
+    def setUp(self):
+        which = mock.patch.object(bc.shutil, "which", lambda name: os.path.join("C:\tools", name + ".exe"))
+        which.start()
+        self.addCleanup(which.stop)
+
     def test_a_bench_with_a_stand_in_gate(self):
         with tempfile.TemporaryDirectory() as root:
             a, b = fake_checkout(root, "a"), fake_checkout(root, "b")
