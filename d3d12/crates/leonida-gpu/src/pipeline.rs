@@ -1539,11 +1539,12 @@ mod tests {
             .collect()
     }
 
-    /// The skip list is read in every build, with or without `diagnostics`: a pipeline whose shader
-    /// the list names is left out, the others are not, and the answer is kept in one byte.
+    /// The skip list is read in every build, with or without `diagnostics` (this test runs in both; the
+    /// proof that it compiles without is the release build): a pipeline whose shader the list names is
+    /// left out, the others are not, and the answer is kept in one byte.
     #[cfg(windows)]
     #[test]
-    fn skip_list_leaves_out_a_listed_pipeline_without_diagnostics() {
+    fn skip_list_is_read_in_every_build() {
         use std::collections::HashSet;
         use std::sync::atomic::Ordering::Relaxed;
         let make = |code: &[u8]| {
@@ -1578,15 +1579,19 @@ mod tests {
         assert_eq!(first_listed(&hashes, &pipeline(other).shaders), None);
         assert_eq!(first_listed(&HashSet::new(), &pipeline(listed).shaders), None);
 
-        // `is_skipped` asks a pipeline once and then reads its byte: a kept yes is a yes without asking
-        // the list (the process list is empty in a test run), a kept no stays no.
+        // `is_skipped` is built in every build and answers no for no pipeline and for one the list does not
+        // name. (Diagnostics builds also read `LEONIDA_SKIP_KEPT` and `LEONIDA_SKIP_TRY_*` there, and keep no byte
+        // when `LEONIDA_SKIP_KEPT=0`; this test runs with them too, so what it asks of the byte below goes
+        // through `kept_answer`, which both builds use, and not through `is_skipped`.) That a build without
+        // diagnostics compiles it is what `cargo build --release -p leonida` shows.
         assert!(!is_skipped(std::ptr::null()));
         assert!(!is_skipped(other));
-        assert_eq!(pipeline(other).skip.load(Relaxed), 1);
+        // A kept yes is a yes without asking the list; a kept no stays no.
+        let ask_list = || -> bool { panic!("a kept answer is not asked again") };
         pipeline(listed).skip.store(2, Relaxed);
-        assert!(is_skipped(listed));
-        pipeline(other).skip.store(2, Relaxed);
-        assert!(is_skipped(other));
+        assert!(kept_answer(&pipeline(listed).skip, ask_list));
+        pipeline(other).skip.store(1, Relaxed);
+        assert!(!kept_answer(&pipeline(other).skip, ask_list));
     }
 
     #[test]
