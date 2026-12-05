@@ -47,6 +47,10 @@ on the day they were made.
   ExecuteIndirect census with the CPU A/B phases (#3500).
 - More GPU and shader tests on the D3D12 layer (raw views read by a shader, legacy MAD lowering) and a
   stricter `xtask` policy check that keeps data out of source files (#2815, #2975, #3294).
+- In a release build, the launcher settings that leave passes out (motion blur off by default, water
+  transmission, hair shadow masks, ray-tracing resolve) now work too, as they did in diagnostics builds (#3505).
+- A new `scripts/bench_compare.py` compares two builds in game, A B B A, and refuses runs that would not
+  measure what they claim (#3524).
 
 ### Known issues
 - 8 GB cards run at the edge of their video memory; 6 GB cards are not enough.
