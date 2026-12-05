@@ -123,6 +123,21 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
     },
+    /// NVIDIA's shader heap for the game, through a driver profile of Mandy's own ("Mandy (shader
+    /// heap)"): 1 or 2 GiB instead of the driver's 512 MiB, against device losses (0x887A0005) with ray
+    /// tracing. Without an option: what applies now (reads only). Writing needs an administrator prompt.
+    #[cfg(windows)]
+    NvProfile {
+        /// Set the heap to this many MiB (1024 or 2048) for leonida.exe and leonida_sm.exe.
+        #[arg(long, conflicts_with = "remove")]
+        mb: Option<u32>,
+        /// Delete Mandy's profile: the driver's own settings apply again.
+        #[arg(long)]
+        remove: bool,
+        /// More exe names to set or show, besides leonida.exe and leonida_sm.exe.
+        #[arg(long = "exe")]
+        exes: Vec<String>,
+    },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `LEONIDA_PIPELINE_BOOK=1` write them down), so that the
     /// driver's cache on disk has them before a run needs one: once per change
@@ -243,6 +258,16 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
+        #[cfg(windows)]
+        Command::NvProfile { mb, remove, exes } => {
+            use leonida_gpu::nvprofile;
+            let exes = nvprofile::exe_names(&exes);
+            match (mb, remove) {
+                (_, true) => nvprofile::remove(),
+                (Some(mb), false) => nvprofile::install(mb, &exes),
+                (None, false) => nvprofile::status(&exes),
+            }
+        }
         Command::Run {
             exe,
             unimplemented,
