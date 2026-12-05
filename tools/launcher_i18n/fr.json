@@ -621,5 +621,11 @@
   "Limited: set Unlimited": "Limité : passez en Illimité",
   "No NVIDIA driver": "Pas de pilote NVIDIA",
   "Unknown (build Mandy first)": "Inconnu (compilez d'abord Mandy)",
-  "Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of its own. Windows asks for administrator rights once; nothing else changes, and a start without ray tracing takes it away again.\n\nRaise it now?": "Le ray tracing remplit la mémoire de shaders NVIDIA (512 Mo par défaut), et le jeu peut alors s'arrêter sur une perte du périphérique (0x887A0005).\n\nMandy peut la monter à {size} pour ce jeu, dans un profil de pilote à lui. Windows demande une fois les droits administrateur ; rien d'autre ne change, et un lancement sans ray tracing la retire.\n\nLa monter maintenant ?"
+  "Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of its own. Windows asks for administrator rights once; nothing else changes, and a start without ray tracing takes it away again.\n\nRaise it now?": "Le ray tracing remplit la mémoire de shaders NVIDIA (512 Mo par défaut), et le jeu peut alors s'arrêter sur une perte du périphérique (0x887A0005).\n\nMandy peut la monter à {size} pour ce jeu, dans un profil de pilote à lui. Windows demande une fois les droits administrateur ; rien d'autre ne change, et un lancement sans ray tracing la retire.\n\nLa monter maintenant ?",
+  "FSR 4 (AMD)": "FSR 4 (AMD)",
+  "Automatic on supported AMD cards, not tested yet": "Automatique sur les cartes AMD compatibles, pas encore testé",
+  "HDR10": "HDR10",
+  "On when Windows HDR is on, not tested yet": "Actif si le HDR de Windows est activé, pas encore testé",
+  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. LEONIDA_UPSCALE=stretch in Advanced turns it off.": "La beta utilise d'elle-même le FSR 4 d'AMD sur les Radeon RX 6000, 7000 et 9000 et les Radeon intégrées récentes quand aucun upscaler n'a été choisi. LEONIDA_UPSCALE=stretch dans Avancé le coupe.",
+  "The beta sends HDR10 when Windows has HDR on for the screen; otherwise the picture is SDR as before. LEONIDA_HDR=0 in Advanced turns it off.": "La beta envoie du HDR10 quand le HDR de Windows est activé pour l'écran ; sinon l'image reste en SDR comme avant. LEONIDA_HDR=0 dans Avancé le coupe."
 }

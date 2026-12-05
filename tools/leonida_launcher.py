@@ -8096,6 +8096,24 @@ def run_gui() -> int:
                 self.after(0, lambda: (self.nv_cache_var.set(value), self.nv_cache_label.configure(fg=colours[ink])))
             threading.Thread(target=read, daemon=True).start()
 
+        def build_beta_auto_rows(self, card):
+            """On the beta copy only (CHANNEL "beta"; BETA.md, #3404/#3465/#3462): what the beta turns on by itself,
+            shown as it is, with no choice to make, and said to be untested: AMD's FSR 4 on the AMD cards it is made
+            for, and HDR10 output where Windows has HDR on for the display (play-nvidia.ps1 and beta-defaults.txt of
+            the beta copy decide). Here and not in the beta's own launcher: the installed app runs the main copy's
+            launcher on either channel (repo_launcher), so a row in the beta copy's file is never shown."""
+            for label, value, tip in (
+                (t("FSR 4 (AMD)"), t("Automatic on supported AMD cards, not tested yet"),
+                 t("The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics "
+                   "when no upscaler was chosen. LEONIDA_UPSCALE=stretch in Advanced turns it off.")),
+                (t("HDR10"), t("On when Windows HDR is on, not tested yet"),
+                 t("The beta sends HDR10 when Windows has HDR on for the screen; otherwise the picture is SDR as "
+                   "before. LEONIDA_HDR=0 in Advanced turns it off.")),
+            ):
+                def make(parent, value=value):
+                    return tk.Label(parent, text=value, bg=PANEL, fg=MUTED, font=("Segoe UI", 10))
+                self.option(card, label, None, make, tip=tip)
+
         def ask_shader_heap(self, settings, card):
             """PLAY with ray tracing on an NVIDIA card whose shader heap is still the driver's 512 MiB: says why it
             matters and asks. Yes: the start goes on and play-nvidia.ps1 has Windows ask for the administrator
@@ -9086,6 +9104,8 @@ def run_gui() -> int:
             self.vars["adapter"].trace_add("write", lambda *_: self.apply_rules())
             self.build_d3d12_row(diag)   # the Direct3D 12 runtime of this copy (LAUNCHER-D3D12-RUNTIME)
             self.build_nv_cache_row(diag)   # NVIDIA's shader cache size, Unlimited or not (LAUNCHER-NV-CACHE)
+            if CHANNEL == "beta":   # on the beta copy: what the beta turns on by itself (FSR 4, HDR10), untested
+                self.build_beta_auto_rows(diag)
             self.toggle(diag, "log", t("Log to a file"), tip=t("Writes the game's output to the logs folder (-Log)."))
             self.toggle(diag, "dred", t("Crash tracing (DRED)"), t("Names what the GPU was doing when it stopped"),
                         t("When the graphics card stops the game, the log says what it was doing."))
