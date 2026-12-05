@@ -21,6 +21,11 @@ use anyhow::{Context, Result, bail};
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
 /// Our profile's name in the driver.
 pub const PROFILE: &str = "Mandy (shader heap)";
+/// The driver setting "Shader disk cache maximum size" (NVIDIA Control Panel > Shader Cache Size), in the global
+/// profile. Read by id on an RTX 4070 Laptop with the panel at Unlimited: 0xFFFFFFFF (2026-12-05).
+pub const SHADER_CACHE_SIZE_SETTING: u32 = 0x00AC_8497;
+/// That setting's value at Unlimited.
+pub const CACHE_UNLIMITED: u32 = u32::MAX;
 /// The sizes offered, MiB.
 pub const SIZES_MB: [u32; 2] = [1024, 2048];
 /// The exe names the game runs under: the runtime, and the copy the launcher starts for Smooth Motion.
@@ -135,6 +140,7 @@ struct Api {
     set_setting: unsafe extern "C" fn(Session, Handle, *mut Setting) -> i32,
     get_setting: unsafe extern "C" fn(Session, Handle, u32, *mut Setting) -> i32,
     get_profile_info: unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32,
+    get_global_profile: unsafe extern "C" fn(Session, *mut Handle) -> i32,
 }
 
 impl Api {
@@ -205,6 +211,11 @@ impl Api {
                 "NvAPI_DRS_GetProfileInfo",
                 unsafe extern "C" fn(Session, Handle, *mut Profile) -> i32
             ),
+            get_global_profile: f!(
+                0x617B_FF9F,
+                "NvAPI_DRS_GetCurrentGlobalProfile",
+                unsafe extern "C" fn(Session, *mut Handle) -> i32
+            ),
         })
     }
 }
@@ -271,10 +282,27 @@ impl Drs {
 
     /// The heap setting in `profile`, `None` where it does not set it.
     fn heap(&self, profile: Handle) -> Result<Option<u32>> {
+        self.dword(profile, SHADER_HEAP_SETTING)
+    }
+
+    /// The shader cache size the global profile sets (NVIDIA Control Panel's Shader Cache Size), `None` where it
+    /// does not set it (the driver's default).
+    fn cache_size(&self) -> Result<Option<u32>> {
+        let mut global: Handle = std::ptr::null_mut();
+        // SAFETY: an out-parameter.
+        let status = unsafe { (self.api.get_global_profile)(self.session, &mut global) };
+        if status != OK {
+            bail!("NvAPI_DRS_GetCurrentGlobalProfile failed ({status})");
+        }
+        self.dword(global, SHADER_CACHE_SIZE_SETTING)
+    }
+
+    /// A DWORD setting `id` in `profile`, `None` where it does not set it.
+    fn dword(&self, profile: Handle, id: u32) -> Result<Option<u32>> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
         // SAFETY: a handle of this session and an out-parameter.
-        match unsafe { (self.api.get_setting)(self.session, profile, SHADER_HEAP_SETTING, &mut *setting) } {
+        match unsafe { (self.api.get_setting)(self.session, profile, id, &mut *setting) } {
             OK => Ok(Some(u32::from_le_bytes([setting.current[0], setting.current[1], setting.current[2], setting.current[3]]))),
             SETTING_NOT_FOUND => Ok(None),
             status => bail!("NvAPI_DRS_GetSetting failed ({status})"),
@@ -357,9 +385,31 @@ pub fn describe(value: Option<u32>) -> String {
     }
 }
 
+/// What a shader cache size value reads as. Only Unlimited's value is known for sure; others are shown as
+/// given (the panel's 5, 10 and 100 GB choices are not yet read back).
+pub fn describe_cache(value: Option<u32>) -> String {
+    match value {
+        Some(CACHE_UNLIMITED) => "Unlimited".to_owned(),
+        Some(v) => format!("limited (value {v}, 0x{v:08X})"),
+        None => "the driver's default (limited)".to_owned(),
+    }
+}
+
+/// Whether the shader cache size is Unlimited, with a line saying so. Reads only; for the play script, which warns
+/// at the start when it is not (`leonida nv-profile --cache`: exit code 0 Unlimited, 1 not, 2 no NVIDIA driver).
+pub fn cache(drs_line: bool) -> Result<bool> {
+    let drs = Drs::open()?;
+    let size = drs.cache_size()?;
+    if drs_line {
+        println!("NVIDIA shader cache size: {}", describe_cache(size));
+    }
+    Ok(size == Some(CACHE_UNLIMITED))
+}
+
 /// Prints what the driver applies to each of `exes` now. Reads only.
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
+    println!("NVIDIA shader cache size: {}", describe_cache(drs.cache_size()?));
     for exe in exes {
         match drs.profile_of(exe)? {
             Some((handle, name)) => println!("{exe}: profile \"{name}\", shader heap {}", describe(drs.heap(handle)?)),
@@ -470,6 +520,13 @@ mod tests {
         assert_eq!(size_for(8188), 1024);
         assert_eq!(size_for(12 * 1024), 2048);
         assert_eq!(size_for(24 * 1024), 2048);
+    }
+
+    #[test]
+    fn the_cache_size_reads_unlimited_or_limited() {
+        assert_eq!(describe_cache(Some(CACHE_UNLIMITED)), "Unlimited");
+        assert_eq!(describe_cache(None), "the driver's default (limited)");
+        assert!(describe_cache(Some(10240)).starts_with("limited"));
     }
 
     #[test]

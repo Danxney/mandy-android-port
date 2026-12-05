@@ -1066,6 +1066,20 @@ if (-not $NoPrecompile) {
         Pop-Location
     }
 }
+# Begin of the NVIDIA shader cache size block.
+# Leonida: NVIDIA's own cache of compiled shaders on disk keeps what the precompile makes. Limited (the driver's
+# default, or 5/10 GB in the panel), it fills with older translations and then keeps nothing new, and the game
+# compiles while it runs however much was precompiled. `leonida nv-profile --cache` reads the panel's Shader
+# Cache Size from the driver (no rights needed): a start says so when it is not Unlimited.
+if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
+    $nvCacheSaid = @(& $leonida nv-profile --cache 2>$null)
+    if ($LASTEXITCODE -eq 1) {
+        Write-Warning ("NVIDIA's shader cache is not Unlimited ($(($nvCacheSaid -join ' ') -replace '^NVIDIA shader cache size: ', '')): " +
+            "precompiled shaders may not be kept and the game compiles while it runs. NVIDIA Control Panel > Manage 3D " +
+            "settings > Shader Cache Size: Unlimited.")
+    }
+}
+# End of the NVIDIA shader cache size block.
 # Begin of the NVIDIA shader heap block.
 # Leonida: with ray tracing on (LEONIDA_BVH_BUILDER=1: the launcher's ray tracing box, -RayTracing or -HardwareRT,
 # the F1 menu's file or the launcher's Advanced variables), NVIDIA's shader heap of 512 MiB fills up at some 2,100-

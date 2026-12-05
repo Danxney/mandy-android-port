@@ -106,5 +106,38 @@ class NvProfileBlockTests(unittest.TestCase):
         self.assertEqual(ran["asked"], [])
 
 
+class CacheSizeBlockTests(unittest.TestCase):
+    """The NVIDIA shader cache size block: a warning when `leonida nv-profile --cache` says it is not Unlimited."""
+
+    def run_block(self, code: int, said: str) -> str:
+        text = SCRIPT.read_text(encoding="utf-8-sig")
+        part = text[text.index("# Begin of the NVIDIA shader cache size block."):text.index("# End of the NVIDIA shader cache size block.")]
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp) / "fake-leonida.ps1"
+            fake.write_text(f"Write-Output {ps(said)}\nexit {code}\n", encoding="utf-8-sig")
+            driver = Path(tmp) / "driver.ps1"
+            driver.write_text(
+                "$ErrorActionPreference = 'Stop'\n$env:LEONIDA_NV_PROFILE = ''\n"
+                f"$leonida = {ps(str(fake))}\n$DryRun = $false\n" + part,
+                encoding="utf-8-sig",
+            )
+            res = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return res.stdout + res.stderr
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher")
+    def test_a_limited_cache_is_warned_about(self):
+        out = self.run_block(1, "NVIDIA shader cache size: the driver's default (limited)")
+        self.assertIn("not Unlimited (the driver's default (limited))", out)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell launcher")
+    def test_unlimited_and_no_nvidia_say_nothing(self):
+        self.assertNotIn("not Unlimited", self.run_block(0, "NVIDIA shader cache size: Unlimited"))
+        self.assertNotIn("not Unlimited", self.run_block(2, "no answer: nvapi64.dll is not on this PC"))
+
+
 if __name__ == "__main__":
     unittest.main()
