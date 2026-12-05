@@ -155,6 +155,12 @@ class Guards(unittest.TestCase):
         self.arms[0].more = {"LEONIDA_FRAME_TIMES": "x"}
         self.assertTrue(any("LEONIDA_FRAME_TIMES" in w for w in self.check()))
 
+    def test_a_switch_already_in_the_environment_refuses(self):
+        why = self.check(switches=["LEONIDA_X"], environ={"LEONIDA_X": "1", "PATH": "x"})
+        self.assertEqual(len(why), 1)
+        self.assertIn("LEONIDA_X is set in this shell's environment", why[0])
+        self.assertEqual(self.check(switches=["LEONIDA_X"], environ={"PATH": "x"}), [])
+
     def test_no_pwsh_refuses(self):
         self.assertTrue(any("pwsh" in w for w in self.check(pwsh=None)))
 
@@ -165,7 +171,7 @@ class Guards(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             code = bc.main(argv, tasklist=lambda: ["cargo.exe"], disk_free=lambda _p: 100 * 1024 ** 3,
-                           runner=lambda *a, **k: calls.append(a))
+                           runner=lambda *a, **k: calls.append(a), environ={})
         self.assertEqual(code, 2)
         self.assertEqual(calls, [])
         self.assertIn("cargo.exe is running", err.getvalue())
@@ -255,6 +261,33 @@ class Runs(unittest.TestCase):
         self.assertEqual(rec["switches"][0]["why"], "shows another value")
         self.assertIsNotNone(rec["invalid"])
 
+    def test_wrong_value_with_another_line_is_still_invalid(self):
+        # The settings line shows 0 where the arm asked for 1: an A/B line naming the setting does not save the run.
+        d = os.path.join(self.tmp.name, "r")
+        fake_run(d, settings_line="1 LEONIDA_ settings: LEONIDA_X=0",
+                 other_lines=["A/B phase 1 bits 1 on [LEONIDA_X]: 100 frames"])
+        rec = bc.read_run(d, self.slot(), arm(more={"LEONIDA_X": "1"}), ["LEONIDA_X"], None)
+        ev = rec["switches"][0]
+        self.assertEqual((ev["in_settings_line"], ev["value_matches"], ev["other_lines"]), (True, False, 1))
+        self.assertEqual(ev["why"], "shows another value")
+        self.assertEqual(rec["invalid"], "setting not seen: LEONIDA_X")
+        self.assertFalse(rec["counted"])
+
+    def test_the_arm_without_the_switch_must_not_have_it(self):
+        d = os.path.join(self.tmp.name, "r")
+        fake_run(d, settings_line="1 LEONIDA_ settings: LEONIDA_X=1")
+        rec = bc.read_run(d, self.slot("A"), arm("A"), {"LEONIDA_X": "absent"}, None)
+        self.assertIn("does not set it", rec["invalid"])
+        self.assertFalse(rec["counted"])
+        clean = os.path.join(self.tmp.name, "clean")
+        fake_run(clean, settings_line="1 LEONIDA_ settings: LEONIDA_OTHER=1")
+        self.assertTrue(bc.read_run(clean, self.slot("A"), arm("A"), {"LEONIDA_X": "absent"}, None)["counted"])
+
+    def test_switch_checks_cover_both_arms(self):
+        arms = [arm("A"), arm("B", {"LEONIDA_X": "1"})]
+        self.assertEqual(bc.switch_checks(["LEONIDA_X"], arms),
+                         {"A": {"LEONIDA_X": "absent"}, "B": {"LEONIDA_X": "must"}})
+
     def test_hidden_value_counts_as_shown(self):
         d = os.path.join(self.tmp.name, "r")
         fake_run(d, settings_line="1 LEONIDA_ settings: LEONIDA_X=<hidden, 12 chars>")
@@ -321,11 +354,26 @@ class Numbers(unittest.TestCase):
         recs = [record(i + 3, a, f) for i, (a, f) in enumerate(zip("ABBAABBA", [60, 61, 59, 60, 61, 60, 60, 61]))]
         self.assertEqual(bc.compare(recs)["effects"]["fps_median"]["noise"], "in the noise")
 
+    def test_pairs_follow_the_plan_position_when_a_run_is_missing(self):
+        recs = [record(i + 3, a, f) for i, (a, f) in enumerate(zip("ABBAABBA", [60, 62, 63, 61, 60, 62, 62, 60]))]
+        del recs[1]   # run 4 (B) missing: run 5 must not pair with run 3
+        ps = bc.pairs(recs)
+        self.assertEqual([p["positions"] for p in ps], [[5, 6], [7, 8], [9, 10]])
+        self.assertEqual([p["diff"]["fps_median"] for p in ps], [2, 2, 2])
+
+    def test_under_four_pairs_gives_no_verdict(self):
+        recs = [record(i + 3, a, f) for i, (a, f) in enumerate(zip("ABBAAB", [60, 63, 63, 60, 60, 63]))]
+        e = bc.compare(recs)["effects"]["fps_median"]
+        self.assertEqual(e["pairs"], 3)
+        self.assertEqual(e["ci95"], [3.0, 3.0])
+        self.assertEqual(e["noise"], "too few pairs")
+
     def test_an_invalid_run_drops_its_pair_and_warns(self):
         recs = [record(i + 3, a, f) for i, (a, f) in enumerate(zip("ABBAABBA", [60, 63, 62.5, 60, 61, 63.2, 63, 60.4]))]
         recs[1].update(counted=False, invalid="setting not seen: LEONIDA_X")
         c = bc.compare(recs)
         self.assertEqual(c["effects"]["fps_median"]["pairs"], 3)
+        self.assertEqual(c["effects"]["fps_median"]["noise"], "too few pairs")
         self.assertIn("run 04-measured-B: INVALID: setting not seen: LEONIDA_X", c["warnings"])
         self.assertTrue(any("unbalanced" in w for w in c["warnings"]))
 
@@ -352,7 +400,7 @@ class EndToEnd(unittest.TestCase):
                     "--more-b", "LEONIDA_X=1", "--switch", "LEONIDA_X"]
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                code = bc.main(argv, tasklist=lambda: [], disk_free=lambda _p: 100 * 1024 ** 3, runner=gate)
+                code = bc.main(argv, tasklist=lambda: [], disk_free=lambda _p: 100 * 1024 ** 3, runner=gate, environ={})
             self.assertEqual(code, 0, out.getvalue())
             session = os.path.join(run_root, os.listdir(run_root)[0])
             with open(os.path.join(session, "bench.json"), encoding="utf-8") as f:
@@ -360,7 +408,7 @@ class EndToEnd(unittest.TestCase):
             self.assertEqual([r["label"][3:] for r in report["records"]][:3],
                              ["warmup-A", "warmup-B", "measured-A"])
             self.assertEqual(report["comparison"]["effects"]["fps_median"]["noise"], "out of the noise")
-            self.assertEqual(report["checks"], {"A": [], "B": ["LEONIDA_X"]})
+            self.assertEqual(report["checks"], {"A": {"LEONIDA_X": "absent"}, "B": {"LEONIDA_X": "must"}})
             with open(os.path.join(session, "bench.md"), "rb") as f:
                 self.assertNotIn(b"\r\n", f.read())
             with contextlib.redirect_stdout(io.StringIO()):
@@ -381,10 +429,30 @@ class EndToEnd(unittest.TestCase):
                     "t", "--data-a", "da", "--data-b", "db", "--more-b", "LEONIDA_X=1", "--switch", "LEONIDA_X"]
             err = io.StringIO()
             with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
-                code = bc.main(argv, tasklist=lambda: [], disk_free=lambda _p: 100 * 1024 ** 3, runner=gate)
+                code = bc.main(argv, tasklist=lambda: [], disk_free=lambda _p: 100 * 1024 ** 3, runner=gate, environ={})
             self.assertEqual(code, 2)
             self.assertEqual(len(calls), 2)
             self.assertIn("setting not seen", err.getvalue())
+
+    def test_free_space_is_checked_again_before_each_run(self):
+        with tempfile.TemporaryDirectory() as root:
+            a, b = fake_checkout(root, "a"), fake_checkout(root, "b")
+            calls = []
+            free = iter([100 * 1024 ** 3, 100 * 1024 ** 3, 1024 ** 3])
+
+            def gate(cmd, cwd):
+                calls.append(cmd)
+                fake_run(cmd[cmd.index("-RunDir") + 1], exe=bc.sha16(os.path.join(cwd, bc.EXE_IN_CHECKOUT)))
+                return type("Done", (), {"returncode": 0})()
+
+            argv = ["--a", a, "--b", b, "--run-root", os.path.join(root, "out"), "--game", "g", "--data-template",
+                    "t", "--data-a", "da", "--data-b", "db"]
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                code = bc.main(argv, tasklist=lambda: [], disk_free=lambda _p: next(free), runner=gate, environ={})
+            self.assertEqual(code, 2)
+            self.assertEqual(len(calls), 1)
+            self.assertIn("GB free", err.getvalue())
 
     def test_dry_run_starts_nothing(self):
         with tempfile.TemporaryDirectory() as root:
@@ -395,7 +463,7 @@ class EndToEnd(unittest.TestCase):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = bc.main(argv, tasklist=lambda: ["leonida.exe"], disk_free=lambda _p: 1,
-                               runner=lambda *x, **k: self.fail("ran"))
+                               runner=lambda *x, **k: self.fail("ran"), environ={})
             self.assertEqual(code, 0)
             self.assertIn("measured order: A B B A A B B A", out.getvalue())
             self.assertIn("leonida.exe is running", out.getvalue())

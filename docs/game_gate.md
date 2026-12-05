@@ -129,21 +129,25 @@ one adds the guards, the long frames and a bootstrap per metric.
 
 - **Refused before any run:** `leonida.exe`, `leonida_sm.exe`, `darner.exe` or `cargo.exe` running (`tasklist`), less
   than 5 GB free on the run root's disk, an exe or a checkout's `scripts\game-gate.ps1` missing, no `pwsh`, a run root
-  inside a checkout, two checkouts sharing one data folder, both arms the same exe with the same settings. The
-  running programs are checked again before each run. A warm-up that does not PASS, or that misses a `--switch`,
+  inside a checkout, two checkouts sharing one data folder, both arms the same exe with the same settings, a
+  `--switch` name already in the shell's environment (the gate passes it on to both arms). The running programs and
+  the free space are checked again before each run. A warm-up that does not PASS, or that misses a `--switch`,
   stops it before the measured runs.
-- **`--switch NAME`:** checked in the runs of the arms that set it (else arm B's). A run counts only if its
-  `leonida.log` shows NAME in the runtime's settings line with the arm's value (hidden or cut values count), or as a
-  whole name in any other line of the log (an `A/B phase ... on [NAME]` line, a counter line, the runtime's own words;
-  their number is reported). The settings line proves the process got the setting, not that the code reads it. Without
-  either, the run is `INVALID: setting not seen` and left out. Log lines are never printed.
+- **`--switch NAME`:** checked in the runs of the arms that set it (else arm B's). When the runtime's settings line
+  in `leonida.log` names NAME, it decides alone: the arm's value (hidden or cut values count) passes, another value
+  makes the run `INVALID: setting not seen` whatever other lines say. When it does not name it, a run passes if any
+  other line names NAME as a whole name (an `A/B phase ... on [NAME]` line, a counter line, the runtime's own words;
+  their number is reported). The settings line proves the process got the setting, not that the code reads it. A run
+  of the other arm whose settings line names NAME is invalid too (the setting leaked into it). Invalid runs are left
+  out. Log lines are never printed.
 - **The table** (`<run root>\bench-<time>\bench.md` and `bench.json`, written after each run): per arm, median and mean
   over the counted runs (PASS, summary read, exe unchanged, switch seen) of the fps median, p5, frame p95, frames over
   100 ms and freezes over 1 s (from the frame-times file, from 60 s in the world to the stop request, like `fps`), the
   most video memory and private bytes, PASS/FAIL/ERROR; then B - A over the pairs (1, 2), (3, 4), ... with a 95 %
   percentile bootstrap interval over the pairs (seed 20261205, 10 000 resamples): "out of the noise" when it leaves 0
-  out, "in the noise" otherwise. Warnings: a gap over 2 s with no frame from the world on, a FAIL or ERROR, an invalid
-  run, unbalanced pairs, fewer than 4 pairs.
+  out, "in the noise" otherwise, "too few pairs" (no verdict) under 4 pairs. Warnings: a gap over 2 s with no
+  frame from the world on, a FAIL or ERROR, an invalid run, unbalanced pairs, fewer than 4 pairs.
+- `--play-args` is pasted into the gate's `launch.ps1` and runs as PowerShell code: give only switches you typed.
 - `--dry-run` prints the order and every gate command, and the guards' state, without starting anything;
   `--reread <session>` makes the table again from the runs already there. Tests: `python -I tests/test_bench_compare.py`.
 

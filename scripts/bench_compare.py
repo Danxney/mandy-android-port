@@ -17,25 +17,35 @@ Order: one short warm-up per arm (--warmup-seconds in the world, not measured), 
 order (A B B A A B B A ...); measured runs pair up as (1, 2), (3, 4), ... A warm-up whose gate does not PASS, or that
 does not show a --switch, stops everything before the measured runs.
 
+--play-args is pasted as it is into the gate's launch.ps1, so it runs as PowerShell code: give only switches you
+typed yourself, never a value from elsewhere.
+
 Refused before any run, with the reason: leonida.exe, leonida_sm.exe, darner.exe or cargo.exe running (tasklist),
 less than 5 GB free on the run root's disk, an exe or a checkout's gate script not found, no pwsh, a run root inside
 a checkout or holding `;`, LEONIDA_FRAME_TIMES in a --more, two checkouts sharing one data folder, and two arms with
-the same exe and the same settings. Before each later run the running programs are checked again.
+the same exe and the same settings, a --switch already in the environment. Before each later run the running
+programs and the free space are checked again.
 
---switch NAME (repeatable) is a setting under test. A run of an arm whose settings set NAME (else, of arm B) counts
-only when its leonida.log shows NAME, either
-  - in the runtime's settings line (`N LEONIDA_ settings: ...`, tools/game_gate.py parse_settings) with the value
-    the arm gave, or hidden (`<hidden, N chars>`): proof the process got it, not that the code reads it; or
-  - in any other line of the log as a whole name (not a prefix of a longer one): the runtime's own words about it,
-    such as an `A/B phase ... on [NAME]` line or a counter line. The number of those lines is reported.
-A run with neither is "INVALID: setting not seen" and does not count. Its log lines are never printed.
+--switch NAME (repeatable) is a setting under test; refused when NAME is already in this shell's environment (the
+gate passes the environment on, so both arms would run with it). A run of an arm whose settings set NAME (else, of
+arm B) counts only when its leonida.log shows NAME:
+  - when the runtime's settings line (`N LEONIDA_ settings: ...`, tools/game_gate.py parse_settings) names it, it
+    decides alone: the value the arm gave, hidden (`<hidden, N chars>`) or cut to what it shows counts; another
+    value is "INVALID: setting not seen", whatever other lines say. It proves the process got the setting, not
+    that the code reads it;
+  - when it does not, any other line of the log naming NAME as a whole name (not a prefix of a longer one): the
+    runtime's own words about it, such as an `A/B phase ... on [NAME]` line or a counter line. Their number is
+    reported.
+A run of the other arm whose settings line names NAME is invalid too (the setting leaked into it). An invalid run
+does not count. Log lines are never printed.
 
 A measured run counts when its summary.json reads, its verdict is PASS, it has a median frame rate, its exe is its
 arm's, and no --switch was missed. Per arm: median and mean of the runs' fps median, p5 (fps), frame p95 (ms), frames
 over 100 ms and freezes over 1 s (from the frame-times file, from 60 s in the world to the stop request, as the
 summary's fps), the most video memory and private bytes, PASS/FAIL/ERROR counts. B - A: the mean of the pairs'
 differences (both runs counted) with a 95 % percentile bootstrap interval over the pairs (fixed seed, standard
-library `random`), "out of the noise" when the interval leaves 0 out, else "in the noise". Warnings: a gap over 2 s
+library `random`), "out of the noise" when the interval leaves 0 out, else "in the noise", and "too few pairs"
+(no verdict) under 4 pairs. Warnings: a gap over 2 s
 with no frame from the world on, a FAIL or ERROR, an invalid run, the gate driver mod's GATE FAIL or failed teleport.
 
 Writes <run root>/bench-<time>/bench.json and bench.md after each run, so a stop leaves what was done. Standard
@@ -75,6 +85,8 @@ FREEZE_S = 1.0
 GAP_WARN_S = 2.0
 SEED = 20261205
 RESAMPLES = 10000
+# Under this many pairs a bootstrap interval can fall on one point (whole counters, few pairs): no verdict.
+MIN_PAIRS = 4
 # (key, label, unit) of the per-run numbers compared between the arms.
 METRICS = (
     ("fps_median", "fps median", "fps"),
@@ -187,6 +199,13 @@ def switch_arms(switches: Sequence[str], arms: Sequence[Arm]) -> dict[str, list[
     return {s: [a.name for a in arms if s in a.more] or ["B"] for s in switches}
 
 
+def switch_checks(switches: Sequence[str], arms: Sequence[Arm]) -> dict[str, dict[str, str]]:
+    """{arm: {switch: "must" or "absent"}}: an arm of switch_arms must show it; every other arm must not have it in
+    its settings line (an environment inherited from the shell would give it to that arm too)."""
+    must = switch_arms(switches, arms)
+    return {a.name: {s: "must" if a.name in must[s] else "absent" for s in switches} for a in arms}
+
+
 # ---------------------------------------------------------------- the guards
 
 
@@ -224,9 +243,15 @@ def within(inner: str, outer: str) -> bool:
 
 def preflight(arms: Sequence[Arm], run_root: str, *, tasklist: Callable[[], Iterable[str]] = running_images,
               disk_free: Callable[[str], int] = free_bytes, exe_hash: Callable[[str], str] | None = None,
-              pwsh: str | None = "pwsh") -> list[str]:
+              pwsh: str | None = "pwsh", switches: Sequence[str] = (),
+              environ: dict[str, str] | None = None) -> list[str]:
     """Every reason not to start; empty when the bench may start."""
     why = busy_reasons(tasklist)
+    environ = os.environ if environ is None else environ
+    for name in switches:
+        if name in environ:
+            why.append(f"{name} is set in this shell's environment: the gate passes it on to both arms "
+                       "(remove it, and give it with --more-a/--more-b)")
     free = disk_free(run_root)
     if free < MIN_FREE_BYTES:
         why.append(f"{free / 1024 ** 3:.1f} GB free on the run root's disk, under {MIN_FREE_BYTES // 1024 ** 3} GB: "
@@ -325,7 +350,9 @@ def switch_evidence(log_path: str, name: str, value: str | None) -> dict:
     # the first space) counts when the arm's value starts with what it shows.
     value_ok = (value is None or shown is None or shown.startswith("<hidden") or shown == value
                 or (shown.endswith("...") and value.startswith(shown[:-3])))
-    seen = bool(in_line and value_ok) or other > 0
+    # The settings line decides when it names the setting: another value there is not the arm's setting, whatever
+    # other lines say. Without it, a line of the runtime naming the setting is the evidence.
+    seen = bool(value_ok) if in_line else other > 0
     why = None
     if not seen:
         why = "shows another value" if in_line else "not in the settings line nor in any other line"
@@ -349,8 +376,11 @@ def gate_driver_notes(log_path: str) -> list[str]:
     return sorted(notes)
 
 
-def read_run(run_dir: str, slot: Slot, arm: Arm, checks: Sequence[str], arm_exe: str | None) -> dict:
-    """One run's numbers, whether it counts, and its warnings."""
+def read_run(run_dir: str, slot: Slot, arm: Arm, checks, arm_exe: str | None) -> dict:
+    """One run's numbers, whether it counts, and its warnings. `checks` is {switch: "must" or "absent"} (a list:
+    all "must")."""
+    if not isinstance(checks, dict):
+        checks = {name: "must" for name in checks}
     rec = {"position": slot.position, "kind": slot.kind, "arm": slot.arm, "label": slot.label, "result": None,
            "reasons": [], "counted": False, "invalid": None, "exe_sha16": None, "fps_median": None, "fps_p5": None,
            "frame_p95_ms": None, "over_100ms": None, "freezes_1s": None, "longest_gap_s": None, "vram_max_mb": None,
@@ -390,13 +420,18 @@ def read_run(run_dir: str, slot: Slot, arm: Arm, checks: Sequence[str], arm_exe:
     if gap is not None and gap > GAP_WARN_S:
         rec["warnings"].append(f"a gap of {gap:.1f} s with no frame, from the world on")
     log = os.path.join(run_dir, "leonida.log")
-    for name in checks:
+    for name, mode in checks.items():
         ev = switch_evidence(log, name, arm.more.get(name))
+        ev["mode"] = mode
         rec["switches"].append(ev)
     rec["warnings"] += gate_driver_notes(log)
-    missed = [ev["name"] for ev in rec["switches"] if not ev["seen"]]
+    missed = [ev["name"] for ev in rec["switches"] if ev["mode"] == "must" and not ev["seen"]]
+    leaked = [ev["name"] for ev in rec["switches"] if ev["mode"] == "absent" and ev["in_settings_line"]]
     if missed:
         rec["invalid"] = "setting not seen: " + ", ".join(missed)
+    elif leaked:
+        rec["invalid"] = ("setting present in an arm that does not set it (inherited environment?): "
+                          + ", ".join(leaked))
     elif arm_exe and rec["exe_sha16"] and rec["exe_sha16"] != arm_exe:
         rec["invalid"] = "another exe than the arm's (rebuilt during the bench?)"
     if rec["result"] in ("FAIL", "ERROR"):
@@ -423,10 +458,19 @@ def bootstrap_ci(diffs: Sequence[float], seed: int = SEED, resamples: int = RESA
 
 
 def pairs(records: Sequence[dict]) -> list[dict]:
-    """Measured runs (1, 2), (3, 4), ... in run order, both counted: B - A of each metric."""
-    measured = [r for r in records if r["kind"] == "measured"]
+    """Measured runs (1, 2), (3, 4), ... of the plan, both counted: B - A of each metric. Paired by their position
+    in the plan (two warm-ups first, so pair (position - 3) // 2), not by their rank in `records`: a run folder
+    missing from a --reread does not shift the pairs after it."""
+    slots: dict[int, list[dict]] = {}
+    for r in records:
+        if r["kind"] == "measured":
+            slots.setdefault((r["position"] - 3) // 2, []).append(r)
     out = []
-    for first, second in zip(measured[0::2], measured[1::2]):
+    for index in sorted(slots):
+        two = sorted(slots[index], key=lambda r: r["position"])
+        if len(two) != 2:
+            continue
+        first, second = two
         if first["arm"] == second["arm"] or not (first["counted"] and second["counted"]):
             continue
         a, b = (first, second) if first["arm"] == "A" else (second, first)
@@ -459,8 +503,8 @@ def compare(records: Sequence[dict], seed: int = SEED, resamples: int = RESAMPLE
         ci = bootstrap_ci(diffs, seed, resamples)
         effects[key] = {"pairs": len(diffs), "mean": statistics.fmean(diffs) if diffs else None,
                         "ci95": list(ci) if ci else None,
-                        "noise": None if ci is None else ("in the noise" if ci[0] <= 0.0 <= ci[1] else
-                                                          "out of the noise")}
+                        "noise": (None if ci is None else "too few pairs" if len(diffs) < MIN_PAIRS else
+                                  "in the noise" if ci[0] <= 0.0 <= ci[1] else "out of the noise")}
     a_first = sum(p["a_first"] for p in ps)
     warnings = []
     for r in records:
@@ -470,7 +514,8 @@ def compare(records: Sequence[dict], seed: int = SEED, resamples: int = RESAMPLE
     if ps and a_first * 2 != len(ps):
         warnings.append(f"unbalanced pairs ({a_first} of {len(ps)} with A first): a drift is not cancelled")
     if 0 < len(ps) < 4:
-        warnings.append(f"{len(ps)} pairs: a bootstrap over so few pairs gives an interval too narrow to trust")
+        warnings.append(f"{len(ps)} pairs: a bootstrap over so few pairs gives an interval too narrow to trust, "
+                        "so no verdict")
     return {"pairs": ps, "effects": effects, "seed": seed, "resamples": resamples,
             "arms": {arm: arm_stats(records, arm) for arm in ("A", "B")}, "warnings": warnings}
 
@@ -611,7 +656,7 @@ def reread(session: str) -> int:
 
 
 def main(argv=None, *, tasklist=running_images, disk_free=free_bytes, runner=subprocess.run,
-         now=lambda: dt.datetime.now()) -> int:
+         now=lambda: dt.datetime.now(), environ=None) -> int:
     args = parse_args(argv)
     if args.reread:
         return reread(args.reread)
@@ -625,19 +670,21 @@ def main(argv=None, *, tasklist=running_images, disk_free=free_bytes, runner=sub
     runs_dir = os.path.join(session, "runs")
     slots = plan(args.runs, args.world_seconds, args.warmup_seconds)
     checks_by_switch = switch_arms(args.switch, arms)
-    checks = {arm.name: [s for s, names in checks_by_switch.items() if arm.name in names] for arm in arms}
+    checks = switch_checks(args.switch, arms)
     pwsh = shutil.which("pwsh")
     python = sys.executable
     game, template = os.path.abspath(args.game), os.path.abspath(args.data_template)
     by_name = {arm.name: arm for arm in arms}
 
-    why = preflight(arms, run_root, tasklist=tasklist, disk_free=disk_free, exe_hash=sha16, pwsh=pwsh)
+    why = preflight(arms, run_root, tasklist=tasklist, disk_free=disk_free, exe_hash=sha16, pwsh=pwsh,
+                    switches=args.switch, environ=environ)
     if args.dry_run:
         print(f"plan: {len(slots)} runs into {session}")
         for arm in arms:
             print(f"  arm {arm.name}: {arm.checkout} (data {arm.data}); settings: {more_text(arm.more) or 'none'}")
         for name, arm_names in checks_by_switch.items():
-            print(f"  {name} must show in the log of arm {' and '.join(arm_names)}'s runs")
+            print(f"  {name} must show in the log of arm {' and '.join(arm_names)}'s runs; "
+                  "the other arm's settings line must not have it")
         for slot in slots:
             cmd = gate_command(pwsh or "pwsh", python, by_name[slot.arm], slot, runs_dir, game, template,
                                args.play_args, args.max_minutes)
@@ -661,6 +708,10 @@ def main(argv=None, *, tasklist=running_images, disk_free=free_bytes, runner=sub
     try:
         for slot in slots:
             busy = busy_reasons(tasklist)
+            free = disk_free(run_root)
+            if free < MIN_FREE_BYTES:
+                busy.append(f"{free / 1024 ** 3:.1f} GB free on the run root's disk, under "
+                            f"{MIN_FREE_BYTES // 1024 ** 3} GB")
             if busy:
                 raise Refused("before run " + slot.label + ": " + "; ".join(busy))
             arm = by_name[slot.arm]
