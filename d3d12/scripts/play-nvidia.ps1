@@ -1025,6 +1025,40 @@ if (-not $NoPrecompile) {
             Write-Host '  The first full warm-up can take an hour or more. On NVIDIA, set Shader Cache Size to Unlimited.'
             Write-Host '  Parallel compilers can use several GB of system RAM. Use -PrecompileUsed for a smaller warm-up.'
         }
+        # Begin of the fresh driver cache block.
+        # Leonida: when the last precompile found the driver's cache for this game full (driver-cache-full.txt), the
+        # driver files this game's precompiles wrote (driver-cache-files.txt) are removed and every pipeline is made
+        # again. Each new translation's pipelines go on top of the old ones in that cache (the driver keys it by the
+        # program, leonida.exe, so main and beta share it); once full, the driver kept nothing new while
+        # warm-done.txt said all was made, and every start compiled in the game (RTX 4070, 2026-12-05: the files held
+        # 13 GB and were full; after a fresh start the whole game's pipelines took 2.5 GB). A precompile that started
+        # afresh does not mark the cache full again (see below): emptying a cache that one translation fills would
+        # only make every start precompile for an hour. LEONIDA_DRIVER_CACHE_FRESH=0: as before.
+        $doneFile = if ($pipelineDir) { Join-Path $pipelineDir 'warm-done.txt' } else { $null }
+        $fullMark = if ($pipelineDir) { Join-Path $pipelineDir 'driver-cache-full.txt' } else { $null }
+        $freshWhy = $null
+        if ($env:LEONIDA_DRIVER_CACHE_FRESH -ne '0' -and $dxNoted -and (Test-Path $dxNoted) -and $fullMark -and
+            (Test-Path $fullMark)) {
+            $freshWhy = 'it was full at the last precompile'
+        }
+        if ($freshWhy) {
+            $removed = 0
+            foreach ($name in @(Get-Content $dxNoted | Where-Object { $_ } | ForEach-Object { ($_ -split ' ', 2)[0] })) {
+                if ($name -notmatch '^[0-9A-Fa-f]+\.nvph$') { continue }   # only the driver's files, by the name noted
+                $file = Join-Path $dxCache $name
+                if (Test-Path -LiteralPath $file) {
+                    Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+                    if (-not (Test-Path -LiteralPath $file)) { $removed++ }
+                }
+            }
+            if (Test-Path $doneFile) { Move-Item -LiteralPath $doneFile -Destination "$doneFile.old" -Force }
+            Remove-Item -LiteralPath $dxNoted -Force -ErrorAction SilentlyContinue
+            if ($fullMark) { Remove-Item -LiteralPath $fullMark -Force -ErrorAction SilentlyContinue }
+            Write-Host "  NVIDIA's shader cache for this game starts afresh ($freshWhy): $removed old files removed, every pipeline is made again (minutes, once)."
+            $warmArgs += '--again'
+            $dxBefore = @{}
+        }
+        # End of the fresh driver cache block.
         $gone = @()
         if ($dxNoted -and (Test-Path $dxNoted)) {
             # Lines are "<file>" (older launchers) or "<file> <bytes>".
@@ -1058,7 +1092,12 @@ if (-not $NoPrecompile) {
         if ($dxFull.Count) {
             Write-Warning ("NVIDIA's shader cache for this game is full ($($dxFull[0].FullName), 4 GB): what was compiled just now " +
                 "is not kept, and the game will compile it again while it runs. Set 'Shader Cache Size' to Unlimited in the " +
-                "NVIDIA Control Panel (Manage 3D settings), or delete that file while the game is closed.")
+                "NVIDIA Control Panel (Manage 3D settings). " +
+                $(if ($freshWhy) { "This cache had just been started afresh: delete that file while the game is closed if it stays full." }
+                  else { "The next start empties this game's part of that cache and makes its pipelines again." }))
+            # Read by the fresh driver cache block at the next start; not after a precompile that started afresh, whose
+            # cache held this translation's pipelines alone (emptying it again would not help).
+            if ($fullMark -and -not $freshWhy) { Set-Content -Path $fullMark -Value $dxFull[0].Name -Encoding ascii }
         }
     } finally {
         $ErrorActionPreference = $stopWas
