@@ -52,9 +52,22 @@ The run folder (under `-RunRoot`, by default `<Data>\gate-runs`, refused inside 
 | `summary.json` | The result, below |
 | `memory.csv` | One row per runtime memory line (every 5 s, builds with diagnostics): time, private bytes, of them in physical memory, the PC's memory free and left to commit, the card's video memory budget and in use, the shared memory in use, the objects let go that wait for their submissions, and the reaper thread's queue. Its header is `t_s,private_mb,in_memory_mb,pc_free_mb,pc_commit_left_mb,vram_budget_mb,vram_in_use_mb,shared_in_use_mb,waiting_objects,reaper_queue`. The video memory columns come from the video memory line nearest the memory line, and the last two from the census line nearest it, each within 2 s; a cell is empty when there is none. Only when the run has memory lines: a summary made again from a log without them removes an older `memory.csv` |
 
+## Exporting numeric telemetry
+
+Run `python -I tools/game_gate.py summary <run dir> --archive` to write a verified `run.zip` beside the local
+`summary.json`. The archive contains `frame-samples.csv` (time, FPS, draws, drops and pipelines being made),
+`presents.csv` (one time per present), `memory.csv` (the sidecar's columns, with a header even when empty) and
+`SHA256SUMS`. CSV times are relative to the run start. The ZIP entries are built from parsed numbers and fixed
+column names.
+
+The tool stages the ZIP in the run folder, reads the entries back to verify their SHA-256 checksums, and replaces
+`run.zip` only after successful verification. An archive error returns code 2 and keeps the written summary and
+any previous archive.
+
 ## summary.json (`leonida-gate-summary/1`)
 
-Times are seconds since the run started. The summary holds numbers, switch names and verdicts only. It never holds a path, a user or machine name, or text the title printed. A fault is told by the kind of module it was in, not by its name or address.
+Times are seconds since the run started. The summary is a local report and can include caller-supplied run labels
+and play arguments. Fault records identify the kind of module involved.
 
 | Field | Meaning |
 | --- | --- |
@@ -64,6 +77,7 @@ Times are seconds since the run started. The summary holds numbers, switch names
 | `times.world_at_s` | The world: the first of two frame lines in a row with 500 draws a frame or more. Cutscenes count: a save that opens on one is in the world. Like every time here, it counts from the gate's start, so the precompile is in it (its seconds are `precompile.shaders_s` and `precompile.made_s`) |
 | `times.warm_at_s` | From then on, 60 s in the world with no pipeline being made and no wait for one that ran out. Draws dropped for a pipeline the host never has go on all run long and do not count |
 | `times.world_s` | Seconds from `world_at_s` to the stop request |
+| `times.exit_at_s` | When the game exited. If the gate never saw a game process exit, the time and exit code come from the recorded launcher exit when available |
 | `fps` | From the presents, after the first 60 s in the world: frames, median, p5, frame p95 (ms), median of the last 60 s (`end_median`), the first second with fewer than 2 frames, from 60 s in the world on too (`under_2_at_s`), the longest gap with no frame presented from the world on (`longest_present_gap_s`, `longest_gap_at_s`; on purpose from the world on: a freeze on pipeline compiles comes right after arrival, and 10 s with no frame is what a player sees), draws a frame. Without the present lines (a build without diagnostics), the median and p5 come from the frame lines, with a warning |
 | `pipelines` | Waits that ran out (`missed_waits`), the most pipelines being made at once |
 | `memory` | Peaks over the whole run, from the runtime's memory line and video memory line (every 5 s; builds with diagnostics only, otherwise `source` is null): the process's private bytes and when (`private_max_mb`, `private_max_at_s`), the most of them in physical memory, the least the PC had left to commit and when, the card's video memory in use at its most and when, with the budget the system gave then (`vram_in_use_max_mb`, `vram_max_at_s`, `vram_budget_at_max_mb`), the seconds spent over that budget, and the most of the PC's memory shared with the card in use. The video memory is what the system counts for this process, less than a tool like `nvidia-smi` shows for the whole card. `stop_limits` holds the memory stop's limits from `run.json` (null from a gate without the memory stop). Also, from the runtime's census line, the reaper thread's queue at its longest and when (`reaper_queue_max`, `reaper_queue_max_at_s`) and the most objects let go that wait for their submissions (`waiting_objects_max`); how fast the private bytes grew in the world in MB a minute (`private_mb_per_min_in_world`, a least-squares slope over the memory lines from `world_at_s` to the stop request: on a short run it is the loading's climb, on a long one a pile-up's slope; null with fewer than 3 lines there); and `series`, the name of `memory.csv` (null without memory lines, or when the file could not be written, for example open in another program: `game_gate.py` says so on stderr and writes `summary.json` all the same). The video memory peak and the time over the budget count every video memory line: the one written with each memory line, and the ones the runtime writes right before and after it makes the swap chain, right after the swap chain's buffers are made again for another size or format, and right after the system changes the card's budget by 256 MB or more. `memory.csv` has only the one nearest each memory line, so the summary's peak can come from a line with no row there |
