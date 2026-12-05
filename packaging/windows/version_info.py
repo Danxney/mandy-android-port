@@ -1,4 +1,4 @@
-"""Writes the Windows version resource PyInstaller puts into Mandy.exe and Mandy-Setup.exe (--version-file).
+"""Writes the Windows version resource PyInstaller puts into an executable such as Mandy.exe (--version-file).
 
     python -I packaging/windows/version_info.py <tag> <file name> <description> <out>
 

@@ -77,9 +77,10 @@ jobs:
       # installed app runs with its own Python (Mandy.exe --run-python: the mod manager, the button prompts' tool),
       # and the repository's own launcher it hands over to once a repository is set, are data PyInstaller does not
       # analyse: the standard library modules they import beyond the launcher's are named as hidden imports, so a
-      # launcher update from the repository still runs on the installed app's Python. Both executables carry a
-      # version resource (product, publisher, version from the tag, what the file is: packaging/windows/
-      # version_info.py): an exe with none is one more mark against it for antivirus heuristics.
+      # launcher update from the repository still runs on the installed app's Python. Mandy.exe carries a version
+      # resource (product, publisher, version from the tag, what the file is: packaging/windows/version_info.py):
+      # an exe with none is one more mark against it for antivirus heuristics. (The Setup gets its own at the
+      # release that reworks it.)
       - name: Freeze the launcher
         run: |
           python -I packaging/windows/version_info.py "$TAG" Mandy.exe "Mandy, the launcher" build/mandy_version.txt
@@ -119,11 +120,8 @@ jobs:
           cp build/mandy.ico dist/Mandy/mandy.ico
           python -I -c "import shutil; shutil.make_archive('build/mandy-app', 'zip', 'dist/Mandy')"
           printf '%s' "$TAG" > build/setup_version.txt
-          python -I packaging/windows/version_info.py "$TAG" "Mandy-Setup-${TAG}.exe" "Mandy Setup, the installer" \
-            build/setup_version_info.txt
           python -m PyInstaller --noconfirm --clean --onefile --windowed --name Mandy-Setup \
             --icon build/mandy.ico \
-            --version-file build/setup_version_info.txt \
             --distpath build/setup --workpath build/pyinstaller-setup \
             --add-data "build/mandy-app.zip;." \
             --add-data "build/mandy.ico;." \

@@ -104,13 +104,10 @@ class Workflow(unittest.TestCase):
         self.assertIn('PYINSTALLER_COMPILE_BOOTLOADER: "1"', step)
         self.assertIn('pip install --no-binary pyinstaller "pyinstaller==${PYINSTALLER_VERSION}"', step)
 
-    def test_both_executables_carry_a_version_resource(self):
+    def test_the_launcher_carries_a_version_resource(self):
         freeze = self.text[self.text.index("- name: Freeze the launcher"):self.text.index("- name: Installer")]
         self.assertIn('version_info.py "$TAG" Mandy.exe', freeze)
         self.assertIn("--version-file build/mandy_version.txt", freeze)
-        setup = self.text[self.text.index("- name: Installer"):self.text.index("- name: Check the assets")]
-        self.assertIn('version_info.py "$TAG" "Mandy-Setup-${TAG}.exe"', setup)
-        self.assertIn("--version-file build/setup_version_info.txt", setup)
         self.assertTrue(os.path.isfile(VERSION_INFO))
 
     def test_actions_are_pinned_by_commit(self):
