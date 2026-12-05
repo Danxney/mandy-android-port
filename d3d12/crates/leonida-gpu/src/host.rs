@@ -1432,6 +1432,86 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// PCI vendor ID of NVIDIA's cards.
+const NVIDIA: u32 = 0x10DE;
+
+/// What becomes of the host's background shader work, and why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundWork {
+    /// Left as the runtime has it.
+    Keep,
+    /// Left on although the default would switch it off: an NVIDIA card on a
+    /// PC without Windows Developer Mode, where the runtime refuses the call.
+    KeptWithoutDeveloperMode,
+    /// Switched off because the variable is `0`.
+    DisableAsked,
+    /// Switched off by default: an NVIDIA card with Developer Mode on.
+    DisableByDefault,
+}
+
+/// `LEONIDA_D3D12_BACKGROUND`: the driver's background shader work is off by default on NVIDIA cards when Windows
+/// Developer Mode is already on, `0` switches it off on any card, `1` keeps it (another value counts as unset).
+///
+/// Decides [`BackgroundWork`] from that variable, the host adapter's vendor
+/// and whether Developer Mode is on (read only when the answer depends on it).
+fn background_work(
+    setting: Option<&std::ffi::OsStr>,
+    vendor: Option<u32>,
+    developer_mode: impl FnOnce() -> bool,
+) -> BackgroundWork {
+    if setting.is_some_and(|v| v == "0") {
+        BackgroundWork::DisableAsked
+    } else if setting.is_some_and(|v| v == "1") || vendor != Some(NVIDIA) {
+        BackgroundWork::Keep
+    } else if developer_mode() {
+        BackgroundWork::DisableByDefault
+    } else {
+        BackgroundWork::KeptWithoutDeveloperMode
+    }
+}
+
+/// Whether Windows Developer Mode is on (Settings > System > For developers),
+/// read from the value that switch writes; nothing is changed.
+/// Windows Developer Mode, read only: the Settings switch, or the same
+/// setting forced by a group policy (`...\Policies\...\Appx`).
+fn developer_mode() -> bool {
+    [
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock",
+        r"SOFTWARE\Policies\Microsoft\Windows\Appx",
+    ]
+    .iter()
+    .any(|key| crate::tdr::machine_dword(key, "AllowDevelopmentWithoutDevLicense") == Some(1))
+}
+
+fn apply_background_processing(
+    work: BackgroundWork,
+    disable: impl FnOnce() -> windows::core::Result<()>,
+) {
+    let why = match work {
+        BackgroundWork::Keep => return,
+        BackgroundWork::KeptWithoutDeveloperMode => {
+            tracing::info!(
+                "the host's background shader work stays on: on NVIDIA cards Mandy switches it off \
+                 (it stopped the 0x887A0005 device losses of #2821), which Windows allows only with \
+                 Developer Mode on; turning on Settings > System > For developers > Developer Mode \
+                 lets Mandy do it, and also lets this PC install apps from any source, not only the \
+                 Store and signed packages (LEONIDA_D3D12_BACKGROUND=1 silences this)"
+            );
+            return;
+        }
+        BackgroundWork::DisableAsked => "LEONIDA_D3D12_BACKGROUND=0",
+        BackgroundWork::DisableByDefault => "default on NVIDIA with Developer Mode on",
+    };
+    match disable() {
+        Ok(()) => tracing::info!(ok = true, "the host's background shader work is switched off ({why})"),
+        Err(error) => tracing::warn!(
+            ok = false,
+            hresult = %error.code(),
+            "the host's background shader work could not be disabled ({why})"
+        ),
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
@@ -1504,25 +1584,28 @@ fn create() -> windows::core::Result<Host> {
         // The listed static samplers, before anything else makes one: their
         // places in the driver's table are then the same in every run.
         crate::pipeline::places::start(&device);
-        // `LEONIDA_D3D12_BACKGROUND=0`: the runtime's background work (the
-        // driver compiling shaders again on the "D3D Background Thread"s,
-        // for minutes after pipelines were made or loaded) is switched off.
-        // An experiment: while those threads ran, the same shot took
-        // 1,000-1,200 ms a frame, and 830-950 ms from the moment they
-        // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
-        // whether the card is slower with the shaders it then keeps is not
-        // known.
-        if std::env::var_os("LEONIDA_D3D12_BACKGROUND").is_some_and(|v| v == "0")
-            && let Ok(device6) = device.cast::<ID3D12Device6>()
-        {
-            let set = device6.SetBackgroundProcessingMode(
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        // `LEONIDA_D3D12_BACKGROUND`: off by default on NVIDIA cards when Windows Developer Mode is on, `0` switches
+        // the runtime's background work (the driver compiling shaders again on the "D3D Background Thread"s, for
+        // minutes after pipelines were made or loaded) off on any card, `1` keeps it.
+        // On NVIDIA it stopped the DXGI_ERROR_DEVICE_REMOVED (0x887A0005) losses of #2821 (none in about 14 runs on
+        // 5 PCs), at no frame-time cost on an RTX 3090 (d3d12/docs/findings.md). The runtime accepts the call only
+        // with Developer Mode on, a system setting Mandy reads (`developer_mode`) and never changes; without it the
+        // log says how to turn it on. Other vendors keep the work by default: no losses were tied to it there.
+        // First seen as a frame-time experiment: while those threads ran, the same shot took 1,000-1,200 ms a
+        // frame, and 830-950 ms from the moment they stopped (run 54, 08:32:01 to 08:32:06).
+        let vendor = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|desc| desc.VendorId);
+        let work = background_work(std::env::var_os("LEONIDA_D3D12_BACKGROUND").as_deref(), vendor, developer_mode);
+        apply_background_processing(work, || {
+            device.cast::<ID3D12Device6>()?.SetBackgroundProcessingMode(
                 D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
                 D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
                 None,
                 None,
-            );
-            tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (LEONIDA_D3D12_BACKGROUND=0)");
-        }
+            )
+        });
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -1539,6 +1622,24 @@ fn create() -> windows::core::Result<Host> {
             // after KyleS98/VIctory-Neo e23accf from readmet3xt-lab/foxhound 9b11fac5).
             leonida_shader::emit::set_host_nvidia(crate::pipeline::places::nvidia(&device));
         }
+        // `D3D12-MESH-COMPUTE-FALLBACK`: without mesh shaders at shader model 6.6 (Pascal and older) the
+        // translator writes mesh programs as compute, drawn through a vertex shader of ours
+        // (`pipeline::host::MeshCompute`). `LEONIDA_MESH_COMPUTE=1` runs mesh programs as compute on any card.
+        let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        let mesh = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+            .is_ok()
+            && device
+                .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+                .is_ok()
+            && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
+            && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+        let forced = std::env::var_os("LEONIDA_MESH_COMPUTE").is_some_and(|v| v == "1");
+        leonida_shader::emit::set_host_mesh_shaders(mesh && !forced);
+        tracing::info!(mesh, forced, "mesh programs run as compute: {}", !mesh || forced);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -1562,9 +1663,6 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             relay_copying: OnceLock::new(),
@@ -1666,6 +1764,82 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
 
 #[cfg(test)]
 mod tests {
+    /// `LEONIDA_D3D12_BACKGROUND` × vendor × Developer Mode: off by default on
+    /// NVIDIA with Developer Mode on, `0` off on any card, `1` kept everywhere.
+    #[test]
+    fn background_work_is_off_by_default_on_nvidia_with_developer_mode() {
+        use super::{BackgroundWork::*, NVIDIA, background_work};
+        use std::ffi::OsStr;
+
+        const AMD: u32 = 0x1002;
+        const INTEL: u32 = 0x8086;
+        const WARP: u32 = 0x1414;
+        let unset = None;
+        let zero = Some(OsStr::new("0"));
+        let one = Some(OsStr::new("1"));
+        let other = Some(OsStr::new("yes"));
+        for dev in [false, true] {
+            // `0` and `1` decide without reading Developer Mode.
+            for vendor in [Some(NVIDIA), Some(AMD), Some(INTEL), Some(WARP), None] {
+                assert_eq!(background_work(zero, vendor, || panic!("0 must not read Developer Mode")), DisableAsked);
+                assert_eq!(background_work(one, vendor, || panic!("1 must not read Developer Mode")), Keep);
+            }
+            // Other vendors (and an adapter that could not be read) keep it.
+            for vendor in [Some(AMD), Some(INTEL), Some(WARP), None] {
+                assert_eq!(background_work(unset, vendor, || panic!("only NVIDIA reads Developer Mode")), Keep);
+                assert_eq!(background_work(other, vendor, || dev), Keep);
+            }
+            let nvidia = if dev { DisableByDefault } else { KeptWithoutDeveloperMode };
+            assert_eq!(background_work(unset, Some(NVIDIA), || dev), nvidia, "developer mode {dev}");
+            assert_eq!(background_work(other, Some(NVIDIA), || dev), nvidia, "developer mode {dev}");
+        }
+    }
+
+    #[test]
+    fn background_processing_reports_the_outcome_of_a_requested_change() {
+        use super::{BackgroundWork::*, apply_background_processing};
+        use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+
+        let output = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(output.reopen().unwrap())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            apply_background_processing(Keep, || panic!("kept must leave background work alone"));
+            apply_background_processing(KeptWithoutDeveloperMode, || {
+                panic!("without Developer Mode the call is not made")
+            });
+
+            apply_background_processing(DisableAsked, || Ok(()));
+            apply_background_processing(DisableByDefault, || Ok(()));
+            for hresult in [E_NOINTERFACE, E_NOTIMPL] {
+                apply_background_processing(DisableAsked, || Err(windows::core::Error::from_hresult(hresult)));
+            }
+        });
+
+        let log = std::fs::read_to_string(output.path()).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 5, "{log}");
+        assert!(lines[0].trim_start().starts_with("INFO "), "{log}");
+        assert!(lines[0].contains("background shader work stays on"), "{log}");
+        assert!(lines[0].contains("Developer Mode"), "{log}");
+        assert!(lines[0].contains("Settings > System > For developers"), "{log}");
+        for (line, why) in lines[1..3].iter().zip(["LEONIDA_D3D12_BACKGROUND=0", "default on NVIDIA"]) {
+            assert!(line.trim_start().starts_with("INFO "), "{log}");
+            assert!(line.contains("background shader work is switched off"), "{log}");
+            assert!(line.contains("ok=true"), "{log}");
+            assert!(line.contains(why), "{log}");
+        }
+        for (line, hresult) in lines[3..].iter().zip([E_NOINTERFACE, E_NOTIMPL]) {
+            assert!(line.trim_start().starts_with("WARN "), "{log}");
+            assert!(line.contains("background shader work could not be disabled"), "{log}");
+            assert!(line.contains("ok=false"), "{log}");
+            assert!(line.contains(&format!("hresult={hresult}")), "{log}");
+        }
+    }
+
     /// A list of ours is found by its name, with the debug layer's note or not.
     #[cfg(feature = "diagnostics")]
     #[test]
@@ -3622,6 +3796,90 @@ impl CardPlan {
     }
 }
 
+/// Whether the compare of a submission sent ahead is recorded by the sender thread
+/// (`LEONIDA_COMPARE_ON_SENDER=1`, off by default; only where submissions are sent ahead by the sender
+/// thread, [`Host::send_late`], which sends the compare anyway; A/B-able in one run with
+/// `LEONIDA_AB=<s>,LEONIDA_COMPARE_ON_SENDER`).
+/// The submitting thread is the frame's wall: recording the compare took it 0.87 ms a frame in the
+/// world (timeline at 420 s, Series S, RTX 4070 Laptop, 2026-12-02), and the sender worked 2.5 to
+/// 3 ms of a 35 ms frame. What the compare reads is settled on the submitting thread as before
+/// (its ranges, their places in the flags, the passes); only the list's recording moves.
+fn compare_on_sender() -> bool {
+    crate::asked!("LEONIDA_COMPARE_ON_SENDER")
+}
+
+/// The compare of a submission sent ahead, left for the sender to record right before it sends
+/// the submission's lists ([`compare_on_sender`], [`Host::send_published`]). Its list came from
+/// [`CardWork::check`] and goes back there with the plan ([`Host::card_done`]), after the
+/// submission has run; the copies its passes name are held by the plan ([`CardPlan::ranges`]).
+/// (Its own timestamps, `ownstamps`, are not taken.)
+struct PendingCompare {
+    list: Prelude,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    differs: u64,
+    passes: Vec<ComparePass>,
+}
+
+/// The compare's commands, between its list's reset and its close, for both paths: on the submitting thread
+/// ([`Host::card_before`]) and on the sender ([`PendingCompare::record`]).
+///
+/// # Safety
+/// `list` is open for recording; the buffers the passes and `differs` name are alive until it has run.
+unsafe fn record_compare_passes(
+    list: &ID3D12GraphicsCommandList,
+    root: &ID3D12RootSignature,
+    pso: &ID3D12PipelineState,
+    differs: u64,
+    passes: &[ComparePass],
+) {
+    // SAFETY: as the function's contract says.
+    unsafe {
+        // What the submission's shaders wrote, first.
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        }]);
+        list.SetComputeRootSignature(root);
+        list.SetPipelineState(pso);
+        list.SetComputeRootUnorderedAccessView(3, differs);
+        for pass in passes {
+            list.SetComputeRootShaderResourceView(1, pass.buffer);
+            list.SetComputeRootUnorderedAccessView(2, pass.hashes);
+            card_pass(list, &pass.span, pass.size, pass.at, pass.mode);
+            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl PendingCompare {
+    /// Records the compare as [`Host::card_before`] does on the submitting thread.
+    fn record(self) -> ID3D12CommandList {
+        let (allocator, list) = &self.list;
+        // SAFETY: the list's last run finished (it came back to the pool after its submission
+        // was waited for); the copies are alive (held by the plan until its submission has run);
+        // the compare's own root signature and pipeline.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
+                allocator.Reset()?;
+                list.Reset(allocator, None)?;
+                record_compare_passes(list, &self.root, &self.pso, self.differs, &self.passes);
+                list.Close()?;
+                list.cast()
+            })()
+        };
+        match recorded {
+            Ok(list) => list,
+            Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded on the sender ({e})")),
+        }
+    }
+}
+
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     ranges: Vec<CardRange>,
@@ -3642,6 +3900,8 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// With [`ownstamps`]: the stamps of its lists, read when it has run.
     stamps: Vec<ownstamps::Stamp>,
+    /// With [`compare_on_sender`]: the compare, for the sender to record.
+    pending: Option<PendingCompare>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -3800,6 +4060,10 @@ struct Deferred {
     /// when the list is closed ([`Fronts`]); the submission's refreshes in
     /// front take them out ([`Batch::refresh_front`]).
     fronts: Option<Box<Fronts>>,
+    /// What of ours the list's commands use and that may be used again only
+    /// once the list has run its last time: let go when it is reset
+    /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
+    held: Vec<Box<dyn Send>>,
 }
 
 impl Deferred {
@@ -4230,6 +4494,8 @@ struct Handoff {
     firsts: Vec<usize>,
     parts: Vec<usize>,
     compare_at: Option<usize>,
+    /// With [`compare_on_sender`]: the compare, recorded by the sender and sent last.
+    compare: Option<PendingCompare>,
     fence: u64,
     gated: u64,
     heaps_on: bool,
@@ -5030,6 +5296,17 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
         }
         let mut unsure = touches(&line.written, address, address + bytes);
         // (With the relay: first the writes of flights being landed.)
+        // A fence's value lives at its GPU address: a signal of it behind the flights meets a wait there as a
+        // write of the value would (`LEONIDA_LIST_VALUE_PRODUCERS`).
+        if crate::list::values::extended()
+            && line.line.iter().any(|item| {
+                matches!(item, Late::Signal(fence, value)
+                    if crate::list::values::signal_meets(wait, crate::fence::address(*fence as crate::object::This), *value))
+            })
+        {
+            LATE_STATS[13].fetch_add(1, Ordering::Relaxed);
+            return Some(true);
+        }
         let writes = line.in_hand.iter().map(|(at, what, n)| (at, what, n)).chain(line.line.iter().filter_map(|item| match item {
             Late::Write(at, what, n) => Some((at, what, n)),
             _ => None,
@@ -5850,6 +6127,7 @@ fn late_line(frames: f64) {
     card_steps::log(frames);
     read_backs_line(frames);
     batch_scratch_line(frames);
+    crate::hwrt::report_line(frames);
     allocator_trim_line();
     dynamic_wait_line(frames);
     crate::draw::waits_line(frames);
@@ -6551,6 +6829,7 @@ impl Host {
         picked: &crate::picked::Ranges,
         flown: bool,
         cross: &[&cross::Copy],
+        defer_compare: bool,
     ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
@@ -6761,6 +7040,7 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             stamps,
+            pending: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -6823,6 +7103,41 @@ impl Host {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
+            if defer_compare {
+                // The passes as below, settled here; the sender records them.
+                let passes: Vec<ComparePass> = plan
+                    .ranges
+                    .iter()
+                    .filter(|r| r.compared)
+                    .filter_map(|r| {
+                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                            return None;
+                        };
+                        // SAFETY: plain queries of live buffers.
+                        let (buffer, hashes) = unsafe { (r.shadow.buffer.GetGPUVirtualAddress(), before.GetGPUVirtualAddress()) };
+                        Some(ComparePass {
+                            buffer,
+                            hashes,
+                            size: size as u32,
+                            span: r.span,
+                            at: r.at,
+                            mode: if flown && !r.picked { 2 } else { 1 },
+                        })
+                    })
+                    .collect();
+                // SAFETY: a plain query of a live buffer.
+                let differs = unsafe { work.differs.0.GetGPUVirtualAddress() };
+                plan.pending = Some(PendingCompare {
+                    list: check.clone(),
+                    root: work.root.clone(),
+                    pso: work.pso.clone(),
+                    differs,
+                    passes: joined_compares(passes.into_iter(), compare_join()),
+                });
+                plan.lists.push((true, check));
+                work.out += 1;
+                return Some(plan);
+            }
             let (allocator, list) = &check;
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
@@ -6833,19 +7148,6 @@ impl Host {
                     list.Reset(allocator, None)?;
                     let stamp = ownstamps::begin(self, list, ownstamps::Kind::Compare);
                     plan.stamps.extend(stamp);
-                    // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     let passes = plan.ranges.iter().filter(|r| r.compared).filter_map(|r| {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             return None;
@@ -6861,12 +7163,8 @@ impl Host {
                             mode: if flown && !r.picked { 2 } else { 1 },
                         })
                     });
-                    for pass in joined_compares(passes, compare_join()) {
-                        list.SetComputeRootShaderResourceView(1, pass.buffer);
-                        list.SetComputeRootUnorderedAccessView(2, pass.hashes);
-                        card_pass(list, &pass.span, pass.size, pass.at, pass.mode);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
+                    let passes = joined_compares(passes, compare_join());
+                    record_compare_passes(list, &work.root, &work.pso, work.differs.0.GetGPUVirtualAddress(), &passes);
                     ownstamps::end(self, list, stamp);
                     list.Close()?;
                     list.cast()
@@ -7631,6 +7929,14 @@ impl Host {
         drop(h.heaps);
         crate::port_journal::heaps_waited(waited.elapsed().as_nanos() as u64, h.heaps_on);
         crate::descriptor::make_waiting();
+        // The compare left to this thread ([`compare_on_sender`]): after the lists, as on the
+        // submitting thread (before the timing lists are put around them).
+        if let Some(pending) = h.compare.take() {
+            let _recording = crate::timeline::span("copies in the card's memory: the compare list, on the sender");
+            let list = pending.record();
+            h.compare_at = Some(h.lists.len());
+            h.lists.push(Some(list));
+        }
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
         #[cfg(feature = "diagnostics")]
@@ -8411,7 +8717,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown, &crossing);
+        let mut card = self.card_before(&declared, &picked, flown, &crossing, overlap && compare_on_sender());
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -8436,8 +8742,9 @@ impl Host {
                 texture_back_ranges.extend(list.deferred().readback_ranges());
             }
             let writes = runs.iter().flat_map(|list| list.deferred().writes.clone()).collect();
+            let compare = card.as_mut().and_then(|c| c.pending.take());
             let handoff = Handoff {
-                lists, firsts, parts, compare_at, gated, heaps_on, heaps: heaps_synced, fence: *submitted,
+                lists, firsts, parts, compare_at, compare, gated, heaps_on, heaps: heaps_synced, fence: *submitted,
             };
             let sent = Sent { number: this_submission, card, back, own, texture_back_ranges, writes,
                 handoff: Some(Box::new(handoff)) };
@@ -10285,6 +10592,13 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// Keeps `object` until the list is reset, after its last execution:
+    /// what it gives back when dropped is used again only then (the scratch
+    /// memory of `crate::hwrt`'s structure builds).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -13283,6 +13597,8 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        // Leonida: the argument clamps a frame records, one line every 300 (`LEONIDA_INDIRECT_CENSUS=1`).
+        crate::indirect::census::frame();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "leonida_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -13590,11 +13906,12 @@ impl Meter {
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect, of both per frame: {drop_reasons}; heap buffers {picked:.1} passes {picked_ms:.1} ms;                 texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; {rawcuts}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped, {frame_spent} passes cut by LEONIDA_TEXTURE_FRAME_MS; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; {rawcuts}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
                 picked_away = crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed),
+                frame_spent = crate::draw::HEAP_TEXTURES_FRAME_SPENT.load(Ordering::Relaxed),
                 du0 = crate::resource::DEPTH_UNORDERED[0].load(Ordering::Relaxed),
                 du1 = crate::resource::DEPTH_UNORDERED[1].load(Ordering::Relaxed),
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
@@ -15007,8 +15324,7 @@ mod refresh_tests {
     /// refreshes in several flushes, the asking's end.
     fn submission(ranges: &[(Arc<Shadow>, usize, usize)], flushes: usize) {
         // One at a time, as submissions are.
-        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::watch::TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let asked: Vec<(usize, usize)> = ranges.iter().filter(|r| !r.0.unwatched()).map(|r| (r.1, r.1 + r.2)).collect();
         crate::watch::ask_once(&asked);
         let mut batch = Batch::default();
@@ -15452,6 +15768,7 @@ mod refresh_tests {
             // Ends in the middle of pages.
             let (at, len) = (region + 500, 5 * PAGE);
             let look = |expected: bool, what: &str| {
+                let _one = crate::watch::TEST_STANDING_ASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
                 // The submission's one asking, which takes two ranges. (Again
                 // if a submission of another test ended it.)
                 let mut known = false;

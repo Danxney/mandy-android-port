@@ -17,7 +17,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+# The installed app (Mandy.exe) runs this file with its own frozen Python, which only carries the standard library
+# modules it was built with: an app built before concurrent.futures was added to its hidden imports has none, and the
+# mod manager stopped with "No module named 'concurrent'". Without it the files are hashed one at a time.
+try:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+except ImportError:
+    ThreadPoolExecutor = as_completed = None
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -27,7 +33,10 @@ import stat
 import sys
 import tempfile
 import time
-import unicodedata
+try:   # the installed app's frozen Python may lack it (an app built before it was a hidden import)
+    import unicodedata
+except ImportError:
+    unicodedata = None
 from typing import Callable, Optional, TextIO
 
 # -I keeps the script directory off sys.path, so add it explicitly before importing the sibling module.
@@ -82,8 +91,10 @@ def _file_stamp(st: os.stat_result) -> tuple[int, int, int]:
     return st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def sha256_file(path: str, chunk_size: int = CHUNK, *, expected_size: int | None = None) -> str:
-    """Hash a stable open file, refusing a resize, rewrite or path replacement during the read."""
+def sha256_file(path: str, chunk_size: int = CHUNK, *, expected_size: int | None = None,
+                on_chunk: Optional[Callable[[int], None]] = None) -> str:
+    """Hash a stable open file, refusing a resize, rewrite or path replacement during the read. `on_chunk` gets the
+    byte count of each chunk read (progress within a large file); an exception it raises stops the read."""
     if chunk_size < 1:
         raise ValueError("chunk_size must be at least 1")
     h = hashlib.sha256()
@@ -100,6 +111,8 @@ def sha256_file(path: str, chunk_size: int = CHUNK, *, expected_size: int | None
                         break
                     h.update(buf[:count])
                     remaining -= count
+                    if on_chunk is not None:
+                        on_chunk(count)
         # Compare handle timestamps to each other; Windows may report different times by path.
         # The final path stat checks that the name still refers to the same open file.
         if (remaining or f.read(1) or _file_stamp(os.fstat(f.fileno())) != _file_stamp(before)
@@ -177,6 +190,56 @@ def save_cache(path: str, entries: dict[str, dict]) -> None:
         raise
 
 
+def _stable_stamp(path: str, before: list[int]) -> Optional[list[int]]:
+    """The stamp to cache for a file that just hashed OK, or None. only save it if the stamp didn't move while
+    hashing and it wasn't written super recently, otherwise a sneaky write could hide behind the cache"""
+    try:
+        after = _cache_stamp(path, os.stat(path))
+    except OSError:
+        return None
+    return after if after == before and time.time_ns() - after[1] > RACY_WINDOW_NS else None
+
+
+def check_files(files: list[tuple[str, int, str]], cache_path: Optional[str] = None) -> None:
+    """Checks each (path, size, sha256): the size first, then the streamed SHA-256. the first file that differs
+    raises ManifestError, one line with the file and expected vs actual. cache_path works like --cache: a file whose
+    size, times and id match an entry that passed isn't read again, and a cache that can't be written is skipped."""
+    cache = load_cache(cache_path) if cache_path is not None else {}
+    passed = 0
+    try:
+        for path, size, expected in files:
+            expected = expected.lower()
+            try:
+                st = os.stat(path)
+            except OSError as err:
+                raise ManifestError(f"{path}: cannot read it ({err.strerror or err})") from None
+            if st.st_size != size:
+                raise ManifestError(f"{path}: size is {st.st_size} bytes, expected {size}")
+            if cache_path is not None:
+                stamp = _cache_stamp(path, st)
+                key = _cache_key(path)
+                hit = cache.get(key)
+                if hit is not None and hit["stamp"] == stamp and hit["sha256"] == expected:
+                    continue
+            try:
+                actual = sha256_file(path, expected_size=size)
+            except OSError as err:
+                raise ManifestError(f"{path}: cannot hash it ({err})") from None
+            if actual != expected:
+                raise ManifestError(f"{path}: SHA-256 is {actual}, expected {expected}")
+            if cache_path is not None:
+                after = _stable_stamp(path, stamp)
+                if after is not None:
+                    cache[key] = {"stamp": after, "sha256": expected}
+                    passed += 1
+    finally:
+        if passed:
+            try:
+                save_cache(cache_path, cache)
+            except OSError:
+                pass
+
+
 def walk(target_dir: str, *, exclude: str | tuple[str, ...] | None = None):
     """Yields (relative_path, absolute_path) using forward slashes, excluding the selected manifest (and cache)."""
     def scan_failed(error: OSError) -> None:
@@ -184,7 +247,9 @@ def walk(target_dir: str, *, exclude: str | tuple[str, ...] | None = None):
 
     def name_key(name: str, folding: bool) -> str:
         name = os.path.normcase(name)
-        return unicodedata.normalize("NFD", name.casefold()) if folding else name
+        if not folding:
+            return name
+        return unicodedata.normalize("NFD", name.casefold()) if unicodedata else name.casefold()
 
     excluded: dict[str, set[str]] = {}
     for path in (exclude,) if isinstance(exclude, str) else exclude or ():
@@ -359,8 +424,11 @@ def verify_manifest(
     progress_stream: Optional[TextIO] = None,
     strict: bool = False,
     cache_path: Optional[str] = None,
+    on_chunk: Optional[Callable[[int], None]] = None,
 ) -> ManifestReport:
-    """Verifies target_dir against manifest_path, optionally in parallel."""
+    """Verifies target_dir against manifest_path, optionally in parallel. `on_chunk` goes to sha256_file: the byte
+    count of each chunk hashed (from every worker thread when jobs > 1). An exception it raises ends the run (the
+    launcher's Cancel); with jobs > 1, once every queued file has raised it too."""
     if cache_path is not None and same_report_path(cache_path, manifest_path):
         raise ManifestError(f"cache must not overwrite the manifest: {cache_path}")
     try:
@@ -436,19 +504,15 @@ def verify_manifest(
 
     def hash_worker(rel: str, abs_p: str, size: int, expected_hash: str) -> tuple[str, int, str, Optional[str]]:
         try:
-            actual_hash = sha256_file(abs_p, expected_size=size)
+            hook = {"on_chunk": on_chunk} if on_chunk is not None else {}
+            actual_hash = sha256_file(abs_p, expected_size=size, **hook)
             if actual_hash.lower() != expected_hash:
                 return rel, size, "CHANGED", None
         except OSError as err:
             return rel, size, "UNREADABLE", str(err)
         if cache_path is not None:
-            # only save it if the stamp didn't move while hashing and it wasn't written super recently,
-            # otherwise a sneaky write could hide behind the cache
-            try:
-                after = _cache_stamp(abs_p, os.stat(abs_p))
-            except OSError:
-                after = None
-            if after == stamps[rel] and time.time_ns() - after[1] > RACY_WINDOW_NS:
+            after = _stable_stamp(abs_p, stamps[rel])
+            if after is not None:
                 kept[_cache_key(abs_p)] = {"stamp": after, "sha256": expected_hash}
         return rel, size, "OK", None
 
@@ -486,7 +550,7 @@ def verify_manifest(
             progress_stream.write(f"[{pct:6.1%}] {completed_files}/{total_pending_files} files {rate_mib:7.0f} MiB/s\n")
             progress_stream.flush()
 
-    if jobs <= 1:
+    if jobs <= 1 or ThreadPoolExecutor is None:
         for rel, abs_p, size, expected_hash in pending:
             rel_res, size_res, status, err_msg = hash_worker(rel, abs_p, size, expected_hash)
             on_file_done(rel_res, size_res, status, err_msg)

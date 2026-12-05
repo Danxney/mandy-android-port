@@ -193,6 +193,74 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    /// `D3D12-MESH-COMPUTE-FALLBACK`, on a host without mesh shaders: this
+    /// mesh program seen as a compute stage (its translation there is the
+    /// compute variant, which writes its outputs to
+    /// [`leonida_shader::emit::SLOT_MESH_OUT`]), and the pass-through vertex
+    /// shader that draws what it wrote in front of the pixel shader `ps`,
+    /// with the layout both use. None when the program did not translate
+    /// as compute or the vertex shader cannot be made (logged).
+    pub(crate) fn mesh_fallback(
+        &self,
+        ps: Option<&Shader>,
+    ) -> Option<(Arc<Shader>, Arc<Shader>, leonida_shader::emit::MeshOut)> {
+        let layout = self.translated()?.host.mesh_out.clone()?;
+        let cs = Arc::new(Shader {
+            stage: "compute",
+            hash: self.hash.clone(),
+            container: self.container.clone(),
+            ambient: None,
+            translated: OnceLock::new(),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
+        });
+        let ps_dxil = ps.and_then(Shader::translated).map(|t| t.host.dxil.as_slice());
+        let dxil = match leonida_shader::emit::mesh_vs(&layout, ps_dxil) {
+            Ok(dxil) => dxil,
+            Err(e) => {
+                tracing::warn!(error = %e, shader = %self.hash, "no pass-through vertex shader for a mesh program");
+                return None;
+            }
+        };
+        let host = leonida_shader::emit::HostShader {
+            stage: leonida_shader::HwStage::Vs,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: vec![leonida_shader::emit::SLOT_MESH_IN],
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            mesh_out: None,
+            ray_queries: Default::default(),
+        };
+        let vs = Arc::new(Shader {
+            stage: "vertex",
+            hash: format!("{}.vs", self.hash),
+            container: Vec::new(),
+            ambient: None,
+            translated: OnceLock::from(Some(Translated {
+                host,
+                threads: None,
+                used: Vec::new(),
+                tables: crate::draw::TablePlan::new(&[], &[]),
+                stores: false,
+                stores_by_address: false,
+                stores_past_views: false,
+                writes: false,
+                pack: None,
+                pack_logged: Default::default(),
+                picks: Default::default(),
+                bound: Default::default(),
+            })),
+            mask: None,
+            masked_twins: Mutex::new(Vec::new()),
+        });
+        Some((cs, vs, layout))
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -316,6 +384,7 @@ fn translate(container: &[u8], mask: Option<leonida_shader::emit::PixelMask>) ->
         .map(|p| p.used)
         .unwrap_or_default();
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    crate::hwrt::note_program(container, &host.ray_queries);
     let pack = crate::draw::pack_in(&host.user_data);
     // A program that carries any of the console grid's words but not all of them (or no packing),
     // would have every thread leave at once: it does not translate.
@@ -434,12 +503,30 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// `LEONIDA_BVH_BUILDER=1`, and hardware ray tracing not running in its place
+/// (`crate::hwrt::active`, whose `XboxBvhBuilder.dll` the title then calls).
+#[cfg(windows)]
+pub(crate) fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1") && !crate::hwrt::active()
+    })
+}
+
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs, or hardware ray tracing (`LEONIDA_HW_RT=1`, [`crate::hwrt`])
+/// builds the structures. The stand-ins for traced light
+/// (`crate::ambient`, `crate::mirror`) stand aside then.
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs() || crate::hwrt::active()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("LEONIDA_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -575,9 +662,6 @@ fn stores_past_views(program: &leonida_shader::NativeProgram) -> bool {
 /// resource tracking does not follow: no. A program that stores to no buffer: yes.
 #[cfg(windows)]
 fn stores_in_bound_views(program: &leonida_shader::NativeProgram) -> bool {
-    use leonida_shader::gfx10::Fields;
-    use leonida_shader::native::{ResourceType, RootType};
-    use leonida_shader::resource::{Role, Source};
     if !stores(program) {
         return true;
     }
@@ -596,6 +680,20 @@ fn stores_in_bound_views(program: &leonida_shader::NativeProgram) -> bool {
     let Ok(res) = res else {
         return false;
     };
+    bound_view_stores(program, &p, &res)
+}
+
+/// The proof over tracked IR, kept separate so missing descriptors and empty source joins can
+/// be tested without relying on the tracker to produce those conservative failure cases.
+#[cfg(windows)]
+fn bound_view_stores(
+    program: &leonida_shader::NativeProgram,
+    p: &leonida_shader::ir::Program,
+    res: &leonida_shader::resource::Resources,
+) -> bool {
+    use leonida_shader::gfx10::Fields;
+    use leonida_shader::native::{ResourceType, RootType};
+    use leonida_shader::resource::{Role, Source};
     let declared = |leaf: &Source| match leaf {
         Source::Loaded { load, first } => {
             let Some((_, a)) = res.scalar.iter().find(|(site, _)| site == load) else {
@@ -628,7 +726,12 @@ fn stores_in_bound_views(program: &leonida_shader::NativeProgram) -> bool {
             let name = inst.name();
             let stores = matches!(inst.fields, Fields::Buffer { .. }) && (name.contains("store") || name.contains("atomic"));
             let mut found = res.descriptors.iter().filter(|d| d.site == (b, i) && d.role == Role::Resource).peekable();
-            !stores || found.peek().is_some() && found.all(|d| d.source.leaves().into_iter().all(declared))
+            !stores
+                || found.peek().is_some()
+                    && found.all(|d| {
+                        let leaves = d.source.leaves();
+                        !leaves.is_empty() && leaves.into_iter().all(declared)
+                    })
         })
     })
 }
@@ -1229,6 +1332,8 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(windows)]
+mod guard;
+#[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
@@ -1342,6 +1447,36 @@ mod bound_tests {
         let mut ps = bound.clone();
         ps.stage = HwStage::Ps;
         assert!(!super::bound_programs(&[bound.clone(), ps]), "a second storing program the host does not bind by");
+    }
+
+    #[test]
+    fn bound_view_stores_rejects_empty_joins_and_missing_descriptors() {
+        use leonida_shader::resource::{Role, Source};
+        let program = program(RootType::Table, vec![used(ResourceType::Uav, RootType::Table, 8)], &table_store(0x20, false));
+        let ir = leonida_shader::spill::build(&program).unwrap();
+        let original = leonida_shader::resource::track(&ir, &program.layout, program.stage, None).unwrap();
+        assert_eq!(original.descriptors.len(), 1);
+        let check = |res: &_| super::bound_view_stores(&program, &ir, res);
+        assert!(check(&original));
+        let bound = original.descriptors[0].source.clone();
+        for source in [
+            Source::LanePhi { block: 0, args: vec![] },
+            Source::LanePhi { block: 0, args: vec![None, None] },
+            Source::Phi { block: 0, args: vec![] },
+            Source::Select { scc: leonida_shader::ir::Value(0), args: vec![] },
+            Source::Phi { block: 0, args: vec![bound.clone(), Source::Constant(vec![0; 4])] },
+        ] {
+            let mut res = original.clone();
+            res.descriptors[0].source = source;
+            assert!(!check(&res), "unproven descriptor: {:?}", res.descriptors[0].source);
+        }
+        let mut res = original.clone();
+        res.descriptors[0].source = Source::LanePhi { block: 0, args: vec![None, Some(bound)] };
+        assert!(check(&res), "a live edge with a declared source is sufficient");
+        res.descriptors[0].role = Role::Sampler;
+        assert!(!check(&res));
+        res.descriptors.clear();
+        assert!(!check(&res));
     }
 }
 
