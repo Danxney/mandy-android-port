@@ -45,6 +45,8 @@ on the day they were made.
 - `cargo clippy -D warnings` is clean again on `leonida-gpu` (#3453).
 - The game gate keeps its run's numbers in a checked `run.zip` (#3483), and a new tool lines up the
   ExecuteIndirect census with the CPU A/B phases (#3500).
+- More GPU and shader tests on the D3D12 layer (raw views read by a shader, legacy MAD lowering) and a
+  stricter `xtask` policy check that keeps data out of source files (#2815, #2975, #3294).
 
 ### Known issues
 - 8 GB cards run at the edge of their video memory; 6 GB cards are not enough.
