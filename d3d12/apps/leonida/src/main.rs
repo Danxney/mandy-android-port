@@ -134,6 +134,9 @@ enum Command {
         /// Delete Mandy's profile: the driver's own settings apply again.
         #[arg(long)]
         remove: bool,
+        /// Only say whether the heap is 1 GiB or more (exit code 0), not (1), or no NVIDIA driver (2).
+        #[arg(long, conflicts_with_all = ["mb", "remove"])]
+        check: bool,
         /// More exe names to set or show, besides leonida.exe and leonida_sm.exe.
         #[arg(long = "exe")]
         exes: Vec<String>,
@@ -259,9 +262,19 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile { mb, remove, check, exes } => {
             use leonida_gpu::nvprofile;
             let exes = nvprofile::exe_names(&exes);
+            if check {
+                std::process::exit(match nvprofile::check(&exes) {
+                    Ok(true) => 0,
+                    Ok(false) => 1,
+                    Err(e) => {
+                        println!("no answer: {e:#}");
+                        2
+                    }
+                });
+            }
             match (mb, remove) {
                 (_, true) => nvprofile::remove(),
                 (Some(mb), false) => nvprofile::install(mb, &exes),

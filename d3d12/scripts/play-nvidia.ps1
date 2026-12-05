@@ -1066,6 +1066,49 @@ if (-not $NoPrecompile) {
         Pop-Location
     }
 }
+# Begin of the NVIDIA shader heap block.
+# Leonida: with ray tracing on (LEONIDA_BVH_BUILDER=1: the launcher's ray tracing box, -RayTracing or -HardwareRT,
+# the F1 menu's file or the launcher's Advanced variables), NVIDIA's shader heap of 512 MiB fills up at some 2,100-
+# 2,700 pipelines and the device is lost (0x887A0005, Darner's finding). On such a start, when the heap is not
+# raised yet (`leonida nv-profile --check`), Windows' administrator prompt asks to raise it in a driver profile of
+# Mandy's own (`leonida nv-profile --mb`: 1 GiB on cards of 8 GB or less, where it comes out of the textures'
+# memory, 2 GiB above); the game starts whatever the answer, and a declined prompt comes again at the next such
+# start. A start without ray tracing takes the profile this script set away again (one more prompt); a profile
+# made by other means (NVIDIA Profile Inspector) is never touched. LEONIDA_NV_PROFILE=0: never asked.
+$nvMark = Join-Path $env:LOCALAPPDATA 'Leonida\nv-profile-set.txt'
+if ($null -eq $nvElevate) {
+    # The profile is written by leonida.exe itself, elevated: its exit code, or $null when the prompt was declined.
+    $nvElevate = {
+        param([string[]]$nvArgs)
+        try {
+            $p = Start-Process -FilePath $leonida -ArgumentList $nvArgs -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            $p.ExitCode
+        } catch { $null }
+    }
+}
+if (-not $DryRun -and $env:LEONIDA_NV_PROFILE -ne '0' -and $leonida -and (Test-Path $leonida)) {
+    if ("$($settings['LEONIDA_BVH_BUILDER'])" -eq '1') {
+        $null = & $leonida nv-profile --check 2>$null
+        if ($LASTEXITCODE -eq 1) {
+            $nvMb = if ($vram -gt 8GB) { 2048 } else { 1024 }
+            Write-Host "Ray tracing: NVIDIA's shader heap is 512 MiB, and ray tracing fills it (device lost, 0x887A0005). Windows asks to raise it to $nvMb MiB ..."
+            $nvCode = & $nvElevate @('nv-profile', '--mb', "$nvMb")
+            if ($nvCode -eq 0) {
+                New-Item -ItemType Directory -Force (Split-Path $nvMark) | Out-Null
+                Set-Content -Path $nvMark -Value "$nvMb" -Encoding ascii
+                Write-Host "  NVIDIA's shader heap is $nvMb MiB for this game from now on (a start without ray tracing takes it away)."
+            } else {
+                Write-Host "  Not raised (declined or refused): the game starts as before."
+            }
+        }
+    } elseif (Test-Path $nvMark) {
+        Write-Host "No ray tracing: Windows asks to take Mandy's NVIDIA shader heap profile away again ..."
+        $nvCode = & $nvElevate @('nv-profile', '--remove')
+        if ($nvCode -eq 0) { Remove-Item -LiteralPath $nvMark -Force -ErrorAction SilentlyContinue; Write-Host "  Taken away: the driver's own settings apply." }
+        else { Write-Host "  Left as it is (declined or refused)." }
+    }
+}
+# End of the NVIDIA shader heap block.
 $stamp = Get-Date -Format 'MMdd-HHmmss'
 if ($Capture) {
     $env:LEONIDA_CAPTURE = Join-Path $env:LOCALAPPDATA "Leonida\captures\$stamp"

@@ -369,6 +369,36 @@ pub fn status(exes: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Whether the driver gives each of `exes` a heap of at least 1 GiB (what [`install`] sets). Reads only; for
+/// the launcher, which offers the profile once when ray tracing is turned on (`leonida nv-profile --check`:
+/// exit code 0 set, 1 not set, 2 no NVIDIA driver or an error).
+pub fn check(exes: &[String]) -> Result<bool> {
+    let drs = Drs::open()?;
+    for exe in exes {
+        let heap = match drs.profile_of(exe)? {
+            Some((handle, _)) => drs.heap(handle)?,
+            None => None,
+        };
+        if !is_raised(heap) {
+            println!("not set: {exe} has a shader heap {}", describe(heap));
+            return Ok(false);
+        }
+    }
+    println!("set: the shader heap is 1 GiB or more for {}", exes.join(", "));
+    Ok(true)
+}
+
+/// Whether a heap value is one [`install`] would leave as it is (1 GiB or more).
+pub fn is_raised(heap: Option<u32>) -> bool {
+    heap.is_some_and(|bytes| bytes >= bytes_of(SIZES_MB[0]))
+}
+
+/// The size offered for a card with `vram_mb` of its own memory: 1 GiB up to 8 GB cards, where the heap's
+/// memory is taken from the textures', 2 GiB above.
+pub fn size_for(vram_mb: u64) -> u32 {
+    if vram_mb <= 8 * 1024 { SIZES_MB[0] } else { SIZES_MB[1] }
+}
+
 /// Sets the heap to `mb` MiB for `exes`: in [`PROFILE`] (made if missing), or, for an exe the driver already
 /// puts in another profile (one made with NVIDIA Profile Inspector, say), in that one.
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
@@ -423,6 +453,23 @@ mod tests {
         assert_eq!(bytes_of(1024), 0x4000_0000);
         assert_eq!(bytes_of(2048), 0x8000_0000);
         assert_eq!(describe(Some(bytes_of(2048))), "2048 MiB (0x80000000)");
+    }
+
+    #[test]
+    fn a_heap_of_1_gib_or_more_counts_as_set() {
+        assert!(!is_raised(None));
+        assert!(!is_raised(Some(512 << 20)));
+        assert!(is_raised(Some(bytes_of(1024))));
+        assert!(is_raised(Some(bytes_of(2048))));
+    }
+
+    #[test]
+    fn eight_gb_cards_get_1_gib_bigger_ones_2() {
+        assert_eq!(size_for(6 * 1024), 1024);
+        assert_eq!(size_for(8 * 1024), 1024);
+        assert_eq!(size_for(8188), 1024);
+        assert_eq!(size_for(12 * 1024), 2048);
+        assert_eq!(size_for(24 * 1024), 2048);
     }
 
     #[test]
