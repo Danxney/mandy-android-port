@@ -652,7 +652,7 @@ def reread(session: str) -> int:
     report["records"] = records
     write_report(session, report)
     print(render_markdown(report), end="")
-    return 0 if any(e["ci95"] for e in report["comparison"]["effects"].values()) else 1
+    return 0 if any(e["noise"] in ("in the noise", "out of the noise") for e in report["comparison"]["effects"].values()) else 1
 
 
 def main(argv=None, *, tasklist=running_images, disk_free=free_bytes, runner=subprocess.run,
@@ -737,7 +737,7 @@ def main(argv=None, *, tasklist=running_images, disk_free=free_bytes, runner=sub
         return 2
     print(render_markdown(report), end="")
     print(f"written: {os.path.join(session, 'bench.md')} and bench.json")
-    return 0 if any(e["ci95"] for e in report["comparison"]["effects"].values()) else 1
+    return 0 if any(e["noise"] in ("in the noise", "out of the noise") for e in report["comparison"]["effects"].values()) else 1
 
 
 if __name__ == "__main__":
