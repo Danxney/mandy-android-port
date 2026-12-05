@@ -623,9 +623,6 @@
   "Unknown (build Mandy first)": "Desconocido (compila Mandy primero)",
   "Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of its own. Windows asks for administrator rights once; nothing else changes, and a start without ray tracing takes it away again.\n\nRaise it now?": "El trazado de rayos llena la memoria de shaders de NVIDIA (512 MB por defecto), y el juego puede detenerse con una pérdida del dispositivo (0x887A0005).\n\nMandy puede subirla a {size} para este juego, en un perfil de controlador propio. Windows pide permisos de administrador una vez; nada más cambia, y un inicio sin trazado de rayos la quita.\n\n¿Subirla ahora?",
   "FSR 4 (AMD)": "FSR 4 (AMD)",
-  "Automatic on supported AMD cards, not tested yet": "Automático en tarjetas AMD compatibles, aún sin probar",
-  "HDR10": "HDR10",
-  "On when Windows HDR is on, not tested yet": "Activo si el HDR de Windows está activado, aún sin probar",
-  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. LEONIDA_UPSCALE=stretch in Advanced turns it off.": "La beta usa por sí sola el FSR 4 de AMD en Radeon RX 6000, 7000 y 9000 y gráficos Radeon recientes cuando no se eligió ningún escalador. LEONIDA_UPSCALE=stretch en Avanzado lo desactiva.",
-  "The beta sends HDR10 when Windows has HDR on for the screen; otherwise the picture is SDR as before. LEONIDA_HDR=0 in Advanced turns it off.": "La beta envía HDR10 cuando Windows tiene el HDR activado en la pantalla; si no, la imagen sigue en SDR como antes. LEONIDA_HDR=0 en Avanzado lo desactiva."
+  "On supported AMD cards, not tested yet": "En tarjetas AMD compatibles, aún sin probar",
+  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. Off: the picture is stretched as before.": "La beta usa por sí sola el FSR 4 de AMD en Radeon RX 6000, 7000 y 9000 y gráficos Radeon recientes cuando no se eligió ningún escalador. Desactivado: la imagen se estira como antes."
 }

@@ -623,9 +623,6 @@
   "Unknown (build Mandy first)": "Desconhecido (compile o Mandy antes)",
   "Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of its own. Windows asks for administrator rights once; nothing else changes, and a start without ray tracing takes it away again.\n\nRaise it now?": "O ray tracing enche a memória de shaders da NVIDIA (512 MB por padrão), e o jogo pode parar com uma perda do dispositivo (0x887A0005).\n\nO Mandy pode aumentá-la para {size} neste jogo, em um perfil de driver próprio. O Windows pede direitos de administrador uma vez; nada mais muda, e um início sem ray tracing a remove.\n\nAumentar agora?",
   "FSR 4 (AMD)": "FSR 4 (AMD)",
-  "Automatic on supported AMD cards, not tested yet": "Automático nas placas AMD compatíveis, ainda não testado",
-  "HDR10": "HDR10",
-  "On when Windows HDR is on, not tested yet": "Ativo se o HDR do Windows estiver ligado, ainda não testado",
-  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. LEONIDA_UPSCALE=stretch in Advanced turns it off.": "A beta usa sozinha o FSR 4 da AMD nas Radeon RX 6000, 7000 e 9000 e gráficos Radeon recentes quando nenhum upscaler foi escolhido. LEONIDA_UPSCALE=stretch em Avançado o desliga.",
-  "The beta sends HDR10 when Windows has HDR on for the screen; otherwise the picture is SDR as before. LEONIDA_HDR=0 in Advanced turns it off.": "A beta envia HDR10 quando o Windows está com HDR ligado na tela; senão a imagem continua em SDR como antes. LEONIDA_HDR=0 em Avançado o desliga."
+  "On supported AMD cards, not tested yet": "Nas placas AMD compatíveis, ainda não testado",
+  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. Off: the picture is stretched as before.": "A beta usa sozinha o FSR 4 da AMD nas Radeon RX 6000, 7000 e 9000 e gráficos Radeon recentes quando nenhum upscaler foi escolhido. Desligado: a imagem é esticada como antes."
 }

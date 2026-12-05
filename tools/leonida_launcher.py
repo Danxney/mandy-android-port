@@ -138,6 +138,7 @@ DEFAULTS: dict = {
     "dlss": True,            # off = -NoDlss
     "ray_tracing": False,    # -RayTracing
     "hardware_rt": False,    # -HardwareRT (a trial, in place of -RayTracing)
+    "fsr4": True,            # beta, AMD cards fsr4_card names: off = LEONIDA_UPSCALE=stretch (no FSR 4)
     "smooth_motion": False,  # -SmoothMotion
     "precompile": True,      # off = -NoPrecompile
     "precompile_all": True, # off = -PrecompileUsed
@@ -3020,6 +3021,18 @@ def nv_cache_status(answer: int | None) -> tuple[str, str]:
     if answer == NV_PROFILE_NO_NVIDIA:
         return t("No NVIDIA driver"), "muted"
     return t("Unknown (build Mandy first)"), "muted"
+
+
+def fsr4_card(name: str) -> bool:
+    """Whether the beta's play-nvidia.ps1 would give `name` AMD's FSR 4 upscaler (its Test-BetaFsr4Card, #3404's
+    list): a Radeon RX 6000, 7000 or 9000, an integrated Radeon 680M/780M/890M-style (6x0M-8x0M) or 80x0S."""
+    lower = name.lower()
+    if "radeon" not in lower and not lower.startswith("amd "):
+        return False
+    words = re.sub(r"[^A-Z0-9]", " ", name.upper()).split()
+    if any(a == "RX" and re.fullmatch(r"[679][0-9]{3}", b) for a, b in zip(words, words[1:])):
+        return True
+    return any(re.fullmatch(r"80[0-9]{2}S", w) or re.fullmatch(r"[678][0-9]{2}M", w) for w in words)
 
 
 def runtime_built(repo: str = REPO) -> bool:
@@ -7575,6 +7588,9 @@ def run_gui() -> int:
             if diagnostic:
                 settings["log"] = True
                 extra = {"LEONIDA_D3D12_DRED": "1"}
+            # Beta, an AMD card FSR 4 is made for, and the FSR 4 switch off: the picture stretched as before.
+            if CHANNEL == "beta" and not settings.get("fsr4", True) and any(fsr4_card(n) for n in card.get("names") or []):
+                extra = {**(extra or {}), "LEONIDA_UPSCALE": "stretch"}
             # Ray tracing on an NVIDIA card: why its shader heap matters, asked before the script's own prompt.
             heap = self.ask_shader_heap(settings, card)
             if heap:
@@ -8097,22 +8113,17 @@ def run_gui() -> int:
             threading.Thread(target=read, daemon=True).start()
 
         def build_beta_auto_rows(self, card):
-            """On the beta copy only (CHANNEL "beta"; BETA.md, #3404/#3465/#3462): what the beta turns on by itself,
-            shown as it is, with no choice to make, and said to be untested: AMD's FSR 4 on the AMD cards it is made
-            for, and HDR10 output where Windows has HDR on for the display (play-nvidia.ps1 and beta-defaults.txt of
-            the beta copy decide). Here and not in the beta's own launcher: the installed app runs the main copy's
-            launcher on either channel (repo_launcher), so a row in the beta copy's file is never shown."""
-            for label, value, tip in (
-                (t("FSR 4 (AMD)"), t("Automatic on supported AMD cards, not tested yet"),
-                 t("The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics "
-                   "when no upscaler was chosen. LEONIDA_UPSCALE=stretch in Advanced turns it off.")),
-                (t("HDR10"), t("On when Windows HDR is on, not tested yet"),
-                 t("The beta sends HDR10 when Windows has HDR on for the screen; otherwise the picture is SDR as "
-                   "before. LEONIDA_HDR=0 in Advanced turns it off.")),
-            ):
-                def make(parent, value=value):
-                    return tk.Label(parent, text=value, bg=PANEL, fg=MUTED, font=("Segoe UI", 10))
-                self.option(card, label, None, make, tip=tip)
+            """On the beta copy only (CHANNEL "beta"; BETA.md, #3404/#3465): AMD's FSR 4 upscaler, which the beta's
+            play-nvidia.ps1 turns on by itself on the AMD cards it is made for (fsr4_card), as a switch shown only on
+            such a card: on by default, off gives LEONIDA_UPSCALE=stretch (play). Not tested yet, it says so. Here and
+            not in the beta's own launcher: the installed app runs the main copy's launcher on either channel
+            (repo_launcher). HDR10 is not listed: the beta has it on by default, and it acts only with Windows HDR."""
+            names = self.card_now().get("names") or []
+            if not any(fsr4_card(n) for n in names):
+                return
+            self.toggle(card, "fsr4", t("FSR 4 (AMD)"), t("On supported AMD cards, not tested yet"),
+                        tip=t("The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon "
+                              "graphics when no upscaler was chosen. Off: the picture is stretched as before."))
 
         def ask_shader_heap(self, settings, card):
             """PLAY with ray tracing on an NVIDIA card whose shader heap is still the driver's 512 MiB: says why it

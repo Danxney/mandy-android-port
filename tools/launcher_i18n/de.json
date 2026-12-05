@@ -623,9 +623,6 @@
   "Unknown (build Mandy first)": "Unbekannt (zuerst Mandy bauen)",
   "Ray tracing fills NVIDIA's shader memory (512 MB by default), and the game can then stop with a lost device (0x887A0005).\n\nMandy can raise it to {size} for this game, in a driver profile of its own. Windows asks for administrator rights once; nothing else changes, and a start without ray tracing takes it away again.\n\nRaise it now?": "Raytracing füllt den Shader-Speicher von NVIDIA (standardmäßig 512 MB), und das Spiel kann dann mit einem verlorenen Gerät (0x887A0005) abbrechen.\n\nMandy kann ihn für dieses Spiel auf {size} erhöhen, in einem eigenen Treiberprofil. Windows fragt einmal nach Administratorrechten; sonst ändert sich nichts, und ein Start ohne Raytracing nimmt es wieder zurück.\n\nJetzt erhöhen?",
   "FSR 4 (AMD)": "FSR 4 (AMD)",
-  "Automatic on supported AMD cards, not tested yet": "Automatisch auf unterstützten AMD-Karten, noch nicht getestet",
-  "HDR10": "HDR10",
-  "On when Windows HDR is on, not tested yet": "Aktiv, wenn Windows-HDR an ist, noch nicht getestet",
-  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. LEONIDA_UPSCALE=stretch in Advanced turns it off.": "Die Beta nutzt AMDs FSR 4 selbst auf Radeon RX 6000, 7000 und 9000 und neueren Radeon-Grafiken, wenn kein Upscaler gewählt wurde. LEONIDA_UPSCALE=stretch unter Erweitert schaltet es ab.",
-  "The beta sends HDR10 when Windows has HDR on for the screen; otherwise the picture is SDR as before. LEONIDA_HDR=0 in Advanced turns it off.": "Die Beta sendet HDR10, wenn Windows-HDR für den Bildschirm an ist; sonst bleibt das Bild wie bisher SDR. LEONIDA_HDR=0 unter Erweitert schaltet es ab."
+  "On supported AMD cards, not tested yet": "Auf unterstützten AMD-Karten, noch nicht getestet",
+  "The beta uses AMD's FSR 4 by itself on Radeon RX 6000, 7000 and 9000 and recent Radeon graphics when no upscaler was chosen. Off: the picture is stretched as before.": "Die Beta nutzt AMDs FSR 4 selbst auf Radeon RX 6000, 7000 und 9000 und neueren Radeon-Grafiken, wenn kein Upscaler gewählt wurde. Aus: Das Bild wird wie bisher gestreckt."
 }
