@@ -8899,7 +8899,9 @@ def run_gui() -> int:
             card.next_row += 1
             tk.Label(line, text=t("Mandy repository (update source)"), bg=PANEL, fg=TEXT, font=("Segoe UI", 10),
                      padx=0).pack(side="left")
-            var = self.vars["repo_url"] = tk.StringVar(value=self.settings.get("repo_url") or DEFAULT_REPO)
+            # A saved earlier home (git.leonida.now, GitHub) is the default by now (is_old_default): shown as today's.
+            saved_url = self.settings.get("repo_url") or ""
+            var = self.vars["repo_url"] = tk.StringVar(value=DEFAULT_REPO if is_default_repo(saved_url) else saved_url)
             branch = self.vars["repo_branch"] = tk.StringVar(value=self.settings.get("repo_branch") or REPO_BRANCH)
 
             def reset():
