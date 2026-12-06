@@ -31,12 +31,13 @@ export RUSTUP_HOME="${HOME}/.rustup"
 echo "=== Step 2: Rust build ==="
 cd "${D3D12_DIR}"
 XWIN_DIR="${XWIN_DIR}" \
-CC="clang-cl" CXX="clang-cl" AR="llvm-lib" LINK="lld-link" \
+CC="clang-cl" CXX="clang-cl" AR="llvm-ar" LINK="lld-link" \
 CC_aarch64_pc_windows_msvc="clang-cl" \
 CFLAGS_aarch64_pc_windows_msvc="/winsysroot:${XWIN_DIR}" \
 CXXFLAGS_aarch64_pc_windows_msvc="/winsysroot:${XWIN_DIR}" \
+ARFLAGS="rcs" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
-CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-lib" \
+CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-ar" \
 RUSTFLAGS="-C link-arg=/winsysroot:${XWIN_DIR} -C linker=lld-link" \
 cargo +stable build --release --target aarch64-pc-windows-msvc --workspace --exclude xtask --jobs "${JOBS}" 2>&1 | tee "${OUT_DIR}/rust-build.log"
 RUST_EXIT=${PIPESTATUS[0]}
