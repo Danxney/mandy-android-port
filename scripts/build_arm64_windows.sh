@@ -45,12 +45,13 @@ if [[ -n "${SDK_VERSION}" ]]; then
 fi
 
 XWIN_DIR="${XWIN_DIR}" \
-CC="clang-cl" CXX="clang-cl" AR="llvm-lib" LINK="lld-link" \
-CC_aarch64_pc_windows_msvc="clang-cl" \
-CFLAGS="${INCLUDE_FLAGS}" \
-CFLAGS_aarch64_pc_windows_msvc="${INCLUDE_FLAGS}" \
-CXXFLAGS="${INCLUDE_FLAGS}" \
-CXXFLAGS_aarch64_pc_windows_msvc="${INCLUDE_FLAGS}" \
+CC="clang" CXX="clang++" AR="llvm-lib" LINK="lld-link" \
+CC_PREFER_CLANG_CL_OVER_MSVC="0" \
+CC_aarch64_pc_windows_msvc="clang" \
+CFLAGS="--target=aarch64-pc-windows-msvc -fuse-ld=lld -winsysroot ${XWIN_DIR}" \
+CFLAGS_aarch64_pc_windows_msvc="--target=aarch64-pc-windows-msvc -fuse-ld=lld -winsysroot ${XWIN_DIR}" \
+CXXFLAGS="--target=aarch64-pc-windows-msvc -fuse-ld=lld -winsysroot ${XWIN_DIR}" \
+CXXFLAGS_aarch64_pc_windows_msvc="--target=aarch64-pc-windows-msvc -fuse-ld=lld -winsysroot ${XWIN_DIR}" \
 ARFLAGS="" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-lib" \
