@@ -32,6 +32,9 @@ echo "=== Step 2: Rust build ==="
 cd "${D3D12_DIR}"
 XWIN_DIR="${XWIN_DIR}" \
 CC="clang-cl" CXX="clang-cl" AR="llvm-lib" LINK="lld-link" \
+CC_aarch64_pc_windows_msvc="clang-cl" \
+CFLAGS_aarch64_pc_windows_msvc="/winsysroot:${XWIN_DIR}" \
+CXXFLAGS_aarch64_pc_windows_msvc="/winsysroot:${XWIN_DIR}" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-lib" \
 RUSTFLAGS="-C link-arg=/winsysroot:${XWIN_DIR} -C linker=lld-link" \
