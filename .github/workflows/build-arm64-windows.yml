@@ -1,0 +1,46 @@
+name: Build ARM64 Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master, android-port]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld llvm ninja-build python3 cmake
+
+      - name: Install xwin
+        run: cargo install xwin
+
+      - name: Fetch Windows SDK
+        run: |
+          xwin --accept-license --sdk-version 10.0.26100 --arch aarch64 \
+            splat --use-winsysroot-style --preserve-ms-arch-notation \
+            --output ~/.local/share/xwin-sdk-arm64
+
+      - name: Build ARM64 Windows
+        run: |
+          ./scripts/build_arm64_windows.sh \
+            --xwin-dir ~/.local/share/xwin-sdk-arm64 \
+            --out build/arm64-windows \
+            --jobs $(nproc)
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gta6rt-arm64-windows
+          path: build/arm64-windows/runtime/
+          retention-days: 30
