@@ -33,12 +33,16 @@ cd "${D3D12_DIR}"
 MSVC_DIR=$(ls -d "${XWIN_DIR}/VC/Tools/MSVC"/*/ 2>/dev/null | head -1)
 SDK_VERSION=$(ls "${XWIN_DIR}/Windows Kits/10/Include/" 2>/dev/null | head -1)
 
-MSVC_INCLUDE="${MSVC_DIR}include"
-UCRT_INCLUDE="${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/ucrt"
-UM_INCLUDE="${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/um"
-SHARED_INCLUDE="${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/shared"
+# Create symlink to avoid spaces in paths
+SYMLINK_DIR="${HOME}/xwin-sdk-link"
+rm -rf "${SYMLINK_DIR}"
+mkdir -p "${SYMLINK_DIR}"
+ln -s "${MSVC_DIR}include" "${SYMLINK_DIR}/msvc-include"
+ln -s "${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/ucrt" "${SYMLINK_DIR}/ucrt"
+ln -s "${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/um" "${SYMLINK_DIR}/um"
+ln -s "${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/shared" "${SYMLINK_DIR}/shared"
 
-CFLAGS_VAL="--target=aarch64-pc-windows-msvc -fuse-ld=lld -isystem ${MSVC_INCLUDE} -isystem ${UCRT_INCLUDE} -isystem ${UM_INCLUDE} -isystem ${SHARED_INCLUDE}"
+CFLAGS_VAL="--target=aarch64-pc-windows-msvc -fuse-ld=lld -isystem ${SYMLINK_DIR}/msvc-include -isystem ${SYMLINK_DIR}/ucrt -isystem ${SYMLINK_DIR}/um -isystem ${SYMLINK_DIR}/shared"
 
 XWIN_DIR="${XWIN_DIR}" \
 CC="clang" CXX="clang++" AR="llvm-lib" LINK="lld-link" \
