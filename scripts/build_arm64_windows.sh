@@ -30,28 +30,24 @@ export RUSTUP_HOME="${HOME}/.rustup"
 
 echo "=== Step 2: Rust build ==="
 cd "${D3D12_DIR}"
-# Find MSVC and SDK versions in xwin SDK
 MSVC_DIR=$(ls -d "${XWIN_DIR}/VC/Tools/MSVC"/*/ 2>/dev/null | head -1)
 SDK_VERSION=$(ls "${XWIN_DIR}/Windows Kits/10/Include/" 2>/dev/null | head -1)
 
-INCLUDE_FLAGS="/winsysroot:${XWIN_DIR}"
-if [[ -n "${MSVC_DIR}" ]]; then
-  INCLUDE_FLAGS="${INCLUDE_FLAGS} /I${MSVC_DIR}include"
-fi
-if [[ -n "${SDK_VERSION}" ]]; then
-  INCLUDE_FLAGS="${INCLUDE_FLAGS} /I${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/ucrt"
-  INCLUDE_FLAGS="${INCLUDE_FLAGS} /I${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/um"
-  INCLUDE_FLAGS="${INCLUDE_FLAGS} /I${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/shared"
-fi
+MSVC_INCLUDE="${MSVC_DIR}include"
+UCRT_INCLUDE="${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/ucrt"
+UM_INCLUDE="${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/um"
+SHARED_INCLUDE="${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/shared"
+
+CFLAGS_VAL="--target=aarch64-pc-windows-msvc -fuse-ld=lld -isystem ${MSVC_INCLUDE} -isystem ${UCRT_INCLUDE} -isystem ${UM_INCLUDE} -isystem ${SHARED_INCLUDE}"
 
 XWIN_DIR="${XWIN_DIR}" \
 CC="clang" CXX="clang++" AR="llvm-lib" LINK="lld-link" \
 CC_PREFER_CLANG_CL_OVER_MSVC="0" \
 CC_aarch64_pc_windows_msvc="clang" \
-CFLAGS="--target=aarch64-pc-windows-msvc -fuse-ld=lld -isystem ${XWIN_DIR}/VC/Tools/MSVC/$(ls ${XWIN_DIR}/VC/Tools/MSVC/ | head -1)/include -isystem ${XWIN_DIR}/Windows Kits/10/Include/$(ls ${XWIN_DIR}/Windows Kits/10/Include/ | head -1)/ucrt -isystem ${XWIN_DIR}/Windows Kits/10/Include/$(ls ${XWIN_DIR}/Windows Kits/10/Include/ | head -1)/um -isystem ${XWIN_DIR}/Windows Kits/10/Include/$(ls ${XWIN_DIR}/Windows Kits/10/Include/ | head -1)/shared" \
-CFLAGS_aarch64_pc_windows_msvc="--target=aarch64-pc-windows-msvc -fuse-ld=lld -isystem ${XWIN_DIR}/VC/Tools/MSVC/$(ls ${XWIN_DIR}/VC/Tools/MSVC/ | head -1)/include -isystem ${XWIN_DIR}/Windows Kits/10/Include/$(ls ${XWIN_DIR}/Windows Kits/10/Include/ | head -1)/ucrt -isystem ${XWIN_DIR}/Windows Kits/10/Include/$(ls ${XWIN_DIR}/Windows Kits/10/Include/ | head -1)/um -isystem ${XWIN_DIR}/Windows Kits/10/Include/$(ls ${XWIN_DIR}/Windows Kits/10/Include/ | head -1)/shared" \
-CXXFLAGS="--target=aarch64-pc-windows-msvc -fuse-ld=lld" \
-CXXFLAGS_aarch64_pc_windows_msvc="--target=aarch64-pc-windows-msvc -fuse-ld=lld" \
+CFLAGS="${CFLAGS_VAL}" \
+CFLAGS_aarch64_pc_windows_msvc="${CFLAGS_VAL}" \
+CXXFLAGS="${CFLAGS_VAL}" \
+CXXFLAGS_aarch64_pc_windows_msvc="${CFLAGS_VAL}" \
 ARFLAGS="" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-lib" \
