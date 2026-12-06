@@ -108,10 +108,6 @@ if [[ -n "${RUSTUP_BIN}" ]]; then
   "${RUSTUP_BIN}" target add aarch64-pc-windows-msvc 2>&1 || true
   echo "Installed targets:"
   "${RUSTUP_BIN}" target list --installed 2>&1 | grep aarch64 || echo "NO AARCH64 TARGETS FOUND"
-  # Verify the target's sysroot exists
-  RUST_SYSROOT="$("${RUSTUP_BIN}" --print sysroot 2>/dev/null)"
-  echo "Rust sysroot: ${RUST_SYSROOT}"
-  ls "${RUST_SYSROOT}/lib/rustlib/aarch64-pc-windows-msvc" 2>&1 | head -3 || echo "TARGET SYSROOT NOT FOUND"
 else
   echo "ERROR: rustup not found"
 fi
