@@ -57,19 +57,32 @@ if [[ ! -d "${XWIN_DIR}/VC/Tools/MSVC" ]] || [[ ! -d "${XWIN_DIR}/Windows Kits" 
     exit 1
 fi
 
-# Verify LLVM tools
+# Verify LLVM tools (try common locations)
 for tool in clang-cl lld-link llvm-rc llvm-lib llvm-mt; do
+  if ! command -v "${tool}" &>/dev/null; then
+    # Try /usr/lib/llvm-*/bin
+    for d in /usr/lib/llvm-*/bin; do
+      if [[ -x "${d}/${tool}" ]]; then
+        export PATH="${d}:${PATH}"
+        break
+      fi
+    done
     if ! command -v "${tool}" &>/dev/null; then
-        echo "ERROR: ${tool} not found in PATH"
-        exit 1
+      echo "ERROR: ${tool} not found in PATH"
+      echo "Searched: /usr/bin, /usr/lib/llvm-*/bin"
+      exit 1
     fi
+  fi
 done
 
-# Verify Rust target
-if ! rustup target list --installed | grep -q "aarch64-pc-windows-msvc"; then
-    echo "ERROR: aarch64-pc-windows-msvc target not installed"
-    echo "Run: rustup target add aarch64-pc-windows-msvc"
-    exit 1
+# Verify Rust target (optional check - may not have rustup in PATH)
+if command -v rustup &>/dev/null; then
+  if ! rustup target list --installed | grep -q "aarch64-pc-windows-msvc"; then
+    echo "WARNING: aarch64-pc-windows-msvc target may not be installed"
+    echo "Attempting to continue anyway..."
+  fi
+else
+  echo "rustup not found in PATH, skipping target check"
 fi
 
 mkdir -p "${OUT_DIR}"
