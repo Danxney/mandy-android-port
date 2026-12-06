@@ -103,10 +103,15 @@ echo "cargo: $(cargo --version 2>&1)"
 RUSTUP_BIN="$(command -v rustup || find / -name rustup -type f 2>/dev/null | head -1)"
 echo "rustup: ${RUSTUP_BIN}"
 if [[ -n "${RUSTUP_BIN}" ]]; then
-  echo "Installing Rust target aarch64-pc-windows-msvc..."
+  echo "Setting up Rust toolchain..."
+  "${RUSTUP_BIN}" default stable 2>&1 || true
   "${RUSTUP_BIN}" target add aarch64-pc-windows-msvc 2>&1 || true
   echo "Installed targets:"
   "${RUSTUP_BIN}" target list --installed 2>&1 | grep aarch64 || echo "NO AARCH64 TARGETS FOUND"
+  # Verify the target's sysroot exists
+  RUST_SYSROOT="$("${RUSTUP_BIN}" --print sysroot 2>/dev/null)"
+  echo "Rust sysroot: ${RUST_SYSROOT}"
+  ls "${RUST_SYSROOT}/lib/rustlib/aarch64-pc-windows-msvc" 2>&1 | head -3 || echo "TARGET SYSROOT NOT FOUND"
 else
   echo "ERROR: rustup not found"
 fi
