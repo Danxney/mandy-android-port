@@ -90,7 +90,17 @@ else
   echo "rustup not found in PATH, skipping target check"
 fi
 
+# Make OUT_DIR absolute
+if [[ ! "${OUT_DIR}" = /* ]]; then
+  OUT_DIR="${REPO_ROOT}/${OUT_DIR}"
+fi
 mkdir -p "${OUT_DIR}"
+
+# Ensure Rust target is installed
+if command -v rustup &>/dev/null; then
+  echo "Installing Rust target aarch64-pc-windows-msvc..."
+  rustup target add aarch64-pc-windows-msvc 2>&1 || true
+fi
 
 # Build Rust crates first (they produce .lib files needed by CMake)
 echo "=== Building Rust crates (d3d12/) ==="
