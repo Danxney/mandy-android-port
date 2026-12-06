@@ -23,7 +23,12 @@
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(all(windows, target_arch = "x86_64"))]
 mod crash;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod crash_stub;
+#[cfg(all(windows, target_arch = "aarch64"))]
+use crash_stub as crash;
 // LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches.
 #[cfg(windows)]
 mod hooks;
@@ -54,12 +59,18 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub use crash_stub::{
+    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+};
+#[cfg(all(windows, target_arch = "x86_64", feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(all(windows, target_arch = "aarch64", feature = "diagnostics"))]
+pub use crash_stub::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
