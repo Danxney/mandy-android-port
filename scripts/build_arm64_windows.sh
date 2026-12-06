@@ -33,7 +33,9 @@ cd "${D3D12_DIR}"
 XWIN_DIR="${XWIN_DIR}" \
 CC="clang-cl" CXX="clang-cl" AR="llvm-lib" LINK="lld-link" \
 CC_aarch64_pc_windows_msvc="clang-cl" \
+CFLAGS="/winsysroot:${XWIN_DIR}" \
 CFLAGS_aarch64_pc_windows_msvc="/winsysroot:${XWIN_DIR}" \
+CXXFLAGS="/winsysroot:${XWIN_DIR}" \
 CXXFLAGS_aarch64_pc_windows_msvc="/winsysroot:${XWIN_DIR}" \
 ARFLAGS="" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
