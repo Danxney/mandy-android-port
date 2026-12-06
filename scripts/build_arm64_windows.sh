@@ -30,13 +30,27 @@ export RUSTUP_HOME="${HOME}/.rustup"
 
 echo "=== Step 2: Rust build ==="
 cd "${D3D12_DIR}"
+# Find MSVC and SDK versions in xwin SDK
+MSVC_DIR=$(ls -d "${XWIN_DIR}/VC/Tools/MSVC"/*/ 2>/dev/null | head -1)
+SDK_VERSION=$(ls "${XWIN_DIR}/Windows Kits/10/Include/" 2>/dev/null | head -1)
+
+INCLUDE_FLAGS="/winsysroot:${XWIN_DIR}"
+if [[ -n "${MSVC_DIR}" ]]; then
+  INCLUDE_FLAGS="${INCLUDE_FLAGS} /I${MSVC_DIR}include"
+fi
+if [[ -n "${SDK_VERSION}" ]]; then
+  INCLUDE_FLAGS="${INCLUDE_FLAGS} /I${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/ucrt"
+  INCLUDE_FLAGS="${INCLUDE_FLAGS} /I${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/um"
+  INCLUDE_FLAGS="${INCLUDE_FLAGS} /I${XWIN_DIR}/Windows Kits/10/Include/${SDK_VERSION}/shared"
+fi
+
 XWIN_DIR="${XWIN_DIR}" \
 CC="clang-cl" CXX="clang-cl" AR="llvm-lib" LINK="lld-link" \
 CC_aarch64_pc_windows_msvc="clang-cl" \
-CFLAGS="/winsysroot:${XWIN_DIR}" \
-CFLAGS_aarch64_pc_windows_msvc="/winsysroot:${XWIN_DIR}" \
-CXXFLAGS="/winsysroot:${XWIN_DIR}" \
-CXXFLAGS_aarch64_pc_windows_msvc="/winsysroot:${XWIN_DIR}" \
+CFLAGS="${INCLUDE_FLAGS}" \
+CFLAGS_aarch64_pc_windows_msvc="${INCLUDE_FLAGS}" \
+CXXFLAGS="${INCLUDE_FLAGS}" \
+CXXFLAGS_aarch64_pc_windows_msvc="${INCLUDE_FLAGS}" \
 ARFLAGS="" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-lib" \
