@@ -27,7 +27,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 endif()
 
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-  message(FATAL_ERROR "gta6rt must be built for x64 (run from an x64 Native Tools prompt or vcvars64.bat)")
+  message(FATAL_ERROR "gta6rt must be built for 64-bit (x64 or ARM64)")
 endif()
 
 # Target x86-64-v3 (AVX2, BMI1/2, FMA, F16C, LZCNT, POPCNT, MOVBE) on x86-64 hosts so SIMD hot paths
@@ -38,6 +38,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/arch:AVX2>)
   elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=x86-64-v3>)
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|AArch64|aarch64)$")
+  # ARM64: NEON is baseline
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=armv8.2-a+fp16+simd>)
   endif()
 endif()
 
@@ -145,7 +150,11 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
     find_program(LEONIDA_CARGO cargo)
     if(LEONIDA_CARGO)
       # Cargo's host (or configured default target) can differ from the runtime's MSVC ABI.
-      set(_xma_target x86_64-pc-windows-msvc)
+      if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|AArch64|aarch64)$")
+        set(_xma_target aarch64-pc-windows-msvc)
+      else()
+        set(_xma_target x86_64-pc-windows-msvc)
+      endif()
       set(_xma_target_dir ${CMAKE_BINARY_DIR}/xma_decoder)
       set(_xma_lib ${_xma_target_dir}/${_xma_target}/release/leonida_xma2_decoder.lib)
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
@@ -197,7 +206,11 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
       find_program(LEONIDA_CARGO cargo)
     endif()
     if(LEONIDA_CARGO)
-      set(_opus_target x86_64-pc-windows-msvc)
+      if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|AArch64|aarch64)$")
+        set(_opus_target aarch64-pc-windows-msvc)
+      else()
+        set(_opus_target x86_64-pc-windows-msvc)
+      endif()
       set(_opus_target_dir ${CMAKE_BINARY_DIR}/opus_decoder)
       set(_opus_lib ${_opus_target_dir}/${_opus_target}/release/leonida_opus_decoder.lib)
       set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
@@ -289,7 +302,13 @@ if(WIN32 AND LEONIDA_BUILD_WINDOWS_RUNTIME)
   # Static shim tables register themselves at startup; keep the linker from dropping their objects.
   # GTA6RT_HOST_BASE keeps the loader's own image off the default x64 EXE base (0x140000000), where a mapped EXE
   # without relocations wants to go. Windows moves the EXE with ASLR anyway; Wine loads it at its preferred base.
-  set(GTA6RT_HOST_BASE /BASE:0x10000000000)
+  # x64 default: 0x140000000, ARM64 default: 0x180000000 (Windows on ARM64).
+  # Use a high base for both to avoid collisions with mapped game images.
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|AArch64|aarch64)$")
+    set(GTA6RT_HOST_BASE /BASE:0x18000000000)
+  else()
+    set(GTA6RT_HOST_BASE /BASE:0x10000000000)
+  endif()
   # BUILD-1457: a thread that asks for no stack size gets the reserve in this program's PE header, 1 MB by default:
   # a thread the game starts with dwStackSize 0, a thread-pool thread, a std::thread of the shims. The D3D12 shim
   # creates Vulkan pipelines on the calling thread, the driver compiles there, and AMD's Windows compiler (26.11.2)
