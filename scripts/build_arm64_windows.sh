@@ -56,6 +56,9 @@ ARFLAGS="" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-lib" \
 RUSTFLAGS="-C link-arg=/winsysroot:${XWIN_DIR} -C linker=lld-link" \
+CARGO_FEATURE_PURE="1" \
+CARGO_FEATURE_NO_NEON="1" \
+BLAKE3_NO_NEON="1" \
 cargo +stable build --release --target aarch64-pc-windows-msvc --workspace --exclude xtask --jobs "${JOBS}" 2>&1 | tee "${OUT_DIR}/rust-build.log"
 RUST_EXIT=${PIPESTATUS[0]}
 echo "Rust build exit code: ${RUST_EXIT}"
