@@ -49,13 +49,18 @@ echo "Repo root:     ${REPO_ROOT}"
 echo "xwin SDK:      ${XWIN_DIR}"
 echo "Output dir:    ${OUT_DIR}"
 echo "Jobs:          ${JOBS}"
+echo "PATH:          ${PATH}"
+echo "PWD:           $(pwd)"
 
 # Verify xwin SDK exists
+echo "Checking xwin SDK at: ${XWIN_DIR}"
 if [[ ! -d "${XWIN_DIR}/VC/Tools/MSVC" ]] || [[ ! -d "${XWIN_DIR}/Windows Kits" ]]; then
     echo "ERROR: xwin SDK not found at ${XWIN_DIR}"
-    echo "Run: xwin --accept-license --sdk-version 10.0.26100 --arch arm64 splat --use-winsysroot-style --preserve-ms-arch-notation --output ${XWIN_DIR}"
+    echo "Contents of ${XWIN_DIR}:"
+    ls -la "${XWIN_DIR}" 2>&1 || echo "Directory doesn't exist"
     exit 1
 fi
+echo "xwin SDK found"
 
 # Verify LLVM tools (try common locations)
 for tool in clang-cl lld-link llvm-rc llvm-lib llvm-mt; do
