@@ -24,6 +24,9 @@ mkdir -p "${OUT_DIR}"
 echo "=== Step 1: Rust target install ==="
 rustup default stable 2>&1 || true
 rustup target add aarch64-pc-windows-msvc 2>&1 || true
+export RUSTUP_TOOLCHAIN=stable
+export CARGO_HOME="${HOME}/.cargo"
+export RUSTUP_HOME="${HOME}/.rustup"
 
 echo "=== Step 2: Rust build ==="
 cd "${D3D12_DIR}"
@@ -32,7 +35,7 @@ CC="clang-cl" CXX="clang-cl" AR="llvm-lib" LINK="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-lib" \
 RUSTFLAGS="-C link-arg=/winsysroot:${XWIN_DIR} -C linker=lld-link" \
-cargo build --release --target aarch64-pc-windows-msvc --workspace --exclude xtask --jobs "${JOBS}" 2>&1 | tee "${OUT_DIR}/rust-build.log"
+cargo +stable build --release --target aarch64-pc-windows-msvc --workspace --exclude xtask --jobs "${JOBS}" 2>&1 | tee "${OUT_DIR}/rust-build.log"
 RUST_EXIT=${PIPESTATUS[0]}
 echo "Rust build exit code: ${RUST_EXIT}"
 
