@@ -1,5 +1,5 @@
 #!/bin/bash
-set -e
+set +e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -21,24 +21,34 @@ done
 
 mkdir -p "${OUT_DIR}"
 
-echo "=== Building Rust crates ==="
-cd "${D3D12_DIR}"
+echo "=== Step 1: Rust target install ==="
 rustup default stable 2>&1 || true
 rustup target add aarch64-pc-windows-msvc 2>&1 || true
+
+echo "=== Step 2: Rust build ==="
+cd "${D3D12_DIR}"
 XWIN_DIR="${XWIN_DIR}" \
 CC="clang-cl" CXX="clang-cl" AR="llvm-lib" LINK="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="lld-link" \
 CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_AR="llvm-lib" \
 RUSTFLAGS="-C link-arg=/winsysroot:${XWIN_DIR} -C linker=lld-link" \
 cargo build --release --target aarch64-pc-windows-msvc --workspace --exclude xtask --jobs "${JOBS}" 2>&1 | tee "${OUT_DIR}/rust-build.log"
+RUST_EXIT=${PIPESTATUS[0]}
+echo "Rust build exit code: ${RUST_EXIT}"
 
-RUST_TARGET_DIR="${D3D12_DIR}/target/aarch64-pc-windows-msvc/release"
-if [[ ! -d "${RUST_TARGET_DIR}" ]]; then
-  echo "ERROR: Rust build failed"
+if [[ ${RUST_EXIT} -ne 0 ]]; then
+  echo "RUST BUILD FAILED - showing last 30 lines:"
+  tail -30 "${OUT_DIR}/rust-build.log"
   exit 1
 fi
 
-echo "=== Building C++ runtime ==="
+RUST_TARGET_DIR="${D3D12_DIR}/target/aarch64-pc-windows-msvc/release"
+if [[ ! -d "${RUST_TARGET_DIR}" ]]; then
+  echo "ERROR: Rust target dir not found"
+  exit 1
+fi
+
+echo "=== Step 3: CMake configure ==="
 RUNTIME_BUILD_DIR="${OUT_DIR}/runtime"
 mkdir -p "${RUNTIME_BUILD_DIR}"
 cd "${RUNTIME_BUILD_DIR}"
@@ -51,8 +61,25 @@ cmake -G Ninja \
   -DLEONIDA_XMA2_DECODER_LIB="${RUST_TARGET_DIR}/leonida_xma2_decoder.lib" \
   -DLEONIDA_OPUS_DECODER_LIB="${RUST_TARGET_DIR}/leonida_opus_decoder.lib" \
   "${RUNTIME_DIR}" 2>&1 | tee "${OUT_DIR}/cmake-configure.log"
+CMAKE_EXIT=${PIPESTATUS[0]}
+echo "CMake configure exit code: ${CMAKE_EXIT}"
 
+if [[ ${CMAKE_EXIT} -ne 0 ]]; then
+  echo "CMAKE CONFIGURE FAILED - showing last 30 lines:"
+  tail -30 "${OUT_DIR}/cmake-configure.log"
+  exit 1
+fi
+
+echo "=== Step 4: CMake build ==="
 cmake --build . --parallel "${JOBS}" 2>&1 | tee "${OUT_DIR}/cmake-build.log"
+BUILD_EXIT=${PIPESTATUS[0]}
+echo "CMake build exit code: ${BUILD_EXIT}"
+
+if [[ ${BUILD_EXIT} -ne 0 ]]; then
+  echo "CMAKE BUILD FAILED - showing last 30 lines:"
+  tail -30 "${OUT_DIR}/cmake-build.log"
+  exit 1
+fi
 
 echo "=== Build Output ==="
 find "${RUNTIME_BUILD_DIR}" -name "*.exe" -o -name "*.dll" | head -20
