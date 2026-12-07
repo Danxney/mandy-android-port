@@ -32,8 +32,6 @@ mod console_insn_stub;
 #[cfg(all(windows, target_arch = "aarch64"))]
 use console_insn_stub as console_insn;
 #[cfg(all(windows, target_arch = "aarch64"))]
-mod crash_stub;
-#[cfg(all(windows, target_arch = "aarch64"))]
 use crash_stub as crash;
 // LOCAL (leonida-perf, via our wt5): LEONIDA_RENDER_SCALE / LEONIDA_OWN_UPSCALER / LEONIDA_NO_WATCHDOG title patches.
 #[cfg(windows)]
