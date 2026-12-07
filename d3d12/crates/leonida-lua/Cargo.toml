@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 leonida-menu.workspace = true
-mlua.workspace = true
 tracing.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+mlua = { workspace = true, features = ["lua54", "vendored"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [

@@ -16,16 +16,47 @@
 //! - [`memory`], [`keys`], [`input`], [`settings`], [`manifest`]: what the API stands on.
 //! - [`platform`]: what the host provides (a fake in the tests).
 
+#[cfg(target_arch = "x86_64")]
 pub mod api;
+#[cfg(target_arch = "x86_64")]
 pub mod input;
+#[cfg(target_arch = "x86_64")]
 mod json;
+#[cfg(target_arch = "x86_64")]
 pub mod keys;
+#[cfg(target_arch = "x86_64")]
 pub mod manifest;
+#[cfg(target_arch = "x86_64")]
 pub mod memory;
+#[cfg(target_arch = "x86_64")]
 pub mod platform;
+#[cfg(target_arch = "x86_64")]
 pub mod runtime;
+#[cfg(target_arch = "x86_64")]
 pub mod sandbox;
+#[cfg(target_arch = "x86_64")]
 pub mod settings;
+
+#[cfg(target_arch = "aarch64")]
+mod arm64_stub;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as api;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as input;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as keys;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as manifest;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as memory;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as platform;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as runtime;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as sandbox;
+#[cfg(target_arch = "aarch64")]
+use arm64_stub as settings;
 
 #[cfg(test)]
 mod tests;
