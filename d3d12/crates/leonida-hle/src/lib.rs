@@ -13,7 +13,7 @@
 
 mod host;
 mod image_watch;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, feature = "diagnostics", target_arch = "x86_64"))]
 pub use leonida_gpu::frame_phase;
 
 pub mod modules;
@@ -22,11 +22,12 @@ pub mod runtime;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
+#[cfg(target_arch = "x86_64")]
 pub use leonida_gpu::console;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(all(windows, feature = "diagnostics", target_arch = "x86_64"))]
 pub use leonida_gpu::replay;
 
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86_64"))]
 pub use leonida_gpu::pipeline::known as known_pipelines;
 
 use leonida_loader::{ImportResolver, Provenance, Resolution};

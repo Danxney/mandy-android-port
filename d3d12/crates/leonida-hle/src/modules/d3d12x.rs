@@ -2,6 +2,8 @@
 //! serialization. The device and everything it creates live in
 //! `leonida-gpu`.
 
+#![cfg(feature = "gpu")]
+
 use std::ffi::c_void;
 
 use leonida_gpu::device;

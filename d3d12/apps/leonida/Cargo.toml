@@ -12,7 +12,6 @@ leonida-core.workspace = true
 leonida-pe.workspace = true
 leonida-loader.workspace = true
 leonida-hle.workspace = true
-leonida-gpu.workspace = true
 leonida-lua.workspace = true
 leonida-menu.workspace = true
 leonida-shader = { workspace = true, features = ["host"] }
@@ -22,6 +21,9 @@ blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+leonida-gpu.workspace = true
 
 [features]
 # NVIDIA DLSS for the title's upscale (LEONIDA_UPSCALE=dlss); needs LEONIDA_DLSS_SDK.

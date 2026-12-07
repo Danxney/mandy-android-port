@@ -11,10 +11,7 @@
 #[cfg(windows)]
 pub mod apu;
 pub mod audio;
-pub mod bink;
-// Leonida: the title's clock at the trainer menu's rate.
-#[cfg(windows)]
-pub mod clock;
+#[cfg(feature = "gpu")]
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -58,6 +55,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         kernel::module(),
         xgameruntime::module(),
         gameinput::module(),
+        #[cfg(feature = "gpu")]
         d3d12x::module(),
         audio::module(),
         dsp::module(),
@@ -84,7 +82,7 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(xsystem::module());
     // Hardware ray tracing (`LEONIDA_HW_RT=1`, on a card with DXR 1.1): the title's
     // `XboxBvhBuilder.dll` is ours. On any other card the title keeps its own.
-    #[cfg(windows)]
+    #[cfg(all(windows, feature = "gpu"))]
     if leonida_gpu::hwrt::active() {
         all.push(xboxbvh::module());
     }

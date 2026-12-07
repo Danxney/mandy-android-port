@@ -80,7 +80,7 @@ impl HostPolicy {
         }
         let address = imp::resolve(dll, symbol)?;
         // The title's copies of memory look where they write.
-        #[cfg(windows)]
+        #[cfg(all(windows, feature = "gpu"))]
         if let ImportSymbol::Name { name, .. } = symbol {
             let ours = leonida_gpu::titlewrite::import(name, address);
             // Renderer port #2 (`LEONIDA_PORT_DESCRIPTORS`): copies into the heap mark the view records they hold.
@@ -90,7 +90,7 @@ impl HostPolicy {
             }
         }
         // With a timeline asked for, what threads wait with is wrapped.
-        #[cfg(all(windows, feature = "diagnostics"))]
+        #[cfg(all(windows, feature = "diagnostics", feature = "gpu"))]
         if let ImportSymbol::Name { name, .. } = symbol {
             return Some(leonida_gpu::timeline::import(name, address));
         }
