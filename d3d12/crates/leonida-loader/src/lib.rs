@@ -21,9 +21,9 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, feature = "console-insn"))]
 mod console_insn;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, feature = "console-insn"))]
 mod crash;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod crash_stub;
@@ -58,14 +58,14 @@ mod threads;
 mod thunks;
 #[cfg(windows)]
 mod tls;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "console-insn"))]
 pub mod write_sites;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "console-insn"))]
 pub mod descriptor_sites;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, feature = "console-insn"))]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
@@ -73,7 +73,7 @@ pub use crash::{
 pub use crash_stub::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
-#[cfg(all(windows, target_arch = "x86_64", feature = "diagnostics"))]
+#[cfg(all(windows, feature = "console-insn", feature = "diagnostics"))]
 pub use crash::save_on_crash;
 #[cfg(all(windows, target_arch = "aarch64", feature = "diagnostics"))]
 pub use crash_stub::save_on_crash;

@@ -5,6 +5,8 @@
 //! Ported from XCL (github.com/ivall/xcl, GPL-2.0-only): `insn.rs` (decoder, as
 //! `console_insn_decode.rs`, unchanged) and `eh.rs` `emulate_console_only`.
 
+#![cfg(feature = "console-insn")]
+
 #[path = "console_insn_decode.rs"]
 mod decode;
 

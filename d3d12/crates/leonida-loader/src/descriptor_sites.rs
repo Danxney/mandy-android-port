@@ -8,6 +8,8 @@
 //!
 //! What the title does (game_scarlett_master.exe): each draw's and each
 //! dispatch's descriptor tables are allocated from its frame allocator
+
+#![cfg(feature = "console-insn")]
 //! (image +0x4d9f400; the allocator's memory is the placed shader-visible
 //! view heap) and filled by two functions, +0x4d9efd0 (graphics) and
 //! +0x4eec8e0 (compute), three loops each, one record at a time:

@@ -34,6 +34,11 @@ tempfile.workspace = true
 [features]
 # Debugging switches (scheduled stack dumps and the like).
 diagnostics = []
+# Enable console instruction emulation (only available on x86_64 Windows)
+console-insn = []
+
+[target.'cfg(target_arch = "x86_64")'.features]
+console-insn = []
 
 [lints]
 workspace = true

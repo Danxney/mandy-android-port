@@ -8,6 +8,8 @@
 //! stayed as it was (a fifth of a frame's write faults at one place, run faults-3). Here the
 //! instruction becomes a jump to code of ours that reads the byte, leaves the flags the instruction
 //! leaves, and runs the instruction only if the byte would change.
+
+#![cfg(feature = "console-insn")]
 //!
 //! The places are not ours to know: `leonida-gpu` (`titlewrite`) finds them while the title runs,
 //! by their faults, and writes them into that file, a line each: the image file's name, the place's

@@ -8,6 +8,8 @@
 //! title runs its own cheats, never on a thread of ours.
 //!
 //! Every place is named by a short pattern of its bytes (`??`: any byte, for what another build changes) that
+
+#![cfg(feature = "console-insn")]
 //! must be in the image's code exactly once, never by an address. What a place gives (a function, a global a
 //! displacement in it points at, a number in it) is read from the mapped image. Nothing of the title is here but
 //! those patterns.

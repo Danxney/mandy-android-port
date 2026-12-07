@@ -8,6 +8,8 @@
 //! exception too), is reported from the unhandled-exception filter
 //! (`report_unhandled`, which the runtime calls ahead of the title's own)
 //! and appended to the crash log, with the title's last debug output, which
+
+#![cfg(feature = "console-insn")]
 //! often states the reason. Panics of ours go to the crash log too.
 
 use std::ptr::null_mut;
