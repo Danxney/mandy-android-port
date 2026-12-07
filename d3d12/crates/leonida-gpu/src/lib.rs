@@ -15,6 +15,8 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+#![cfg(target_arch = "x86_64")]
+
 // With `mimalloc` the process allocates through mimalloc. On Windows with
 // diagnostics, copystat's counting allocator wraps the same backend instead.
 #[cfg(all(feature = "mimalloc", not(all(windows, feature = "diagnostics"))))]
